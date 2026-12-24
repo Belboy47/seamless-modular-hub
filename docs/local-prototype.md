@@ -47,4 +47,12 @@ Run the default server and then run this command in another terminal.
 cargo run -p smh-client -- 127.0.0.1:7878 office
 ~~~
 
-Use a distinct ID of 1-32 ASCII letters, digits, underscores or hyphens per device. The client sends DEVICE followed by the ID padded with zero bytes to 32 bytes, waits for OK and pings every ten seconds. Ctrl+C stops the client. Restart with the same ID to reconnect manually. The server reports new, offline and returning devices and rejects duplicate active IDs by closing the connection. IDs are self-declared and unauthenticated. The in-memory registry retains up to 4096 names until restart. Anonymous greetings remain available for the smoke test and benchmark. Named sessions require continuous server mode.
+Use a distinct ID of 1-32 ASCII letters, digits, underscores or hyphens per device. The client sends DEVICE followed by the ID padded with zero bytes to 32 bytes, waits for OK and pings every ten seconds. Ctrl+C stops the client. After a network interruption the running client reconnects automatically using the same ID. The server reports new, offline and returning devices and rejects duplicate active IDs with a NO response followed by disconnect. IDs are self-declared and unauthenticated. The in-memory registry retains up to 4096 names until restart. Anonymous greetings remain available for the smoke test and benchmark. Named sessions require continuous server mode.
+
+## Recovery
+
+Named clients retry temporary network errors even if the hub is unavailable at startup. The initial delay is 0.5-1 second. Each consecutive failure doubles that window up to 16-32 seconds. Random variation spreads out retries across devices. A successful PONG resets the delay. Connection attempts and socket I/O have their own five-second timeouts. The anonymous smoke client still makes one attempt.
+
+Invalid input, unexpected replies and explicit registration refusal stop the client. If a previous session still occupies an ID, wait for the hub to detect its disconnect before restarting the client. Restarting the hub clears the registry. Reconnecting establishes a fresh session.
+
+After cargo build, run python scripts/reconnect.py from the workspace root to test duplicate rejection and hub restarts in both modes.

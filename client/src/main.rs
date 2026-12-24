@@ -9,17 +9,57 @@ const HELLO: &[u8; 6] = b"HELLO\n";
 const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn retryable(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | BrokenPipe
+            | TimedOut
+            | WouldBlock
+            | UnexpectedEof
+            | NetworkUnreachable
+            | HostUnreachable
+            | NetworkDown
+            | Interrupted
+    )
+}
+
+fn delay(attempt: u32, seed: u64) -> Duration {
+    let ceiling = 1000u64 << attempt.min(5);
+    Duration::from_millis(ceiling / 2 + seed % (ceiling / 2 + 1))
+}
+
 fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
+    use std::hash::BuildHasher;
+    let jitter = std::collections::hash_map::RandomState::new();
+    let mut attempt = 0u32;
+    loop {
+        match session(address, device, &mut attempt) {
+            Err(e) if device.is_some() && retryable(e.kind()) => {
+                let wait = delay(attempt, jitter.hash_one(attempt));
+                attempt = attempt.saturating_add(1);
+                eprintln!(
+                    "OFFLINE {address} ({e}) retry {attempt} in {} ms",
+                    wait.as_millis()
+                );
+                std::thread::sleep(wait);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::Result<()> {
     if !address.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the initial prototype supports only loopback addresses",
         ));
     }
-    let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    println!("CONNECTED {address}");
     if let Some(id) = device {
         if id.is_empty()
             || id.len() > 32
@@ -32,6 +72,12 @@ fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
                 "expected 1-32 ASCII letters, digits, - or _",
             ));
         }
+    }
+    let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    println!("CONNECTED {address}");
+    if let Some(id) = device {
         let mut frame = [0; 38];
         frame[..6].copy_from_slice(b"DEVICE");
         frame[6..6 + id.len()].copy_from_slice(id.as_bytes());
@@ -43,6 +89,12 @@ fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
     }
     let mut response = [0; ACK.len()];
     stream.read_exact(&mut response)?;
+    if device.is_some() && &response == b"NO\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "registration rejected; check for a duplicate device ID or a full registry",
+        ));
+    }
     if &response != ACK {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -50,7 +102,8 @@ fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
         ));
     }
     println!("OK received");
-    if device.is_some() {
+    if let Some(id) = device {
+        let mut first = true;
         loop {
             stream.write_all(b"PING\n")?;
             let mut pong = [0; 5];
@@ -58,6 +111,11 @@ fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
             if &pong != b"PONG\n" {
                 return Err(io::Error::other("invalid heartbeat"));
             }
+            if first {
+                println!("ONLINE {id}");
+                first = false;
+            }
+            *attempt = 0;
             std::thread::sleep(Duration::from_secs(10));
         }
     }
@@ -124,6 +182,31 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn bounded_backoff() {
+        for n in [0, 1, 2, 3, 4, 5, 6, u32::MAX] {
+            let max = Duration::from_secs(1 << n.min(5));
+            assert_eq!(delay(n, 0), max / 2);
+            assert_eq!(delay(n, max.as_millis() as u64 / 2), max);
+        }
+    }
+    #[test]
+    fn retry_policy() {
+        use io::ErrorKind::*;
+        for kind in [UnexpectedEof, ConnectionReset, ConnectionRefused, TimedOut] {
+            assert!(retryable(kind));
+        }
+        for kind in [InvalidInput, PermissionDenied, InvalidData] {
+            assert!(!retryable(kind));
+        }
+        assert_eq!(
+            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"))
+                .unwrap_err()
+                .kind(),
+            InvalidInput
         );
     }
 }

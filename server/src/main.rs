@@ -73,7 +73,13 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         stream.read_exact(&mut id)?;
-        Some(register(id)?)
+        match register(id) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                stream.write_all(b"NO\n")?;
+                return Err(e);
+            }
+        }
     } else {
         check(&greeting, HELLO)?;
         None
@@ -103,7 +109,13 @@ async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         timeout(IO_TIMEOUT, stream.read_exact(&mut id)).await??;
-        Some(register(id)?)
+        match register(id) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                timeout(IO_TIMEOUT, stream.write_all(b"NO\n")).await??;
+                return Err(e);
+            }
+        }
     } else {
         check(&greeting, HELLO)?;
         None
