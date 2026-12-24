@@ -162,7 +162,12 @@ impl Admin {
         }
         let action = matches!(
             r.url(),
-            "/approve" | "/deny" | "/revoke" | "/tokens/create" | "/tokens/revoke"
+            "/approve"
+                | "/deny"
+                | "/revoke"
+                | "/tokens/create"
+                | "/tokens/revoke"
+                | "/plugins/toggle"
         );
         if action && !self.signed_in(r) {
             return Ok(empty(403));
@@ -210,6 +215,25 @@ impl Admin {
                 return Ok(empty(400));
             };
             return Ok(if super::mcp::revoke_token(name)? {
+                empty(303)
+            } else {
+                empty(404)
+            });
+        }
+        if r.url() == "/plugins/toggle" {
+            let (Some(device), Some(plugin), Some(enabled)) = (
+                fields.get("device"),
+                fields.get("plugin"),
+                fields.get("enabled"),
+            ) else {
+                return Ok(empty(400));
+            };
+            let flag = match enabled.as_ref() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Ok(empty(400)),
+            };
+            return Ok(if super::plugins::set_enabled(device, plugin, flag)? {
                 empty(303)
             } else {
                 empty(404)

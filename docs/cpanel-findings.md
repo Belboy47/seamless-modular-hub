@@ -19,3 +19,12 @@ Recorded: 2026-12-24 from live probes on two CloudLinux EL8 cPanel hosts (`cpane
 2. **Port 443 / HTTPS-compatible transport:** For SMH clients on cPanel to reach a hub (or for a hub to run behind LiteSpeed/reverse proxies), the hub must support listening on port `443` (TLS or WebSocket/HTTPS over `443`).
 3. **Static Linux binaries:** Prebuilt Linux releases targeting cPanel must either link statically with musl (`x86_64-unknown-linux-musl`) or build against `glibc <= 2.28`, because shared hosts lack Rust toolchains and run older EL8 glibc.
 4. **Remote opt-in added:** `smh-server` now accepts `--allow-remote` only together with `--dashboard` (TLS 1.3 + pinned hub identity + Ed25519 auth; dashboard HTTP remains bound to `127.0.0.1:8787`), and `smh-client` allows non-loopback targets only when TLS hub verification (`--hub-fingerprint` or a saved `.hub` pin) is active.
+
+## Live two-machine WAN verification (2026-12-24)
+
+Verified end-to-end between Ubuntu 22.04 VPS `reality-test` (`smh-server 0.0.0.0:7878 --dashboard --allow-remote`) and `windows-pc` (`smh-client.exe` with `--hub-fingerprint` and `--allow-dir`):
+
+- **Pairing & WAN TLS 1.3:** Client backed off through initial firewall timeout, connected once TCP `7878` was opened, pinned the hub SHA-256 identity, and completed dashboard approval.
+- **MCP over WAN TLS:** Unauthenticated `POST /mcp` returned `401`; `list_devices` reported `win-live` online; `list_files` listed approved root (`312.6 ms` RTT) and nested directory, and denied both `../outside` traversal and `C:\Windows`.
+- **Drop/reconnect recovery:** Killing and restarting `smh-server` reloaded the persisted hub TLS identity, paired device, and MCP token from `smh.sqlite3`; `win-live` automatically reconnected (`ONLINE win-live RETURNING`) and `list_files` succeeded immediately afterward.
+- **Live revocation:** Revoking `win-live` disconnected the device and caused subsequent `list_files` calls to fail; revoking the MCP bearer token immediately returned `401`. Temporary firewall rule and test directories were cleaned up afterward.

@@ -10,7 +10,7 @@ const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RPC_BYTES: usize = 65_536;
 
-mod files;
+mod plugins;
 mod tls;
 
 trait ClientStream: Read + Write {
@@ -57,13 +57,13 @@ fn exchange(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
-    allow_root: Option<&std::path::Path>,
+    registry: &mut plugins::PluginRegistry,
 ) -> io::Result<()> {
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, hub_fingerprint, allow_root, &mut attempt) {
+        match session(address, device, hub_fingerprint, registry, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -82,7 +82,7 @@ fn session(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
-    allow_root: Option<&std::path::Path>,
+    registry: &mut plugins::PluginRegistry,
     attempt: &mut u32,
 ) -> io::Result<()> {
     if let Some(id) = device {
@@ -123,11 +123,11 @@ fn session(
             address,
             device,
             Some(fp),
-            allow_root,
+            registry,
             attempt,
         );
     }
-    session_io(&mut stream, address, device, None, allow_root, attempt)
+    session_io(&mut stream, address, device, None, registry, attempt)
 }
 
 fn session_io<S: ClientStream>(
@@ -135,7 +135,7 @@ fn session_io<S: ClientStream>(
     address: SocketAddr,
     device: Option<&str>,
     hub_fp: Option<[u8; 32]>,
-    allow_root: Option<&std::path::Path>,
+    registry: &mut plugins::PluginRegistry,
     attempt: &mut u32,
 ) -> io::Result<()> {
     if let Some(id) = device {
@@ -250,7 +250,7 @@ fn session_io<S: ClientStream>(
                 }
                 let mut payload = vec![0u8; len];
                 stream.read_exact(&mut payload)?;
-                let resp = files::handle_request(&payload, allow_root);
+                let resp = registry.handle_request(&payload);
                 stream.write_all(b"RESP\n")?;
                 stream.write_all(&(resp.len() as u32).to_be_bytes())?;
                 stream.write_all(&resp)?;
@@ -376,7 +376,7 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [loopback-address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>]",
+            "usage: smh-client [address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>] [--disable-plugin <name>]",
         )
     };
     let mut args = env::args().skip(1);
@@ -388,6 +388,13 @@ fn main() -> io::Result<()> {
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut disabled_plugins: Vec<String> = env::var("SMH_DISABLE_PLUGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
     while let Some(arg) = args.next() {
         if arg == "--hub-fingerprint" {
             hub_fp = Some(args.next().ok_or_else(usage)?);
@@ -397,6 +404,10 @@ fn main() -> io::Result<()> {
             allow_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--allow-dir=") {
             allow_dir = Some(std::path::PathBuf::from(val));
+        } else if arg == "--disable-plugin" {
+            disabled_plugins.push(args.next().ok_or_else(usage)?);
+        } else if let Some(val) = arg.strip_prefix("--disable-plugin=") {
+            disabled_plugins.push(val.to_string());
         } else if arg.starts_with('-') {
             return Err(usage());
         } else if addr.is_none() {
@@ -411,16 +422,19 @@ fn main() -> io::Result<()> {
         }
     }
     let allow_root = match allow_dir {
-        Some(p) => Some(files::validate_root(&p)?),
+        Some(p) => Some(plugins::files::validate_root(&p)?),
         None => None,
     };
+    let mut registry = plugins::PluginRegistry::new();
+    registry.register(Box::new(plugins::files::FilesPlugin::new(allow_root)), true);
+    registry.register(Box::new(plugins::sysinfo::SysinfoPlugin::new()), true);
+    for name in &disabled_plugins {
+        registry
+            .set_enabled(name, false)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
-    exchange(
-        address,
-        device.as_deref(),
-        hub_fp.as_deref(),
-        allow_root.as_deref(),
-    )?;
+    exchange(address, device.as_deref(), hub_fp.as_deref(), &mut registry)?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -441,7 +455,8 @@ mod tests {
             assert_eq!(&greeting, HELLO);
             stream.write_all(response).unwrap();
         });
-        let result = exchange(address, None, None, None);
+        let mut registry = plugins::PluginRegistry::new();
+        let result = exchange(address, None, None, &mut registry);
         server.join().unwrap();
         result
     }
@@ -461,8 +476,9 @@ mod tests {
 
     #[test]
     fn rejects_non_loopback_address() {
+        let mut registry = plugins::PluginRegistry::new();
         assert_eq!(
-            exchange("192.0.2.1:7878".parse().unwrap(), None, None, None)
+            exchange("192.0.2.1:7878".parse().unwrap(), None, None, &mut registry)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -486,10 +502,16 @@ mod tests {
         for kind in [InvalidInput, PermissionDenied, InvalidData] {
             assert!(!retryable(kind));
         }
+        let mut registry = plugins::PluginRegistry::new();
         assert_eq!(
-            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"), None, None)
-                .unwrap_err()
-                .kind(),
+            exchange(
+                "127.0.0.1:0".parse().unwrap(),
+                Some("bad name"),
+                None,
+                &mut registry
+            )
+            .unwrap_err()
+            .kind(),
             InvalidInput
         );
     }

@@ -8,6 +8,7 @@ use tiny_http::Server;
 mod admin;
 pub mod mcp;
 pub mod pair;
+pub mod plugins;
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 
@@ -30,6 +31,7 @@ pub fn start() -> io::Result<String> {
         .map_err(io::Error::other)?;
     let fingerprint = crate::tls::init(&db)?;
     mcp::init(&db)?;
+    plugins::init(&db)?;
     {
         let mut q = db
             .prepare("SELECT name FROM devices")
@@ -69,7 +71,8 @@ fn page() -> String {
         let status = if *offline { "Offline" } else { "Online" };
         // IDs are restricted to ASCII letters, digits, underscores and hyphens on input and load.
         rows.push_str(&format!(
-            "<tr><td>{id}</td><td><span class='{status}'>{status}</span></td><td>{}</td></tr>",
+            "<tr><td>{id}</td><td><span class='{status}'>{status}</span></td><td>{}{}</td></tr>",
+            plugins::controls(id),
             pair::control(id)
         ));
     }

@@ -104,7 +104,15 @@ In dashboard mode, the hub exposes a local JSON-RPC 2.0 MCP endpoint at `POST /m
 
 1. Sign in to the dashboard and create an integration token under **AI Integrations (MCP)**. The plaintext `smh_...` bearer token is shown once; only its SHA-256 hash is stored in `smh.sqlite3` (`integrations` table).
 2. Start the client with `--allow-dir <path>` (or `SMH_ALLOW_DIR`) to grant read-only listing inside one approved directory. Without `--allow-dir`, file listing requests are denied on the device.
-3. Call `POST /mcp` with `Authorization: Bearer <token>` and `Content-Type: application/json` using `initialize`, `tools/list`, and `tools/call` (`list_devices`, `list_files`).
+3. Call `POST /mcp` with `Authorization: Bearer <token>` and `Content-Type: application/json` using `initialize`, `tools/list`, and `tools/call` (`list_devices`, `list_files`, `device_info`, `list_plugins`).
 4. Paths outside the canonical approved root (including `..` traversal or external absolute paths) are denied on the device. Revoking either the device or the integration token in the dashboard takes effect immediately.
 
-Run `python scripts/mcp.py` and `python scripts/mcp.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, and live device and token revocation in both server modes.
+## Plugins (Milestone 2)
+
+Device capabilities live behind a client-side `Plugin` trait (`client/src/plugins/mod.rs`) managed by a `PluginRegistry`:
+
+- **`files` plugin (`list_files`):** Read-only approved-folder listing with canonical root containment (`--allow-dir` / `SMH_ALLOW_DIR`).
+- **`sysinfo` plugin (`device_info`):** Safe cross-platform metadata (`os`, `arch`, `family`, `hostname`, `client_uptime_secs`) added as a second distinct capability to validate the plugin interface before designing an external SDK.
+- **Live enable/disable without disconnecting:** Plugins can be disabled at startup (`--disable-plugin <name>` / `SMH_DISABLE_PLUGINS`) or toggled live per paired device from the dashboard (`POST /plugins/toggle`, persisted in `smh.sqlite3` `device_plugins` and pushed to the online device via `set_plugin`). Disabling a plugin rejects its MCP tool calls while keeping the device connected and other plugins active.
+
+Run `python scripts/mcp.py` and `python scripts/mcp.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, `sysinfo` metadata, live plugin toggle without disconnection, and live device and token revocation in both server modes.

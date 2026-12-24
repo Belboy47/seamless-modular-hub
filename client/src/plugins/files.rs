@@ -1,17 +1,11 @@
-use serde::{Deserialize, Serialize};
+use super::Plugin;
+use serde::Serialize;
+use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: usize = 500;
-
-#[derive(Deserialize)]
-pub struct RpcRequest {
-    pub id: u64,
-    pub op: String,
-    #[serde(default)]
-    pub path: String,
-}
 
 #[derive(Debug, Serialize)]
 pub struct FileEntry {
@@ -19,14 +13,35 @@ pub struct FileEntry {
     pub kind: &'static str,
 }
 
-#[derive(Serialize)]
-pub struct RpcResponse {
-    pub id: u64,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entries: Option<Vec<FileEntry>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+pub struct FilesPlugin {
+    allow_root: Option<PathBuf>,
+}
+
+impl FilesPlugin {
+    pub fn new(allow_root: Option<PathBuf>) -> Self {
+        Self { allow_root }
+    }
+}
+
+impl Plugin for FilesPlugin {
+    fn name(&self) -> &'static str {
+        "files"
+    }
+
+    fn operations(&self) -> &'static [&'static str] {
+        &["list_files"]
+    }
+
+    fn invoke(&self, op: &str, args: &Value) -> Result<Value, String> {
+        match op {
+            "list_files" => {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let entries = list_files(self.allow_root.as_deref(), path)?;
+                serde_json::to_value(entries).map_err(|_| "failed to encode entries".to_string())
+            }
+            _ => Err("unsupported operation".to_string()),
+        }
+    }
 }
 
 pub fn validate_root(path: &Path) -> io::Result<PathBuf> {
@@ -38,44 +53,6 @@ pub fn validate_root(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(canonical)
-}
-
-pub fn handle_request(raw: &[u8], allow_root: Option<&Path>) -> Vec<u8> {
-    let req: RpcRequest = match serde_json::from_slice(raw) {
-        Ok(r) => r,
-        Err(_) => {
-            return serde_json::to_vec(&RpcResponse {
-                id: 0,
-                ok: false,
-                entries: None,
-                error: Some("invalid request payload".into()),
-            })
-            .unwrap();
-        }
-    };
-    let resp = match req.op.as_str() {
-        "list_files" => match list_files(allow_root, &req.path) {
-            Ok(entries) => RpcResponse {
-                id: req.id,
-                ok: true,
-                entries: Some(entries),
-                error: None,
-            },
-            Err(msg) => RpcResponse {
-                id: req.id,
-                ok: false,
-                entries: None,
-                error: Some(msg),
-            },
-        },
-        _ => RpcResponse {
-            id: req.id,
-            ok: false,
-            entries: None,
-            error: Some("unsupported operation".into()),
-        },
-    };
-    serde_json::to_vec(&resp).unwrap()
 }
 
 pub fn list_files(allow_root: Option<&Path>, requested: &str) -> Result<Vec<FileEntry>, String> {

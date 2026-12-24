@@ -144,7 +144,7 @@ with TemporaryDirectory() as directory:
 
             tools = mcp_call(token, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             names = {t["name"] for t in tools["result"]["tools"]}
-            assert names == {"list_devices", "list_files"}, names
+            assert names == {"list_devices", "list_files", "device_info", "list_plugins"}, names
 
             devs = mcp_call(token, {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -186,6 +186,61 @@ with TemporaryDirectory() as directory:
             })
             assert denied_abs["result"]["isError"] is True
             assert "outside" in denied_abs["result"]["content"][0]["text"]
+
+            # Second capability plugin (sysinfo -> device_info) works on the same connection.
+            info = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 71, "method": "tools/call",
+                "params": {"name": "device_info", "arguments": {"device": "office"}}
+            })
+            assert info["result"]["isError"] is False, info
+            info_obj = json.loads(info["result"]["content"][0]["text"])
+            assert "os" in info_obj and "arch" in info_obj, info_obj
+
+            # Disable the files plugin live: list_files must fail, device stays online, sysinfo still works.
+            admin_post("/plugins/toggle", {"device": "office", "plugin": "files", "enabled": "0"})
+            disabled_files = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 72, "method": "tools/call",
+                "params": {"name": "list_files", "arguments": {"device": "office"}}
+            })
+            assert disabled_files["result"]["isError"] is True, disabled_files
+            assert "disabled" in disabled_files["result"]["content"][0]["text"]
+
+            devs_still_on = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 73, "method": "tools/call",
+                "params": {"name": "list_devices", "arguments": {}}
+            })
+            assert json.loads(devs_still_on["result"]["content"][0]["text"]) == [
+                {"device": "office", "online": True}
+            ]
+
+            info_after = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 74, "method": "tools/call",
+                "params": {"name": "device_info", "arguments": {"device": "office"}}
+            })
+            assert info_after["result"]["isError"] is False, info_after
+
+            plugs = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 75, "method": "tools/call",
+                "params": {"name": "list_plugins", "arguments": {"device": "office"}}
+            })
+            assert plugs["result"]["isError"] is False, plugs
+            plug_map = {p["name"]: p["enabled"] for p in json.loads(plugs["result"]["content"][0]["text"])}
+            assert plug_map == {"files": False, "sysinfo": True}, plug_map
+
+            # Re-enable files and disable sysinfo: list_files recovers, device_info is blocked.
+            admin_post("/plugins/toggle", {"device": "office", "plugin": "files", "enabled": "1"})
+            admin_post("/plugins/toggle", {"device": "office", "plugin": "sysinfo", "enabled": "0"})
+            res_again = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 76, "method": "tools/call",
+                "params": {"name": "list_files", "arguments": {"device": "office"}}
+            })
+            assert res_again["result"]["isError"] is False, res_again
+            disabled_sysinfo = mcp_call(token, {
+                "jsonrpc": "2.0", "id": 77, "method": "tools/call",
+                "params": {"name": "device_info", "arguments": {"device": "office"}}
+            })
+            assert disabled_sysinfo["result"]["isError"] is True, disabled_sysinfo
+            assert "disabled" in disabled_sysinfo["result"]["content"][0]["text"]
 
             # Revoke device: live access must fail immediately.
             admin_post("/revoke", {"code": "office"})

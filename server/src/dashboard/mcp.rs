@@ -98,8 +98,90 @@ struct JsonRpcRequest {
 #[derive(Deserialize)]
 struct DeviceRpcReply {
     ok: bool,
-    entries: Option<Value>,
+    result: Option<Value>,
     error: Option<String>,
+}
+
+fn invoke_device_rpc(
+    id: Value,
+    device: &str,
+    plugin: Option<&str>,
+    op: &str,
+    args: Value,
+) -> (u16, String) {
+    if !crate::valid_id(device) {
+        return err_response(id, -32602, "Invalid device ID");
+    }
+    if let Some(plugin_name) = plugin {
+        match super::plugins::is_enabled(device, plugin_name) {
+            Ok(true) => {}
+            Ok(false) => {
+                return ok_response(
+                    id,
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("plugin '{plugin_name}' is disabled for device '{device}'")
+                        }],
+                        "isError": true
+                    }),
+                );
+            }
+            Err(e) => {
+                return ok_response(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": e.to_string() }],
+                        "isError": true
+                    }),
+                );
+            }
+        }
+    }
+    let payload = serde_json::to_vec(&json!({
+        "id": 1,
+        "op": op,
+        "args": args
+    }))
+    .unwrap();
+    match super::pair::call_device(device, payload) {
+        Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
+            Ok(reply) if reply.ok => ok_response(
+                id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": reply.result.unwrap_or(Value::Null).to_string()
+                    }],
+                    "isError": false
+                }),
+            ),
+            Ok(reply) => ok_response(
+                id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": reply.error.unwrap_or_else(|| "device denied request".into())
+                    }],
+                    "isError": true
+                }),
+            ),
+            Err(_) => ok_response(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": "invalid response from device" }],
+                    "isError": true
+                }),
+            ),
+        },
+        Err(msg) => ok_response(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": true
+            }),
+        ),
+    }
 }
 
 fn ok_response(id: Value, result: Value) -> (u16, String) {
@@ -150,12 +232,36 @@ pub fn handle_rpc(body: &[u8]) -> (u16, String) {
                     },
                     {
                         "name": "list_files",
-                        "description": "List files inside the approved folder on an online paired device.",
+                        "description": "List files inside the approved folder on an online paired device (files plugin).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "device": { "type": "string", "description": "Paired device ID" },
                                 "path": { "type": "string", "description": "Optional path inside the approved folder" }
+                            },
+                            "required": ["device"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "device_info",
+                        "description": "Read basic platform metadata and client uptime from an online paired device (sysinfo plugin).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "device": { "type": "string", "description": "Paired device ID" }
+                            },
+                            "required": ["device"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "list_plugins",
+                        "description": "List plugins and their enabled state on an online paired device.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "device": { "type": "string", "description": "Paired device ID" }
                             },
                             "required": ["device"],
                             "additionalProperties": false
@@ -198,54 +304,26 @@ pub fn handle_rpc(body: &[u8]) -> (u16, String) {
                     let Some(device) = args.get("device").and_then(Value::as_str) else {
                         return err_response(id, -32602, "Missing required argument: device");
                     };
-                    if !crate::valid_id(device) {
-                        return err_response(id, -32602, "Invalid device ID");
-                    }
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-                    let payload = serde_json::to_vec(&json!({
-                        "id": 1,
-                        "op": "list_files",
-                        "path": path
-                    }))
-                    .unwrap();
-                    match super::pair::call_device(device, payload) {
-                        Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
-                            Ok(reply) if reply.ok => ok_response(
-                                id,
-                                json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": reply.entries.unwrap_or_else(|| json!([])).to_string()
-                                    }],
-                                    "isError": false
-                                }),
-                            ),
-                            Ok(reply) => ok_response(
-                                id,
-                                json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": reply.error.unwrap_or_else(|| "device denied request".into())
-                                    }],
-                                    "isError": true
-                                }),
-                            ),
-                            Err(_) => ok_response(
-                                id,
-                                json!({
-                                    "content": [{ "type": "text", "text": "invalid response from device" }],
-                                    "isError": true
-                                }),
-                            ),
-                        },
-                        Err(msg) => ok_response(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": msg }],
-                                "isError": true
-                            }),
-                        ),
-                    }
+                    invoke_device_rpc(
+                        id,
+                        device,
+                        Some("files"),
+                        "list_files",
+                        json!({ "path": path }),
+                    )
+                }
+                "device_info" => {
+                    let Some(device) = args.get("device").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: device");
+                    };
+                    invoke_device_rpc(id, device, Some("sysinfo"), "device_info", json!({}))
+                }
+                "list_plugins" => {
+                    let Some(device) = args.get("device").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: device");
+                    };
+                    invoke_device_rpc(id, device, None, "list_plugins", json!({}))
                 }
                 _ => err_response(id, -32602, "Unknown tool"),
             }
