@@ -6,6 +6,7 @@ use std::{
 };
 use tiny_http::Server;
 mod admin;
+pub mod audit;
 pub mod mcp;
 pub mod pair;
 pub mod plugins;
@@ -30,6 +31,7 @@ pub fn start() -> io::Result<String> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS paired(name TEXT PRIMARY KEY NOT NULL,pub BLOB NOT NULL)")
         .map_err(io::Error::other)?;
     let fingerprint = crate::tls::init(&db)?;
+    audit::init(&db)?;
     mcp::init(&db)?;
     plugins::init(&db)?;
     {
@@ -78,18 +80,23 @@ fn page() -> String {
         rows.push_str("<tr><td colspan=3>Waiting for a named client. Try <code>smh-client 127.0.0.1:7878 office</code> on the default port.</td></tr>");
     }
     let mut token_rows = String::new();
-    for name in mcp::list_tokens().unwrap_or_default() {
+    for info in mcp::list_tokens().unwrap_or_default() {
+        let name = &info.name;
+        let devs = info.devices_csv();
+        let plugs = info.plugins_csv();
         token_rows.push_str(&format!(
-            "<tr><td>{name}</td><td><form method=\"post\" action=\"/tokens/revoke\"><button name=\"name\" value=\"{name}\">Revoke</button></form></td></tr>"
+            "<tr><td>{name}</td><td><form method=\"post\" action=\"/tokens/acl\" style=\"display:flex;gap:6px;align-items:center\"><input type=\"hidden\" name=\"name\" value=\"{name}\"><input name=\"devices\" value=\"{devs}\" title=\"Allowed devices (* for all)\" style=\"width:130px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><input name=\"plugins\" value=\"{plugs}\" title=\"Allowed plugins (* for all)\" style=\"width:110px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><button>Save ACL</button></form></td><td><form method=\"post\" action=\"/tokens/revoke\"><button name=\"name\" value=\"{name}\">Revoke</button></form></td></tr>"
         ));
     }
     if token_rows.is_empty() {
-        token_rows.push_str("<tr><td colspan=2>No AI integrations configured.</td></tr>");
+        token_rows.push_str("<tr><td colspan=3>No AI integrations configured.</td></tr>");
     }
+    let audit_rows = audit::html_rows(25);
     include_str!("dashboard.html")
         .replace("@online", &online.to_string())
         .replace("@total", &entries.len().to_string())
         .replace("@fingerprint", crate::tls::fingerprint_hex().unwrap_or(""))
         .replace("@rows", &rows)
         .replace("@tokens", &token_rows)
+        .replace("@audit", &audit_rows)
 }

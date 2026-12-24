@@ -192,11 +192,13 @@ pub fn action(path: &str, value: &str) -> io::Result<bool> {
         drop(db);
         drop(state);
         super::plugins::clear_device(value);
+        super::audit::record("admin", "device_revoke", value, "ok", "device revoked");
         return Ok(true);
     }
     let Some(p) = state.pending.remove(value).filter(|p| p.valid()) else {
         return Ok(false);
     };
+    let dev_name = p.name.clone();
     if path == "/approve" {
         if db
             .query_row(
@@ -219,11 +221,23 @@ pub fn action(path: &str, value: &str) -> io::Result<bool> {
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)?;
         drop(db);
+        drop(state);
         crate::DEVICES
             .lock()
             .unwrap()
             .entry(p.name)
             .or_insert(false);
+        super::audit::record("admin", "device_approve", &dev_name, "ok", "device paired");
+    } else {
+        drop(db);
+        drop(state);
+        super::audit::record(
+            "admin",
+            "device_deny",
+            &dev_name,
+            "denied",
+            "pairing denied",
+        );
     }
     Ok(true)
 }

@@ -233,6 +233,20 @@ pub fn set_enabled(device: &str, plugin: &str, enabled: bool) -> io::Result<bool
         set_desired_in(&db, device, plugin, enabled)?;
     }
     sync_one(device, plugin, enabled);
+    let rt = runtime_state(device, plugin);
+    let outcome = match rt.sync_status {
+        SyncStatus::Synced => "ok",
+        SyncStatus::LocalOverride => "local_override",
+        SyncStatus::Failed(_) => "sync_failed",
+        SyncStatus::Pending => "pending",
+    };
+    super::audit::record(
+        "admin",
+        "plugin_toggle",
+        device,
+        outcome,
+        &format!("{plugin}={}", if enabled { "on" } else { "off" }),
+    );
     Ok(true)
 }
 

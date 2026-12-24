@@ -67,7 +67,7 @@ impl Admin {
             return Ok(empty(404));
         }
         if r.method() == &Method::Post && r.url() == "/mcp" {
-            if !super::mcp::authenticate(header(r, "Authorization"))? {
+            let Some(auth) = super::mcp::authenticate(header(r, "Authorization"))? else {
                 return Ok((
                     401,
                     r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unauthorized"}}"#
@@ -75,7 +75,7 @@ impl Admin {
                     None,
                     true,
                 ));
-            }
+            };
             let is_json = header(r, "Content-Type")
                 .map(|v| v.to_ascii_lowercase().starts_with("application/json"))
                 .unwrap_or(false);
@@ -99,7 +99,7 @@ impl Admin {
                     true,
                 ));
             }
-            let (code, resp) = super::mcp::handle_rpc(&body);
+            let (code, resp) = super::mcp::handle_rpc(&auth, &body);
             return Ok((code, resp, None, true));
         }
         let login = |code, msg: &str| {
@@ -151,6 +151,13 @@ impl Admin {
                 false,
             ));
         }
+        if r.method() == &Method::Get && r.url() == "/audit" {
+            return Ok(if self.signed_in(r) {
+                (200, super::audit::recent_json(50), None, true)
+            } else {
+                empty(403)
+            });
+        }
         if r.method() == &Method::Get && r.url() == "/" {
             return Ok(if self.signed_in(r) {
                 (200, super::page(), None, false)
@@ -176,6 +183,7 @@ impl Admin {
                 | "/deny"
                 | "/revoke"
                 | "/tokens/create"
+                | "/tokens/acl"
                 | "/tokens/revoke"
                 | "/plugins/toggle"
         );
@@ -207,7 +215,9 @@ impl Admin {
             let Some(name) = fields.get("name") else {
                 return Ok(empty(400));
             };
-            let Some(token) = super::mcp::create_token(name)? else {
+            let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
+            let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
+            let Some(token) = super::mcp::create_token(name, devices, plugins)? else {
                 return Ok(empty(400));
             };
             let template = include_str!("login.html")
@@ -223,6 +233,18 @@ impl Admin {
                 None,
                 false,
             ));
+        }
+        if r.url() == "/tokens/acl" {
+            let Some(name) = fields.get("name") else {
+                return Ok(empty(400));
+            };
+            let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
+            let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
+            return Ok(match super::mcp::update_acl(name, devices, plugins)? {
+                Some(true) => empty(303),
+                Some(false) => empty(404),
+                None => empty(400),
+            });
         }
         if r.url() == "/tokens/revoke" {
             let Some(name) = fields.get("name") else {

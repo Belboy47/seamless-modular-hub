@@ -13,6 +13,8 @@ button{background:white;border:1px solid #ccd6e6;border-radius:8px;padding:8px;c
 <main><h1>Devices</h1><a href="/pair">Pair a device</a><p>@online online &middot; @total known &middot; Refreshes every 5 seconds</p>
 <section><table><thead><tr><th>Device name</th><th>Status</th><th>Access</th></tr></thead><tbody>@rows</tbody></table></section>
 <h2 style="margin:32px 0 12px;font-size:22px">AI Integrations (MCP)</h2>
-<form method="post" action="/tokens/create" style="margin-bottom:12px;display:flex;gap:8px"><input name="name" placeholder="assistant-name" required maxlength="32" style="padding:8px;border:1px solid #ccd6e6;border-radius:8px"><button>Create token</button></form>
-<section><table><thead><tr><th>Integration</th><th>Access</th></tr></thead><tbody>@tokens</tbody></table></section>
+<form method="post" action="/tokens/create" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap"><input name="name" placeholder="assistant-name" required maxlength="32" style="padding:8px;border:1px solid #ccd6e6;border-radius:8px"><input name="devices" placeholder="devices (* or a,b)" maxlength="256" style="padding:8px;border:1px solid #ccd6e6;border-radius:8px"><input name="plugins" placeholder="plugins (* or files,sysinfo)" maxlength="128" style="padding:8px;border:1px solid #ccd6e6;border-radius:8px"><button>Create token</button></form>
+<section><table><thead><tr><th>Integration</th><th>Scope (devices / plugins)</th><th>Access</th></tr></thead><tbody>@tokens</tbody></table></section>
+<h2 style="margin:32px 0 12px;font-size:22px">Recent Audit Log</h2>
+<section><table><thead><tr><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr></thead><tbody>@audit</tbody></table></section>
 <footer>Local hub &middot; Revoking access disconnects the device. MCP endpoint: <code>/mcp</code><br>Hub TLS SHA-256: <code>@fingerprint</code></footer></main></html>
