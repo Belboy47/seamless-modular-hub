@@ -116,3 +116,11 @@ Device capabilities live behind a client-side `Plugin` trait (`client/src/plugin
 - **Live enable/disable without disconnecting:** Plugins can be disabled at startup (`--disable-plugin <name>` / `SMH_DISABLE_PLUGINS`) or toggled live per paired device from the dashboard (`POST /plugins/toggle`, persisted in `smh.sqlite3` `device_plugins` and pushed to the online device via `set_plugin`). Disabling a plugin rejects its MCP tool calls while keeping the device connected and other plugins active.
 
 Run `python scripts/mcp.py` and `python scripts/mcp.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, `sysinfo` metadata, live plugin toggle without disconnection, and live device and token revocation in both server modes.
+
+## Two integrations on one device
+
+Run `cargo build --locked`, then `python scripts/mcp.py` and `python scripts/mcp.py --threaded` separately with port 8787 free.
+
+The test pairs one temporary device and lists an approved directory. It then creates a second integration and initializes it with its own bearer token. Both can list the same directory. Disabling the files plugin on the device blocks both integrations. After re-enabling files, revoking only the second token returns HTTP 401 on its next file request while the first token still works on the same running device.
+
+This covers two local MCP identities with sequential requests. It does not exercise cloud provider onboarding, concurrent calls or separate plugin permissions per integration.

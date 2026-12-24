@@ -108,6 +108,20 @@ def mcp_call(token, payload, expected_status=200):
         c.close()
 
 
+def issue_token(name):
+    html = admin_post("/tokens/create", {"name": name}, status=200)
+    match = re.search(r'<code id="token">(smh_[0-9a-f]{64})</code>', html)
+    assert match, "Expected a token on the integration creation page"
+    return match.group(1)
+
+
+def list_root(token, expected_status=200):
+    return mcp_call(token, {
+        "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+        "params": {"name": "list_files", "arguments": {"device": "office"}}
+    }, expected_status)
+
+
 with TemporaryDirectory() as directory:
     root = Path(directory)
     allowed = root / "allowed"
@@ -126,11 +140,7 @@ with TemporaryDirectory() as directory:
         mcp_call(None, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, expected_status=401)
         mcp_call("smh_invalid", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, expected_status=401)
 
-        # Create a separate AI integration bearer token.
-        token_html = admin_post("/tokens/create", {"name": "assistant"}, status=200)
-        m = re.search(r'<code id="token">(smh_[0-9a-f]{64})</code>', token_html)
-        assert m, token_html
-        token = m.group(1)
+        token = issue_token("assistant")
 
         # Pair device with approved folder.
         with client(root / "keys", port, fp, allow_dir=allowed) as (proc, expect):
@@ -162,6 +172,15 @@ with TemporaryDirectory() as directory:
             assert res["result"]["isError"] is False, res
             entries = json.loads(res["result"]["content"][0]["text"])
             assert entries == [{"name": "note.txt", "kind": "file"}, {"name": "sub", "kind": "dir"}], entries
+
+            # Add a second integration only after the first has used this pairing.
+            second = issue_token("assistant-two")
+            assert second != token
+            hello = mcp_call(second, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert hello["result"]["serverInfo"]["name"] == "smh-server"
+            mcp_call(second, {"jsonrpc": "2.0", "method": "notifications/initialized"}, 202)
+            assert list_root(second)["result"] == res["result"]
+            assert list_root(token)["result"] == res["result"]
 
             # List nested folder inside approved root.
             res_sub = mcp_call(token, {
@@ -205,6 +224,8 @@ with TemporaryDirectory() as directory:
             assert disabled_files["result"]["isError"] is True, disabled_files
             assert "disabled" in disabled_files["result"]["content"][0]["text"]
 
+            blocked = list_root(second)["result"]
+            assert blocked["isError"] and "disabled" in blocked["content"][0]["text"]
             devs_still_on = mcp_call(token, {
                 "jsonrpc": "2.0", "id": 73, "method": "tools/call",
                 "params": {"name": "list_devices", "arguments": {}}
@@ -241,6 +262,14 @@ with TemporaryDirectory() as directory:
             })
             assert disabled_sysinfo["result"]["isError"] is True, disabled_sysinfo
             assert "disabled" in disabled_sysinfo["result"]["content"][0]["text"]
+
+            # Revoking one credential must leave the original integration usable.
+            assert list_root(second)["result"] == res["result"]
+            admin_post("/tokens/revoke", {"name": "assistant-two"})
+            list_root(second, 401)
+            assert list_root(token)["result"] == res["result"]
+            assert proc.poll() is None
+            print("Two integrations shared one pairing, plugin policy and independent revocation passed")
 
             # Revoke device: live access must fail immediately.
             admin_post("/revoke", {"code": "office"})
