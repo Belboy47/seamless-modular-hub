@@ -46,6 +46,7 @@ impl Drop for Device {
         eprintln!("OFFLINE {}", self.0);
     }
 }
+mod ctl;
 mod dashboard;
 mod tls;
 mod ws;
@@ -493,10 +494,16 @@ fn main() -> io::Result<()> {
             "usage: smh-server [address:port] [--once] [--threaded] [--dashboard] [--allow-remote] [--mcp-listen <addr:port>] [--public-origin <origin>] [--trust-proxy]",
         )
     };
-    let mut args = env::args().skip(1);
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("ctl") {
+        return ctl::run(&raw_args[1..]);
+    }
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--dashboard" && !web {
             web = true;
+        } else if arg == "--no-metrics" {
+            dashboard::metrics::set_enabled(false);
         } else if arg == "--once" && !once {
             once = true;
         } else if arg == "--threaded" && !threaded {

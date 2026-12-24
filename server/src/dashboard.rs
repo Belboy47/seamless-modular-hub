@@ -6,13 +6,19 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tiny_http::Server;
+pub mod adapters;
 mod admin;
+pub mod agents;
+pub mod api;
 pub mod audit;
 pub mod mcp;
+pub mod metrics;
 pub mod oauth;
 pub mod pair;
 pub mod plugins;
 pub mod public_mcp;
+pub mod sessions;
+pub mod tasks;
 
 pub struct PublicMcpOpts {
     pub listen: Option<SocketAddr>,
@@ -42,9 +48,25 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
         .map_err(io::Error::other)?;
     let fingerprint = crate::tls::init(&db)?;
     audit::init(&db)?;
+    metrics::init(&db)?;
     mcp::init(&db)?;
     oauth::init(&db)?;
     plugins::init(&db)?;
+    sessions::init(&db)?;
+    agents::init(&db)?;
+    tasks::init(&db)?;
+    let recovered = tasks::reconcile_on_startup(&db)?;
+    if !recovered.is_empty() {
+        metrics::log_event(
+            "warn",
+            "startup_reconcile",
+            None,
+            None,
+            None,
+            None,
+            &format!("interrupted_tasks={}", recovered.join(",")),
+        );
+    }
     {
         let mut q = db
             .prepare("SELECT name FROM devices")

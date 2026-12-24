@@ -100,6 +100,28 @@ pub fn runtime_state(device: &str, plugin: &str) -> PluginRuntimeState {
         .unwrap_or_default()
 }
 
+pub fn device_status_json(device: &str) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = KNOWN_PLUGINS
+        .iter()
+        .map(|plugin| {
+            let rt = runtime_state(device, plugin);
+            let sync = match rt.sync_status {
+                SyncStatus::Pending => "pending".to_string(),
+                SyncStatus::Synced => "synced".to_string(),
+                SyncStatus::LocalOverride => "local_override".to_string(),
+                SyncStatus::Failed(ref msg) => format!("failed: {msg}"),
+            };
+            json!({
+                "plugin": plugin,
+                "local_enabled": rt.local_enabled,
+                "actual_enabled": rt.actual_enabled,
+                "sync_status": sync,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
 pub fn mark_offline(device: &str) {
     let mut map = RUNTIME.lock().unwrap();
     for plugin in KNOWN_PLUGINS {

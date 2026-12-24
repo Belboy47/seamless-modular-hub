@@ -155,6 +155,11 @@ impl Admin {
                 false,
             ));
         }
+        if r.url() == "/api" || r.url().starts_with("/api/") || r.url().starts_with("/api?") {
+            let is_admin = self.signed_in(r);
+            let (code, body) = super::api::handle(r, is_admin)?;
+            return Ok((code, body, None, true));
+        }
         if r.method() == &Method::Get && r.url() == "/audit" {
             return Ok(if self.signed_in(r) {
                 (200, super::audit::recent_json(50), None, true)
