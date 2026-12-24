@@ -2,7 +2,8 @@
 
 use std::env;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 const HELLO: &[u8; 6] = b"HELLO\n";
@@ -18,6 +19,40 @@ mod ws;
 enum Transport {
     Tls,
     Ws,
+}
+
+#[derive(Clone, Copy)]
+struct ConnectOpts<'a> {
+    hub_fingerprint: Option<&'a str>,
+    ca_cert: Option<&'a Path>,
+    sni: Option<&'a str>,
+    transport: Transport,
+}
+
+fn resolve_endpoint(raw: &str) -> io::Result<(SocketAddr, Option<String>)> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Ok((addr, None));
+    }
+    let Some((host, _port)) = raw.rsplit_once(':') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected host:port address, got '{raw}'"),
+        ));
+    };
+    let mut addrs = raw.to_socket_addrs().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("failed to resolve '{raw}': {e}"),
+        )
+    })?;
+    let addr = addrs.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no addresses resolved for '{raw}'"),
+        )
+    })?;
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    Ok((addr, Some(clean_host.to_string())))
 }
 
 pub(crate) trait ClientStream: Read + Write {
@@ -63,22 +98,14 @@ fn delay(attempt: u32, seed: u64) -> Duration {
 fn exchange(
     address: SocketAddr,
     device: Option<&str>,
-    hub_fingerprint: Option<&str>,
-    transport: Transport,
+    opts: ConnectOpts<'_>,
     registry: &mut plugins::PluginRegistry,
 ) -> io::Result<()> {
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(
-            address,
-            device,
-            hub_fingerprint,
-            transport,
-            registry,
-            &mut attempt,
-        ) {
+        match session(address, device, opts, registry, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -96,8 +123,7 @@ fn exchange(
 fn session(
     address: SocketAddr,
     device: Option<&str>,
-    hub_fingerprint: Option<&str>,
-    transport: Transport,
+    opts: ConnectOpts<'_>,
     registry: &mut plugins::PluginRegistry,
     attempt: &mut u32,
 ) -> io::Result<()> {
@@ -114,28 +140,38 @@ fn session(
             ));
         }
     }
-    let expected_hub = if device.is_some() || hub_fingerprint.is_some() {
-        tls::resolve_expected(address, hub_fingerprint)?
+    if opts.hub_fingerprint.is_some() && opts.ca_cert.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot specify both --hub-fingerprint and --ca-cert",
+        ));
+    }
+    let expected_hub = if opts.ca_cert.is_some() {
+        None
+    } else if device.is_some() || opts.hub_fingerprint.is_some() {
+        tls::resolve_expected(address, opts.hub_fingerprint)?
     } else {
         None
     };
-    if !address.ip().is_loopback() && expected_hub.is_none() {
+    let tls_active = opts.ca_cert.is_some() || expected_hub.is_some();
+    if !address.ip().is_loopback() && !tls_active {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "non-loopback connections require TLS (--hub-fingerprint or pinned hub identity)",
+            "non-loopback connections require TLS (--hub-fingerprint, --ca-cert, or pinned hub identity)",
         ));
     }
     let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     println!("CONNECTED {address}");
-    if let Some((fp, should_pin)) = expected_hub {
-        let mut tls_stream = tls::connect(stream, address, fp)?;
-        if should_pin {
-            tls::save_pinned(address, fp)?;
-        }
-        if transport == Transport::Ws {
-            let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &address.to_string())?;
+    let ws_host = opts
+        .sni
+        .map(|h| format!("{h}:{}", address.port()))
+        .unwrap_or_else(|| address.to_string());
+    if let Some(ca_path) = opts.ca_cert {
+        let (mut tls_stream, fp) = tls::connect_with_ca(stream, address, opts.sni, ca_path)?;
+        if opts.transport == Transport::Ws {
+            let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
             return session_io(&mut ws_stream, address, device, Some(fp), registry, attempt);
         }
         return session_io(
@@ -147,8 +183,26 @@ fn session(
             attempt,
         );
     }
-    if transport == Transport::Ws {
-        let mut ws_stream = ws::WsClientStream::upgrade(stream, &address.to_string())?;
+    if let Some((fp, should_pin)) = expected_hub {
+        let mut tls_stream = tls::connect(stream, address, opts.sni, fp)?;
+        if should_pin {
+            tls::save_pinned(address, fp)?;
+        }
+        if opts.transport == Transport::Ws {
+            let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
+            return session_io(&mut ws_stream, address, device, Some(fp), registry, attempt);
+        }
+        return session_io(
+            &mut tls_stream,
+            address,
+            device,
+            Some(fp),
+            registry,
+            attempt,
+        );
+    }
+    if opts.transport == Transport::Ws {
+        let mut ws_stream = ws::WsClientStream::upgrade(stream, &ws_host)?;
         return session_io(&mut ws_stream, address, device, None, registry, attempt);
     }
     session_io(&mut stream, address, device, None, registry, attempt)
@@ -400,15 +454,19 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>] [--disable-plugin <name>] [--transport <tls|ws>]",
+            "usage: smh-client [host:port] [device-id] [--hub-fingerprint <sha256-hex> | --ca-cert <pem>] [--sni <host>] [--allow-dir <path>] [--disable-plugin <name>] [--transport <tls|ws>]",
         )
     };
     let mut args = env::args().skip(1);
-    let mut addr = None;
+    let mut raw_addr: Option<String> = None;
     let mut device = None;
     let mut hub_fp = env::var("SMH_HUB_FINGERPRINT")
         .ok()
         .filter(|v| !v.is_empty());
+    let mut ca_cert = env::var_os("SMH_CA_CERT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut sni = env::var("SMH_TLS_SNI").ok().filter(|v| !v.is_empty());
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
@@ -429,6 +487,14 @@ fn main() -> io::Result<()> {
             hub_fp = Some(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--hub-fingerprint=") {
             hub_fp = Some(val.to_string());
+        } else if arg == "--ca-cert" {
+            ca_cert = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
+        } else if let Some(val) = arg.strip_prefix("--ca-cert=") {
+            ca_cert = Some(std::path::PathBuf::from(val));
+        } else if arg == "--sni" {
+            sni = Some(args.next().ok_or_else(usage)?);
+        } else if let Some(val) = arg.strip_prefix("--sni=") {
+            sni = Some(val.to_string());
         } else if arg == "--allow-dir" {
             allow_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--allow-dir=") {
@@ -451,17 +517,19 @@ fn main() -> io::Result<()> {
             };
         } else if arg.starts_with('-') {
             return Err(usage());
-        } else if addr.is_none() {
-            addr = Some(
-                arg.parse::<SocketAddr>()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-            );
+        } else if raw_addr.is_none() {
+            raw_addr = Some(arg);
         } else if device.is_none() {
             device = Some(arg);
         } else {
             return Err(usage());
         }
     }
+    let (address, resolved_host) = match raw_addr.as_deref() {
+        Some(raw) => resolve_endpoint(raw)?,
+        None => (([127, 0, 0, 1], 7878).into(), None),
+    };
+    let effective_sni = sni.or(resolved_host);
     let allow_root = match allow_dir {
         Some(p) => Some(plugins::files::validate_root(&p)?),
         None => None,
@@ -474,14 +542,13 @@ fn main() -> io::Result<()> {
             .set_local_enabled(name, false)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
-    let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
-    exchange(
-        address,
-        device.as_deref(),
-        hub_fp.as_deref(),
+    let opts = ConnectOpts {
+        hub_fingerprint: hub_fp.as_deref(),
+        ca_cert: ca_cert.as_deref(),
+        sni: effective_sni.as_deref(),
         transport,
-        &mut registry,
-    )?;
+    };
+    exchange(address, device.as_deref(), opts, &mut registry)?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -503,7 +570,13 @@ mod tests {
             stream.write_all(response).unwrap();
         });
         let mut registry = plugins::PluginRegistry::new();
-        let result = exchange(address, None, None, Transport::Tls, &mut registry);
+        let opts = ConnectOpts {
+            hub_fingerprint: None,
+            ca_cert: None,
+            sni: None,
+            transport: Transport::Tls,
+        };
+        let result = exchange(address, None, opts, &mut registry);
         server.join().unwrap();
         result
     }
@@ -524,18 +597,26 @@ mod tests {
     #[test]
     fn rejects_non_loopback_address() {
         let mut registry = plugins::PluginRegistry::new();
+        let opts = ConnectOpts {
+            hub_fingerprint: None,
+            ca_cert: None,
+            sni: None,
+            transport: Transport::Tls,
+        };
         assert_eq!(
-            exchange(
-                "192.0.2.1:7878".parse().unwrap(),
-                None,
-                None,
-                Transport::Tls,
-                &mut registry
-            )
-            .unwrap_err()
-            .kind(),
+            exchange("192.0.2.1:7878".parse().unwrap(), None, opts, &mut registry)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn resolves_localhost_dns() {
+        let (addr, host) = resolve_endpoint("localhost:7878").unwrap();
+        assert_eq!(addr.port(), 7878);
+        assert!(addr.ip().is_loopback());
+        assert_eq!(host.as_deref(), Some("localhost"));
     }
 
     #[test]
@@ -556,12 +637,17 @@ mod tests {
             assert!(!retryable(kind));
         }
         let mut registry = plugins::PluginRegistry::new();
+        let opts = ConnectOpts {
+            hub_fingerprint: None,
+            ca_cert: None,
+            sni: None,
+            transport: Transport::Tls,
+        };
         assert_eq!(
             exchange(
                 "127.0.0.1:0".parse().unwrap(),
                 Some("bad name"),
-                None,
-                Transport::Tls,
+                opts,
                 &mut registry
             )
             .unwrap_err()
