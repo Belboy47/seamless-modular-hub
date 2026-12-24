@@ -419,11 +419,12 @@ fn main() -> io::Result<()> {
     let mut web = false;
     let mut once = false;
     let mut threaded = false;
+    let mut allow_remote = false;
     let mut addr = None;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-server [loopback-address:port] [--once] [--threaded] [--dashboard]",
+            "usage: smh-server [address:port] [--once] [--threaded] [--dashboard] [--allow-remote]",
         )
     };
     for arg in env::args().skip(1) {
@@ -431,12 +432,16 @@ fn main() -> io::Result<()> {
             "--dashboard" if !web => web = true,
             "--once" if !once => once = true,
             "--threaded" if !threaded => threaded = true,
+            "--allow-remote" if !allow_remote => allow_remote = true,
             _ if addr.is_none() => addr = Some(arg.parse::<SocketAddr>().map_err(|_| invalid())?),
             _ => return Err(invalid()),
         }
     }
+    if allow_remote && !web {
+        return Err(invalid());
+    }
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
-    if !address.ip().is_loopback() {
+    if !address.ip().is_loopback() && !allow_remote {
         return Err(invalid());
     }
     let listener = TcpListener::bind(address)?;

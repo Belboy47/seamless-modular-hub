@@ -85,12 +85,6 @@ fn session(
     allow_root: Option<&std::path::Path>,
     attempt: &mut u32,
 ) -> io::Result<()> {
-    if !address.ip().is_loopback() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the initial prototype supports only loopback addresses",
-        ));
-    }
     if let Some(id) = device {
         if id.is_empty()
             || id.len() > 32
@@ -109,6 +103,12 @@ fn session(
     } else {
         None
     };
+    if !address.ip().is_loopback() && expected_hub.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-loopback connections require TLS (--hub-fingerprint or pinned hub identity)",
+        ));
+    }
     let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
