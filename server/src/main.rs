@@ -48,6 +48,7 @@ impl Drop for Device {
 }
 mod dashboard;
 mod tls;
+mod ws;
 fn valid_id(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name
@@ -91,7 +92,7 @@ fn check(actual: &[u8], expected: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-trait BlockingStream: Read + Write {
+pub(crate) trait BlockingStream: Read + Write {
     fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
     fn clone_stop_socket(&self) -> io::Result<socket2::Socket>;
 }
@@ -120,17 +121,29 @@ fn handle_client(stream: TcpStream, once: bool) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     if let Some(cfg) = tls::config() {
         let conn = rustls::ServerConnection::new(cfg).map_err(io::Error::other)?;
-        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-        return handle_client_io(&mut tls_stream, once);
+        let tls_stream = rustls::StreamOwned::new(conn, stream);
+        return dispatch_blocking(tls_stream, once);
     }
-    let mut stream = stream;
-    handle_client_io(&mut stream, once)
+    dispatch_blocking(stream, once)
 }
 
-fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result<()> {
+fn dispatch_blocking<S: BlockingStream>(mut stream: S, once: bool) -> io::Result<()> {
     let mut greeting = [0; HELLO.len()];
-    let mut rpc_rx = None;
     stream.read_exact(&mut greeting)?;
+    if &greeting == b"GET /w" {
+        let mut ws_stream = ws::WsBlockingStream::accept(stream, &greeting)?;
+        ws_stream.read_exact(&mut greeting)?;
+        return handle_client_io(&mut ws_stream, once, greeting);
+    }
+    handle_client_io(&mut stream, once, greeting)
+}
+
+fn handle_client_io<S: BlockingStream>(
+    stream: &mut S,
+    once: bool,
+    greeting: [u8; HELLO.len()],
+) -> io::Result<()> {
+    let mut rpc_rx = None;
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         stream.read_exact(&mut id)?;
@@ -273,12 +286,28 @@ async fn session(stream: tokio::net::TcpStream, once: bool) -> io::Result<()> {
     if let Some(cfg) = tls::config() {
         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
         let tls_stream = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(stream)).await??;
-        return session_io(tls_stream, once).await;
+        return dispatch_async(tls_stream, once).await;
     }
-    session_io(stream, once).await
+    dispatch_async(stream, once).await
 }
 
-async fn session_io<S>(mut stream: S, once: bool) -> io::Result<()>
+async fn dispatch_async<S>(mut stream: S, once: bool) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::{io::AsyncReadExt, time::timeout};
+    let mut greeting = [0; HELLO.len()];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
+    if &greeting == b"GET /w" {
+        let mut ws_stream =
+            timeout(IO_TIMEOUT, ws::WsAsyncStream::accept(stream, &greeting)).await??;
+        timeout(IO_TIMEOUT, ws_stream.read_exact(&mut greeting)).await??;
+        return session_io(ws_stream, once, greeting).await;
+    }
+    session_io(stream, once, greeting).await
+}
+
+async fn session_io<S>(mut stream: S, once: bool, greeting: [u8; HELLO.len()]) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -286,10 +315,8 @@ where
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
     };
-    let mut greeting = [0; HELLO.len()];
     let mut cancel = None;
     let mut rpc_rx = None;
-    timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         timeout(IO_TIMEOUT, stream.read_exact(&mut id)).await??;

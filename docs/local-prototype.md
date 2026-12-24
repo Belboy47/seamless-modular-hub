@@ -124,3 +124,9 @@ Run `cargo build --locked`, then `python scripts/mcp.py` and `python scripts/mcp
 The test pairs one temporary device and lists an approved directory. It then creates a second integration and initializes it with its own bearer token. Both can list the same directory. Disabling the files plugin on the device blocks both integrations. After re-enabling files, revoking only the second token returns HTTP 401 on its next file request while the first token still works on the same running device.
 
 This covers two local MCP identities with sequential requests. It does not exercise cloud provider onboarding, concurrent calls or separate plugin permissions per integration.
+
+## Alternative transport: WebSocket-over-TLS (`--transport ws`)
+
+`smh-server` automatically accepts both raw TLS and RFC 6455 WebSocket-over-TLS (`GET /ws HTTP/1.1` Upgrade) on the same listener in both Tokio and `--threaded` modes. Pass `--transport ws` (or `SMH_TRANSPORT=ws`) to `smh-client` to tunnel the authenticated device session inside WebSocket binary frames over TLS 1.3 (suitable for port `443` / restricted networks).
+
+Run `python scripts/transport-compare.py` and `python scripts/transport-compare.py --threaded` to compare raw TLS vs. WSS latency, hub-restart recovery, multi-integration access, and live revocation. See `docs/transport-comparison.md` for measured results and trade-offs.

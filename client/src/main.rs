@@ -12,8 +12,15 @@ const MAX_RPC_BYTES: usize = 65_536;
 
 mod plugins;
 mod tls;
+mod ws;
 
-trait ClientStream: Read + Write {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Tls,
+    Ws,
+}
+
+pub(crate) trait ClientStream: Read + Write {
     fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
 }
 
@@ -57,13 +64,21 @@ fn exchange(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
+    transport: Transport,
     registry: &mut plugins::PluginRegistry,
 ) -> io::Result<()> {
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, hub_fingerprint, registry, &mut attempt) {
+        match session(
+            address,
+            device,
+            hub_fingerprint,
+            transport,
+            registry,
+            &mut attempt,
+        ) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -82,6 +97,7 @@ fn session(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
+    transport: Transport,
     registry: &mut plugins::PluginRegistry,
     attempt: &mut u32,
 ) -> io::Result<()> {
@@ -118,6 +134,10 @@ fn session(
         if should_pin {
             tls::save_pinned(address, fp)?;
         }
+        if transport == Transport::Ws {
+            let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &address.to_string())?;
+            return session_io(&mut ws_stream, address, device, Some(fp), registry, attempt);
+        }
         return session_io(
             &mut tls_stream,
             address,
@@ -126,6 +146,10 @@ fn session(
             registry,
             attempt,
         );
+    }
+    if transport == Transport::Ws {
+        let mut ws_stream = ws::WsClientStream::upgrade(stream, &address.to_string())?;
+        return session_io(&mut ws_stream, address, device, None, registry, attempt);
     }
     session_io(&mut stream, address, device, None, registry, attempt)
 }
@@ -376,7 +400,7 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>] [--disable-plugin <name>]",
+            "usage: smh-client [address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>] [--disable-plugin <name>] [--transport <tls|ws>]",
         )
     };
     let mut args = env::args().skip(1);
@@ -388,6 +412,11 @@ fn main() -> io::Result<()> {
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut transport = match env::var("SMH_TRANSPORT").ok().as_deref() {
+        None | Some("") | Some("tls") => Transport::Tls,
+        Some("ws") | Some("wss") => Transport::Ws,
+        _ => return Err(usage()),
+    };
     let mut disabled_plugins: Vec<String> = env::var("SMH_DISABLE_PLUGINS")
         .unwrap_or_default()
         .split(',')
@@ -408,6 +437,18 @@ fn main() -> io::Result<()> {
             disabled_plugins.push(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--disable-plugin=") {
             disabled_plugins.push(val.to_string());
+        } else if arg == "--transport" {
+            transport = match args.next().ok_or_else(usage)?.as_str() {
+                "tls" => Transport::Tls,
+                "ws" | "wss" => Transport::Ws,
+                _ => return Err(usage()),
+            };
+        } else if let Some(val) = arg.strip_prefix("--transport=") {
+            transport = match val {
+                "tls" => Transport::Tls,
+                "ws" | "wss" => Transport::Ws,
+                _ => return Err(usage()),
+            };
         } else if arg.starts_with('-') {
             return Err(usage());
         } else if addr.is_none() {
@@ -434,7 +475,13 @@ fn main() -> io::Result<()> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
-    exchange(address, device.as_deref(), hub_fp.as_deref(), &mut registry)?;
+    exchange(
+        address,
+        device.as_deref(),
+        hub_fp.as_deref(),
+        transport,
+        &mut registry,
+    )?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -456,7 +503,7 @@ mod tests {
             stream.write_all(response).unwrap();
         });
         let mut registry = plugins::PluginRegistry::new();
-        let result = exchange(address, None, None, &mut registry);
+        let result = exchange(address, None, None, Transport::Tls, &mut registry);
         server.join().unwrap();
         result
     }
@@ -478,9 +525,15 @@ mod tests {
     fn rejects_non_loopback_address() {
         let mut registry = plugins::PluginRegistry::new();
         assert_eq!(
-            exchange("192.0.2.1:7878".parse().unwrap(), None, None, &mut registry)
-                .unwrap_err()
-                .kind(),
+            exchange(
+                "192.0.2.1:7878".parse().unwrap(),
+                None,
+                None,
+                Transport::Tls,
+                &mut registry
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -508,6 +561,7 @@ mod tests {
                 "127.0.0.1:0".parse().unwrap(),
                 Some("bad name"),
                 None,
+                Transport::Tls,
                 &mut registry
             )
             .unwrap_err()
