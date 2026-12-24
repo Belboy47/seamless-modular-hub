@@ -89,6 +89,11 @@ fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::
     }
     let mut response = [0; ACK.len()];
     stream.read_exact(&mut response)?;
+    if let Some(id) = device {
+        if &response == b"ID\n" {
+            authenticate(&mut stream, address, id, &mut response)?;
+        }
+    }
     if device.is_some() && &response == b"NO\n" {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -118,6 +123,100 @@ fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::
             *attempt = 0;
             std::thread::sleep(Duration::from_secs(10));
         }
+    }
+    Ok(())
+}
+
+fn device_key(address: SocketAddr, id: &str) -> io::Result<ed25519_dalek::SigningKey> {
+    use std::fs;
+    let base = env::var_os("SMH_KEY_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var_os(if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else {
+                "HOME"
+            })
+            .map(|p| std::path::PathBuf::from(p).join(".smh").join("keys"))
+        })
+        .ok_or_else(|| io::Error::other("no key directory"))?;
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.recursive(true).create(&base)?;
+    let label = format!("{address}/{id}");
+    let file: String = label.bytes().map(|b| format!("{b:02x}")).collect();
+    let path = base.join(format!("{file}.key"));
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut seed = [0; 32];
+    match opts.write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            getrandom::fill(&mut seed)
+                .map_err(|_| io::Error::other("random source unavailable"))?;
+            f.write_all(&seed)?;
+            f.sync_all()?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut f = fs::File::open(path)?;
+            if f.metadata()?.len() != 32 {
+                return Err(io::Error::other("invalid device key file"));
+            }
+            f.read_exact(&mut seed)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+fn authenticate(
+    stream: &mut TcpStream,
+    address: SocketAddr,
+    id: &str,
+    response: &mut [u8; 3],
+) -> io::Result<()> {
+    use ed25519_dalek::Signer;
+    let key = device_key(address, id)?;
+    let mut nonce = [0; 35];
+    nonce[..3].copy_from_slice(response);
+    stream.read_exact(&mut nonce[3..])?;
+    let mut raw = [0; 32];
+    raw[..id.len()].copy_from_slice(id.as_bytes());
+    let msg = [b"SMH local v1".as_slice(), &raw, &nonce].concat();
+    stream.write_all(key.verifying_key().as_bytes())?;
+    stream.write_all(&key.sign(&msg).to_bytes())?;
+    stream.read_exact(response)?;
+    if response == b"PC\n" {
+        let mut bytes = [0; 10];
+        stream.read_exact(&mut bytes)?;
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::other("invalid pairing code"));
+        }
+        let code = std::str::from_utf8(&bytes).unwrap();
+        println!("PAIR {code}\nhttp://127.0.0.1:8787/pair?code={code}\nVerify the code before approving. Expires in five minutes.");
+        io::stdout().flush()?;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            stream.write_all(b"?")?;
+            stream.read_exact(&mut response[..1])?;
+            if response[0] != b'.' {
+                stream.read_exact(&mut response[1..])?;
+                break;
+            }
+        }
+    }
+    if response == b"NO\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pairing denied, expired or device identity already in use",
+        ));
     }
     Ok(())
 }

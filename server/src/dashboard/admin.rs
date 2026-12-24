@@ -63,6 +63,45 @@ impl Admin {
                 None,
             )
         };
+
+        if r.method() == &Method::Get && (r.url() == "/pair" || r.url().starts_with("/pair?code="))
+        {
+            let code = r
+                .url()
+                .strip_prefix("/pair?code=")
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if !code.bytes().all(|b| b.is_ascii_hexdigit()) || code.len() > 10 {
+                return Ok(empty(400));
+            }
+            if !self.signed_in(r) {
+                return Ok((
+                    200,
+                    include_str!("login.html")
+                        .replace("@message", "Sign in to review the device.")
+                        .replace(
+                            "action=\"/login\"",
+                            &format!("action=\"/login?code={code}\""),
+                        ),
+                    None,
+                ));
+            }
+            let content = if code.is_empty() {
+                r#"<h1>Pair a device</h1><form action="/pair"><label>Enter the code shown by your client<input name="code" required maxlength="10"></label><button>Review device</button></form>"#.to_string()
+            } else {
+                super::pair::review(&code).unwrap_or_else(||"<h1>Code unavailable</h1><p>Check the code or start a new pairing request.</p>".into())
+            };
+            let template = include_str!("login.html")
+                .split("<h1>")
+                .next()
+                .unwrap()
+                .replace("Sign in |", "Pair device |");
+            return Ok((
+                200,
+                format!("{template}{content}<a href=\"/\">Back to devices</a></main></html>"),
+                None,
+            ));
+        }
         if r.method() == &Method::Get && r.url() == "/" {
             return Ok(if self.signed_in(r) {
                 (200, super::page(), None)
@@ -81,7 +120,11 @@ impl Admin {
                 Some("smh_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict".into()),
             ));
         }
-        if r.url() != "/login"
+        let action = matches!(r.url(), "/approve" | "/deny" | "/revoke");
+        if action && !self.signed_in(r) {
+            return Ok(empty(403));
+        }
+        if !(action || r.url() == "/login" || r.url().starts_with("/login?code="))
             || header(r, "Content-Type") != Some("application/x-www-form-urlencoded")
             || !matches!(r.body_length(), Some(1..=2048))
         {
@@ -89,7 +132,7 @@ impl Admin {
         }
         self.failures
             .retain(|t| t.elapsed() < Duration::from_secs(60));
-        if self.failures.len() >= 5 {
+        if !action && self.failures.len() >= 5 {
             return Ok(login(429, "Too many attempts. Try again in one minute."));
         }
         let mut body = Vec::new();
@@ -98,6 +141,20 @@ impl Admin {
             return Ok(empty(400));
         }
         let fields = form_urlencoded::parse(&body).collect::<std::collections::HashMap<_, _>>();
+        if action {
+            let Some(code) = fields.get("code") else {
+                return Ok(empty(400));
+            };
+            return Ok(if super::pair::action(r.url(), code)? {
+                empty(303)
+            } else {
+                (
+                    409,
+                    "Request expired or already handled. <a href='/'>Devices</a>".into(),
+                    None,
+                )
+            });
+        }
         let supplied = fields
             .get("password")
             .map(|v| v.as_bytes())
@@ -129,7 +186,17 @@ impl Admin {
  }
             if let Some(value) = cookie {
                 response.add_header(Header::from_bytes("Set-Cookie", value).unwrap());
-                response.add_header("Location: /".parse::<Header>().unwrap());
+            }
+            if code == 303 {
+                let mut location = "Location: /".to_string();
+                if let Some(c) = req
+                    .url()
+                    .strip_prefix("/login?code=")
+                    .filter(|v| v.len() <= 10 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    location.push_str(&format!("pair?code={c}"));
+                }
+                response.add_header(location.parse::<Header>().unwrap());
             }
             let _ = req.respond(response);
         }

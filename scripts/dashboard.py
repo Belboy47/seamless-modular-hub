@@ -1,7 +1,9 @@
 """Run after cargo build with the local dashboard port free."""
 from http.client import HTTPConnection
 from pathlib import Path
-from socket import create_connection
+from queue import Queue
+from threading import Thread
+from time import sleep
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
 from contextlib import contextmanager
@@ -21,8 +23,8 @@ if sys.platform == "win32":
 
 
 @contextmanager
-def hub(directory):
-    p = Popen([exe, "127.0.0.1:0", "--dashboard"], cwd=directory, env=env,
+def hub(directory, port=0):
+    p = Popen([exe, f"127.0.0.1:{port}", "--dashboard", *sys.argv[1:]], cwd=directory, env=env,
               stdout=PIPE, text=True)
     try:
         line = p.stdout.readline()
@@ -34,19 +36,52 @@ def hub(directory):
         p.stdout.close()
 
 
-def page(host="127.0.0.1:8787", status=200, path="/", secret=password, source=origin):
+@contextmanager
+def client(directory, port):
+    binary = exe.with_name(exe.name.replace("server", "client"))
+    p = Popen([binary, f"127.0.0.1:{port}", "office"],
+              env=dict(os.environ, SMH_KEY_DIR=str(directory)),
+              text=True, stdout=PIPE)
+    lines = Queue()
+
+    def read():
+        for line in p.stdout:
+            lines.put(line.strip())
+        lines.put(None)
+
+    def expect(prefix):
+        while True:
+            line = lines.get(timeout=18)
+            assert line is not None, prefix
+            if line.startswith(prefix):
+                return line
+
+    Thread(target=read, daemon=True).start()
+    try:
+        yield p, expect
+    finally:
+        p.kill()
+        p.wait(timeout=5)
+
+
+def page(host="127.0.0.1:8787", status=200, path="/", secret=password, source=origin, code=None):
     global cookie
     c = HTTPConnection("127.0.0.1", 8787, timeout=5)
     try:
         headers = {"Host": host, "Cookie": cookie}
-        if path == "/":
-            c.request("GET", "/", headers=headers)
+        if path == "/" or path.startswith("/pair"):
+            c.request("GET", path, headers=headers)
         else:
             headers.update({"Origin": source, "Content-Type": "application/x-www-form-urlencoded"})
-            c.request("POST", path, urlencode(dict(user="admin", password=secret)) if path == "/login" else "", headers)
+            data = dict(user="admin", password=secret) if path.startswith("/login") else {}
+            if code:
+                data = dict(code=code)
+            c.request("POST", path, urlencode(data), headers)
         response = c.getresponse()
         assert response.status == status, response.status
-        if status == 303:
+        if path.startswith("/login?") and status == 303:
+            assert response.getheader("Location") == path.replace("/login", "/pair")
+        if status == 303 and response.getheader("Set-Cookie"):
             value = response.getheader("Set-Cookie")
             assert "HttpOnly" in value and "SameSite=Strict" in value
             cookie = value.split(";")[0]
@@ -77,19 +112,45 @@ with TemporaryDirectory() as directory:
         assert cookie != old
         assert "Waiting for a named client" in page()
         page("example.invalid", 404)
-        with create_connection(("127.0.0.1", port), timeout=5) as s:
-            s.sendall(b"DEVICE" + b"office".ljust(32, b"\0"))
-            assert s.makefile("rb").readline() == b"OK\n"
+        with client(directory, port) as (proc, expect):
+            code = expect("PAIR ").split()[1]
+            link = "/pair?code=" + code
+            assert expect("http") == origin + link
+            page(status=303, path="/logout")
+            assert "Administrator sign-in" in page(path=link)
+            page(status=403, path="/approve", code=code)
+            page(status=303, path="/login?code=" + code)
+            assert "Pair office?" in page(path=link)
+            assert "Pair office?" in page(path=link.lower())
+            assert "Enter the code" in page(path="/pair")
+            assert "0 online" in page() and "Revoke" not in page()
+            page(status=403, path="/approve", code=code, source="https://example.invalid")
+            page(status=303, path="/approve", code=code)
+            page(status=409, path="/approve", code=code)
+            expect("ONLINE office")
             html = page()
             assert "office" in html and "1 online" in html
             server.kill()
             server.wait(timeout=5)
-    with hub(directory):
+    with hub(directory, port):
         logged_out = page()
         assert "Administrator sign-in" in logged_out and "office" not in logged_out
         page(status=303, path="/login")
         html = page()
         assert "office" in html and "0 online" in html and ">Offline<" in html
+        with client(Path(directory)/"other", port) as (proc, expect):
+            assert proc.wait(timeout=5) != 0
+        with client(directory, port) as (proc, expect):
+            expect("ONLINE office")
+            page(status=303, path="/revoke", code="office")
+            for _ in range(30):
+                if "0 online" in page():
+                    break
+                sleep(.1)
+            assert "0 online" in page() and "Unpaired" in page()
+            code = expect("PAIR ").split()[1]
+            page(status=303, path="/deny", code=code)
+            assert proc.wait(timeout=5) != 0
         page(status=303, path="/logout")
         for _ in range(5):
             page(status=401, path="/login", secret="wrong")

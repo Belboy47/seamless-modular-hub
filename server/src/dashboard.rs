@@ -6,6 +6,7 @@ use std::{
 };
 use tiny_http::Server;
 mod admin;
+pub mod pair;
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 
@@ -24,7 +25,7 @@ pub fn start() -> io::Result<()> {
     let host = "127.0.0.1:8787";
     let server = Server::http(host).map_err(io::Error::other)?;
     let db = Connection::open("smh.sqlite3").map_err(io::Error::other)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL)")
+    db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS paired(name TEXT PRIMARY KEY NOT NULL,pub BLOB NOT NULL)")
         .map_err(io::Error::other)?;
     {
         let mut q = db
@@ -65,11 +66,12 @@ fn page() -> String {
         let status = if *offline { "Offline" } else { "Online" };
         // IDs are restricted to ASCII letters, digits, underscores and hyphens on input and load.
         rows.push_str(&format!(
-            "<tr><td>{id}</td><td><span class='{status}'>{status}</span></td></tr>"
+            "<tr><td>{id}</td><td><span class='{status}'>{status}</span></td><td>{}</td></tr>",
+            pair::control(id)
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=2>Waiting for a named client. Try <code>smh-client 127.0.0.1:7878 office</code> on the default port.</td></tr>");
+        rows.push_str("<tr><td colspan=3>Waiting for a named client. Try <code>smh-client 127.0.0.1:7878 office</code> on the default port.</td></tr>");
     }
     include_str!("dashboard.html")
         .replace("@online", &online.to_string())

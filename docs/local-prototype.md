@@ -27,7 +27,7 @@ cargo run -p smh-client -- 127.0.0.1:7878
 
 The client sends a fixed greeting, receives an acknowledgement, and disconnects. The server supports concurrent connections. After HELLO and OK, persistent clients can send PING and receive PONG (each frame ends with LF). Send a ping within 60 seconds to keep the session open. See the [threaded comparison](comparison.md) for measurements and reproduction steps. Use Ctrl+C to stop the server. Add `--once` after the server address to exit after one connection.
 
-The prototype binds and connects only to loopback addresses. It has no device authentication, encryption, remote execution, plugin runtime, or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
+The prototype binds and connects only to loopback addresses. Dashboard mode authenticates named clients. There is no encryption, remote execution, plugin runtime or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
 
 ## Windows smoke test
 
@@ -39,7 +39,7 @@ With both executables built in debug mode, run:
 
 The script starts the server on an available loopback port, runs the client, verifies the acknowledgement and both exit codes, and shuts down the test server. The initial Windows validation passed the workspace build, formatting check, Clippy, all five unit tests and the executable greeting exchange.
 
-## Named sessions
+## Named sessions without --dashboard
 
 Run the default server and then run this command in another terminal.
 
@@ -76,10 +76,23 @@ try {
 }
 ```
 
-One browser session is active at a time. Sign-in replaces the previous session. Logout, restart or eight hours invalidate it. Five failed attempts in a rolling minute temporarily block sign-in. The HTTP dashboard is for trusted loopback development only. Do not expose it through a proxy. Device connections remain unauthenticated.
+One browser session is active at a time. Sign-in replaces the previous session. Logout, restart or eight hours invalidate it. Five failed attempts in a rolling minute temporarily block sign-in. The HTTP dashboard is for trusted loopback development only. Do not expose it through a proxy. Dashboard mode requires pairing. The standalone benchmark mode is unauthenticated.
 
 Visit http://127.0.0.1:8787/ on the same machine. In another terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`. The view refreshes every five seconds. Stop both with Ctrl+C.
 
-Dashboard mode saves up to 4096 distinct device names in smh.sqlite3 in the server working directory. Start from the same directory to reuse history. All devices start offline. Only names persist. Local clients can still submit names without authentication, so use a trusted development machine. Without --dashboard the registry remains in memory. The dashboard requires continuous server mode.
+Dashboard mode saves up to 4096 distinct device names in smh.sqlite3 in the server working directory. Start from the same directory to reuse history. All devices start offline. The database also stores approved device public keys. Existing names alone never grant access. Without --dashboard the registry remains in memory. The dashboard requires continuous server mode.
 
 Run `python scripts/dashboard.py` after cargo build with port 8787 free to verify the view and restart behavior using a temporary database.
+
+## Pair a device locally
+
+1. Run the dashboard server as above. In a second terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`.
+2. Open the link printed by the client on this computer or choose **Pair a device** and type the ten-character code. Sign in if prompted. Check the device name and code against the client before approving. Opening the link alone grants no access.
+3. Approve or deny within five minutes. Pending requests require a live client and expire on hub restart. The client polls once per second. A denied request stops the client.
+4. Restart the client with the same address and name. A fresh signed challenge checks its key on each connection. Use **Revoke** to forget the public key and terminate access. A retrying client may request pairing again. It needs fresh approval.
+
+The private Ed25519 seed is a raw file in the user profile under `%LOCALAPPDATA%\.smh\keys` on Windows or `~/.smh/keys` on Unix. SMH_KEY_DIR overrides that directory. Protect the directory and never commit or share the files. Key filenames depend on the hub address, port and device name. If a key is lost, revoke the old entry before pairing the replacement. Adding a device with an already paired name and a different key is rejected.
+
+This development protocol proves possession of the device key to the hub. It does not authenticate the hub to the device or protect the channel against interception. Stay on trusted loopback. Running without --dashboard uses the older anonymous benchmark protocol and does not enforce approval.
+
+Run `python scripts/dashboard.py` and `python scripts/dashboard.py --threaded` separately after building to exercise both implementations with temporary keys and databases.

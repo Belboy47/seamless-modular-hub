@@ -21,6 +21,7 @@ static DEVICES: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::
 struct Device(String);
 impl Drop for Device {
     fn drop(&mut self) {
+        dashboard::pair::disconnect(&self.0);
         let mut map = DEVICES.lock().unwrap();
         map.insert(self.0.clone(), false);
         eprintln!("OFFLINE {}", self.0);
@@ -79,7 +80,38 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         stream.read_exact(&mut id)?;
-        match register(id) {
+        let result = if dashboard::pair::enabled() {
+            let nonce = dashboard::pair::challenge()?;
+            stream.write_all(&nonce)?;
+            let mut reply = [0; 96];
+            stream.read_exact(&mut reply)?;
+            match dashboard::pair::Proof::verify(id, nonce, reply) {
+                Ok(proof) => {
+                    if let Some(notice) = proof.notice() {
+                        stream.write_all(notice.as_bytes())?;
+                        loop {
+                            let mut poll = [0; 1];
+                            stream.read_exact(&mut poll)?;
+                            check(&poll, b"?")?;
+                            if !proof.waiting() {
+                                break;
+                            }
+                            stream.write_all(b".")?;
+                        }
+                    }
+                    proof.attach(
+                        dashboard::pair::Stop::Blocking(
+                            socket2::SockRef::from(&stream).try_clone()?,
+                        ),
+                        id,
+                    )
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            register(id)
+        };
+        match result {
             Ok(d) => Some(d),
             Err(e) => {
                 stream.write_all(b"NO\n")?;
@@ -87,11 +119,49 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
             }
         }
     } else {
+        if dashboard::pair::enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named device required",
+            ));
+        }
         check(&greeting, HELLO)?;
         None
     };
     stream.write_all(ACK)?;
     if once {
+        return Ok(());
+    }
+    if dashboard::pair::enabled() {
+        let device = _device.as_ref().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(400)))?;
+        let mut frame = [0; PING.len()];
+        let mut used = 0;
+        let mut last = std::time::Instant::now();
+        while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
+            match stream.read(&mut frame[used..]) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            }
+            if used == frame.len() {
+                check(&frame, PING)?;
+                if !dashboard::pair::active(&device.0) {
+                    break;
+                }
+                stream.write_all(PONG)?;
+                used = 0;
+                last = std::time::Instant::now();
+            }
+        }
         return Ok(());
     }
     stream.set_read_timeout(Some(IDLE))?;
@@ -111,11 +181,40 @@ async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()
     };
     stream.set_nodelay(true)?;
     let mut greeting = [0; HELLO.len()];
+    let mut cancel = None;
     timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
         timeout(IO_TIMEOUT, stream.read_exact(&mut id)).await??;
-        match register(id) {
+        let result = if dashboard::pair::enabled() {
+            let nonce = dashboard::pair::challenge()?;
+            timeout(IO_TIMEOUT, stream.write_all(&nonce)).await??;
+            let mut reply = [0; 96];
+            timeout(IO_TIMEOUT, stream.read_exact(&mut reply)).await??;
+            match dashboard::pair::Proof::verify(id, nonce, reply) {
+                Ok(proof) => {
+                    if let Some(notice) = proof.notice() {
+                        timeout(IO_TIMEOUT, stream.write_all(notice.as_bytes())).await??;
+                        loop {
+                            let mut poll = [0; 1];
+                            timeout(IO_TIMEOUT, stream.read_exact(&mut poll)).await??;
+                            check(&poll, b"?")?;
+                            if !proof.waiting() {
+                                break;
+                            }
+                            timeout(IO_TIMEOUT, stream.write_all(b".")).await??;
+                        }
+                    }
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    cancel = Some(rx);
+                    proof.attach(dashboard::pair::Stop::Async(tx), id)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            register(id)
+        };
+        match result {
             Ok(d) => Some(d),
             Err(e) => {
                 timeout(IO_TIMEOUT, stream.write_all(b"NO\n")).await??;
@@ -123,20 +222,33 @@ async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()
             }
         }
     } else {
+        if dashboard::pair::enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named device required",
+            ));
+        }
         check(&greeting, HELLO)?;
         None
     };
-    timeout(IO_TIMEOUT, stream.write_all(ACK)).await??;
-    if once {
-        return Ok(());
+    let run = async {
+        timeout(IO_TIMEOUT, stream.write_all(ACK)).await??;
+        if once {
+            return Ok(());
+        }
+        let mut buf = [0; PING.len()];
+        while timeout(IDLE, stream.read(&mut buf[..1])).await?? != 0 {
+            timeout(IDLE, stream.read_exact(&mut buf[1..])).await??;
+            check(&buf, PING)?;
+            timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
+        }
+        Ok(())
+    };
+    if let Some(rx) = cancel {
+        tokio::select! {biased; _=rx=>Ok(()),r=run=>r}
+    } else {
+        run.await
     }
-    let mut buf = [0; PING.len()];
-    while timeout(IDLE, stream.read(&mut buf[..1])).await?? != 0 {
-        timeout(IDLE, stream.read_exact(&mut buf[1..])).await??;
-        check(&buf, PING)?;
-        timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
-    }
-    Ok(())
 }
 
 fn finish(peer: SocketAddr, result: io::Result<()>) -> io::Result<()> {
