@@ -20,13 +20,14 @@ pub fn remember(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn start() -> io::Result<()> {
+pub fn start() -> io::Result<String> {
     let admin = admin::Admin::load()?;
     let host = "127.0.0.1:8787";
     let server = Server::http(host).map_err(io::Error::other)?;
     let db = Connection::open("smh.sqlite3").map_err(io::Error::other)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS paired(name TEXT PRIMARY KEY NOT NULL,pub BLOB NOT NULL)")
         .map_err(io::Error::other)?;
+    let fingerprint = crate::tls::init(&db)?;
     {
         let mut q = db
             .prepare("SELECT name FROM devices")
@@ -49,7 +50,7 @@ pub fn start() -> io::Result<()> {
         .name("dashboard".into())
         .spawn(move || admin.serve(server))?;
     eprintln!("Dashboard http://{host}/");
-    Ok(())
+    Ok(fingerprint)
 }
 
 fn page() -> String {
@@ -76,5 +77,6 @@ fn page() -> String {
     include_str!("dashboard.html")
         .replace("@online", &online.to_string())
         .replace("@total", &entries.len().to_string())
+        .replace("@fingerprint", crate::tls::fingerprint_hex().unwrap_or(""))
         .replace("@rows", &rows)
 }

@@ -73,7 +73,9 @@ impl Proof {
             return Err(invalid());
         }
         let key = reply[..32].try_into().unwrap();
-        let msg = [b"SMH local v1".as_slice(), &raw, &nonce].concat();
+        let hub_fp =
+            crate::tls::fingerprint().ok_or_else(|| io::Error::other("hub tls not initialized"))?;
+        let msg = [b"SMH tls v1".as_slice(), &hub_fp, &raw, &nonce].concat();
         VerifyingKey::from_bytes(&key)
             .map_err(|_| invalid())?
             .verify_strict(

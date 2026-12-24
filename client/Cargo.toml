@@ -7,3 +7,6 @@ license = "MIT"
 [dependencies]
 ed25519-dalek = "2.2"
 getrandom = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+subtle = "2"

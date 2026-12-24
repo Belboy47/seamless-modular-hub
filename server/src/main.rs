@@ -28,6 +28,7 @@ impl Drop for Device {
     }
 }
 mod dashboard;
+mod tls;
 fn valid_id(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name
@@ -71,10 +72,43 @@ fn check(actual: &[u8], expected: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
+trait BlockingStream: Read + Write {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+    fn clone_stop_socket(&self) -> io::Result<socket2::Socket>;
+}
+
+impl BlockingStream for TcpStream {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+    fn clone_stop_socket(&self) -> io::Result<socket2::Socket> {
+        socket2::SockRef::from(self).try_clone()
+    }
+}
+
+impl BlockingStream for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.get_ref().set_read_timeout(dur)
+    }
+    fn clone_stop_socket(&self) -> io::Result<socket2::Socket> {
+        socket2::SockRef::from(self.get_ref()).try_clone()
+    }
+}
+
+fn handle_client(stream: TcpStream, once: bool) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    if let Some(cfg) = tls::config() {
+        let conn = rustls::ServerConnection::new(cfg).map_err(io::Error::other)?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+        return handle_client_io(&mut tls_stream, once);
+    }
+    let mut stream = stream;
+    handle_client_io(&mut stream, once)
+}
+
+fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result<()> {
     let mut greeting = [0; HELLO.len()];
     stream.read_exact(&mut greeting)?;
     let _device = if &greeting == b"DEVICE" && !once {
@@ -100,9 +134,7 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
                         }
                     }
                     proof.attach(
-                        dashboard::pair::Stop::Blocking(
-                            socket2::SockRef::from(&stream).try_clone()?,
-                        ),
+                        dashboard::pair::Stop::Blocking(stream.clone_stop_socket()?),
                         id,
                     )
                 }
@@ -134,7 +166,7 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
     }
     if dashboard::pair::enabled() {
         let device = _device.as_ref().unwrap();
-        stream.set_read_timeout(Some(Duration::from_millis(400)))?;
+        stream.set_read_timeout_opt(Some(Duration::from_millis(400)))?;
         let mut frame = [0; PING.len()];
         let mut used = 0;
         let mut last = std::time::Instant::now();
@@ -164,7 +196,7 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
         }
         return Ok(());
     }
-    stream.set_read_timeout(Some(IDLE))?;
+    stream.set_read_timeout_opt(Some(IDLE))?;
     let mut buf = [0; PING.len()];
     while stream.read(&mut buf[..1])? != 0 {
         stream.read_exact(&mut buf[1..])?;
@@ -174,12 +206,24 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()> {
+async fn session(stream: tokio::net::TcpStream, once: bool) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    if let Some(cfg) = tls::config() {
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let tls_stream = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(stream)).await??;
+        return session_io(tls_stream, once).await;
+    }
+    session_io(stream, once).await
+}
+
+async fn session_io<S>(mut stream: S, once: bool) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
     };
-    stream.set_nodelay(true)?;
     let mut greeting = [0; HELLO.len()];
     let mut cancel = None;
     timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
@@ -300,13 +344,18 @@ fn main() -> io::Result<()> {
         return Err(invalid());
     }
     let listener = TcpListener::bind(address)?;
-    if web {
+    let fingerprint = if web {
         if once {
             return Err(invalid());
         }
-        dashboard::start()?;
-    }
+        Some(dashboard::start()?)
+    } else {
+        None
+    };
     println!("LISTENING {}", listener.local_addr()?);
+    if let Some(fp) = fingerprint {
+        println!("HUB_FINGERPRINT {fp}");
+    }
     io::stdout().flush()?;
     if !threaded {
         listener.set_nonblocking(true)?;

@@ -27,7 +27,7 @@ cargo run -p smh-client -- 127.0.0.1:7878
 
 The client sends a fixed greeting, receives an acknowledgement, and disconnects. The server supports concurrent connections. After HELLO and OK, persistent clients can send PING and receive PONG (each frame ends with LF). Send a ping within 60 seconds to keep the session open. See the [threaded comparison](comparison.md) for measurements and reproduction steps. Use Ctrl+C to stop the server. Add `--once` after the server address to exit after one connection.
 
-The prototype binds and connects only to loopback addresses. Dashboard mode authenticates named clients. There is no encryption, remote execution, plugin runtime or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
+The prototype binds and connects only to loopback addresses. Dashboard mode encrypts the device channel with TLS 1.3, pins the hub certificate fingerprint, and authenticates named clients. The local web dashboard itself remains loopback HTTP, and remote execution, plugin runtime and hosting integration are not yet implemented. It is intended for local development only. Network-facing functionality will need its own design and tests.
 
 ## Windows smoke test
 
@@ -86,13 +86,14 @@ Run `python scripts/dashboard.py` after cargo build with port 8787 free to verif
 
 ## Pair a device locally
 
-1. Run the dashboard server as above. In a second terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`.
-2. Open the link printed by the client on this computer or choose **Pair a device** and type the ten-character code. Sign in if prompted. Check the device name and code against the client before approving. Opening the link alone grants no access.
-3. Approve or deny within five minutes. Pending requests require a live client and expire on hub restart. The client polls once per second. A denied request stops the client.
-4. Restart the client with the same address and name. A fresh signed challenge checks its key on each connection. Use **Revoke** to forget the public key and terminate access. A retrying client may request pairing again. It needs fresh approval.
+1. Run the dashboard server as above. The server prints `HUB_FINGERPRINT <sha256-hex>` and displays the same SHA-256 fingerprint on the dashboard footer. In a second terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office --hub-fingerprint <sha256-hex>` (or set `SMH_HUB_FINGERPRINT`).
+2. The client establishes a TLS 1.3 connection, verifies the hub certificate against the supplied SHA-256 fingerprint, pins it locally under `SMH_KEY_DIR` as `<addr-hex>.hub`, and binds its Ed25519 challenge signature to that hub fingerprint.
+3. Open the link printed by the client on this computer or choose **Pair a device** and type the ten-character code. Sign in if prompted. Check the device name and code against the client before approving. Opening the link alone grants no access.
+4. Approve or deny within five minutes. Pending requests require a live client and expire on hub restart. The client polls once per second. A denied request stops the client.
+5. Restart the client with the same address and name (without needing `--hub-fingerprint` again). It loads the pinned hub fingerprint, verifies the hub TLS certificate on every reconnect, and signs a fresh channel-bound challenge. If the hub certificate changes or a conflicting fingerprint is passed, the client refuses to connect. Use **Revoke** to forget the device public key and terminate access. A retrying client may request pairing again; it needs fresh approval.
 
-The private Ed25519 seed is a raw file in the user profile under `%LOCALAPPDATA%\.smh\keys` on Windows or `~/.smh/keys` on Unix. SMH_KEY_DIR overrides that directory. Protect the directory and never commit or share the files. Key filenames depend on the hub address, port and device name. If a key is lost, revoke the old entry before pairing the replacement. Adding a device with an already paired name and a different key is rejected.
+The hub generates and stores a persistent self-signed Ed25519 TLS certificate and private key in `smh.sqlite3` (`hub_identity` table). The client stores its raw Ed25519 private seed (`.key`) and pinned hub fingerprint (`.hub`) under `%LOCALAPPDATA%\.smh\keys` on Windows or `~/.smh/keys` on Unix (`SMH_KEY_DIR` overrides that directory). Protect the directory and never commit or share key files. Key filenames depend on the hub address, port and device name. If a device key is lost, revoke the old entry before pairing the replacement. Adding a device with an already paired name and a different key is rejected.
 
-This development protocol proves possession of the device key to the hub. It does not authenticate the hub to the device or protect the channel against interception. Stay on trusted loopback. Running without --dashboard uses the older anonymous benchmark protocol and does not enforce approval.
+Dashboard mode encrypts the device channel with TLS 1.3 and mutually authenticates both hub (pinned certificate fingerprint) and device (channel-bound Ed25519 proof). The local HTTP dashboard remains loopback-only. Running without `--dashboard` uses the older unencrypted benchmark protocol and does not enforce approval.
 
-Run `python scripts/dashboard.py` and `python scripts/dashboard.py --threaded` separately after building to exercise both implementations with temporary keys and databases.
+Run `python scripts/dashboard.py` and `python scripts/dashboard.py --threaded` separately after building to exercise both implementations with temporary keys, TLS pins and databases.

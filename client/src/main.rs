@@ -9,6 +9,8 @@ const HELLO: &[u8; 6] = b"HELLO\n";
 const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod tls;
+
 fn retryable(kind: io::ErrorKind) -> bool {
     use io::ErrorKind::*;
     matches!(
@@ -33,12 +35,16 @@ fn delay(attempt: u32, seed: u64) -> Duration {
     Duration::from_millis(ceiling / 2 + seed % (ceiling / 2 + 1))
 }
 
-fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
+fn exchange(
+    address: SocketAddr,
+    device: Option<&str>,
+    hub_fingerprint: Option<&str>,
+) -> io::Result<()> {
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, &mut attempt) {
+        match session(address, device, hub_fingerprint, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -53,7 +59,12 @@ fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
     }
 }
 
-fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::Result<()> {
+fn session(
+    address: SocketAddr,
+    device: Option<&str>,
+    hub_fingerprint: Option<&str>,
+    attempt: &mut u32,
+) -> io::Result<()> {
     if !address.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -73,10 +84,32 @@ fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::
             ));
         }
     }
+    let expected_hub = if device.is_some() || hub_fingerprint.is_some() {
+        tls::resolve_expected(address, hub_fingerprint)?
+    } else {
+        None
+    };
     let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     println!("CONNECTED {address}");
+    if let Some((fp, should_pin)) = expected_hub {
+        let mut tls_stream = tls::connect(stream, address, fp)?;
+        if should_pin {
+            tls::save_pinned(address, fp)?;
+        }
+        return session_io(&mut tls_stream, address, device, Some(fp), attempt);
+    }
+    session_io(&mut stream, address, device, None, attempt)
+}
+
+fn session_io<S: Read + Write>(
+    stream: &mut S,
+    address: SocketAddr,
+    device: Option<&str>,
+    hub_fp: Option<[u8; 32]>,
+    attempt: &mut u32,
+) -> io::Result<()> {
     if let Some(id) = device {
         let mut frame = [0; 38];
         frame[..6].copy_from_slice(b"DEVICE");
@@ -91,7 +124,7 @@ fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::
     stream.read_exact(&mut response)?;
     if let Some(id) = device {
         if &response == b"ID\n" {
-            authenticate(&mut stream, address, id, &mut response)?;
+            authenticate(stream, address, id, hub_fp, &mut response)?;
         }
     }
     if device.is_some() && &response == b"NO\n" {
@@ -127,9 +160,8 @@ fn session(address: SocketAddr, device: Option<&str>, attempt: &mut u32) -> io::
     Ok(())
 }
 
-fn device_key(address: SocketAddr, id: &str) -> io::Result<ed25519_dalek::SigningKey> {
-    use std::fs;
-    let base = env::var_os("SMH_KEY_DIR")
+pub(crate) fn key_dir() -> io::Result<std::path::PathBuf> {
+    env::var_os("SMH_KEY_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             env::var_os(if cfg!(windows) {
@@ -139,7 +171,12 @@ fn device_key(address: SocketAddr, id: &str) -> io::Result<ed25519_dalek::Signin
             })
             .map(|p| std::path::PathBuf::from(p).join(".smh").join("keys"))
         })
-        .ok_or_else(|| io::Error::other("no key directory"))?;
+        .ok_or_else(|| io::Error::other("no key directory"))
+}
+
+fn device_key(address: SocketAddr, id: &str) -> io::Result<ed25519_dalek::SigningKey> {
+    use std::fs;
+    let base = key_dir()?;
     let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -176,20 +213,27 @@ fn device_key(address: SocketAddr, id: &str) -> io::Result<ed25519_dalek::Signin
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
-fn authenticate(
-    stream: &mut TcpStream,
+fn authenticate<S: Read + Write>(
+    stream: &mut S,
     address: SocketAddr,
     id: &str,
+    hub_fp: Option<[u8; 32]>,
     response: &mut [u8; 3],
 ) -> io::Result<()> {
     use ed25519_dalek::Signer;
+    let fp = hub_fp.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "hub requires TLS; pass --hub-fingerprint <sha256-hex>",
+        )
+    })?;
     let key = device_key(address, id)?;
     let mut nonce = [0; 35];
     nonce[..3].copy_from_slice(response);
     stream.read_exact(&mut nonce[3..])?;
     let mut raw = [0; 32];
     raw[..id.len()].copy_from_slice(id.as_bytes());
-    let msg = [b"SMH local v1".as_slice(), &raw, &nonce].concat();
+    let msg = [b"SMH tls v1".as_slice(), &fp, &raw, &nonce].concat();
     stream.write_all(key.verifying_key().as_bytes())?;
     stream.write_all(&key.sign(&msg).to_bytes())?;
     stream.read_exact(response)?;
@@ -222,20 +266,38 @@ fn authenticate(
 }
 
 fn main() -> io::Result<()> {
-    let mut args = env::args().skip(1);
-    let address: SocketAddr = args
-        .next()
-        .unwrap_or_else(|| "127.0.0.1:7878".to_string())
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let device = args.next();
-    if args.next().is_some() {
-        return Err(io::Error::new(
+    let usage = || {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [loopback-address:port] [device-id]",
-        ));
+            "usage: smh-client [loopback-address:port] [device-id] [--hub-fingerprint <sha256-hex>]",
+        )
+    };
+    let mut args = env::args().skip(1);
+    let mut addr = None;
+    let mut device = None;
+    let mut hub_fp = env::var("SMH_HUB_FINGERPRINT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    while let Some(arg) = args.next() {
+        if arg == "--hub-fingerprint" {
+            hub_fp = Some(args.next().ok_or_else(usage)?);
+        } else if let Some(val) = arg.strip_prefix("--hub-fingerprint=") {
+            hub_fp = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(usage());
+        } else if addr.is_none() {
+            addr = Some(
+                arg.parse::<SocketAddr>()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            );
+        } else if device.is_none() {
+            device = Some(arg);
+        } else {
+            return Err(usage());
+        }
     }
-    exchange(address, device.as_deref())?;
+    let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
+    exchange(address, device.as_deref(), hub_fp.as_deref())?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -256,7 +318,7 @@ mod tests {
             assert_eq!(&greeting, HELLO);
             stream.write_all(response).unwrap();
         });
-        let result = exchange(address, None);
+        let result = exchange(address, None, None);
         server.join().unwrap();
         result
     }
@@ -277,7 +339,7 @@ mod tests {
     #[test]
     fn rejects_non_loopback_address() {
         assert_eq!(
-            exchange("192.0.2.1:7878".parse().unwrap(), None)
+            exchange("192.0.2.1:7878".parse().unwrap(), None, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -302,7 +364,7 @@ mod tests {
             assert!(!retryable(kind));
         }
         assert_eq!(
-            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"))
+            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"), None)
                 .unwrap_err()
                 .kind(),
             InvalidInput

@@ -29,7 +29,11 @@ def hub(directory, port=0):
     try:
         line = p.stdout.readline()
         assert line.startswith("LISTENING ")
-        yield p, int(line.split(":")[-1])
+        fp_line = p.stdout.readline().strip()
+        assert fp_line.startswith("HUB_FINGERPRINT "), fp_line
+        fp = fp_line.split()[1]
+        assert len(fp) == 64
+        yield p, int(line.split(":")[-1]), fp
     finally:
         p.kill()
         p.wait(timeout=5)
@@ -37,11 +41,14 @@ def hub(directory, port=0):
 
 
 @contextmanager
-def client(directory, port):
+def client(directory, port, fingerprint=None):
     binary = exe.with_name(exe.name.replace("server", "client"))
-    p = Popen([binary, f"127.0.0.1:{port}", "office"],
+    cmd = [binary, f"127.0.0.1:{port}", "office"]
+    if fingerprint is not None:
+        cmd.extend(["--hub-fingerprint", fingerprint])
+    p = Popen(cmd,
               env=dict(os.environ, SMH_KEY_DIR=str(directory)),
-              text=True, stdout=PIPE)
+              text=True, stdout=PIPE, stderr=PIPE)
     lines = Queue()
 
     def read():
@@ -99,7 +106,7 @@ with TemporaryDirectory() as directory:
     finally:
         missing.kill()
         missing.wait()
-    with hub(directory) as (server, port):
+    with hub(directory) as (server, port, fp):
         assert "Administrator sign-in" in page()
         page(status=403, path="/login", source="https://example.invalid")
         page(status=401, path="/login", secret="wrong")
@@ -110,9 +117,16 @@ with TemporaryDirectory() as directory:
         assert "Administrator sign-in" in page()
         page(status=303, path="/login")
         assert cookie != old
-        assert "Waiting for a named client" in page()
+        home = page()
+        assert "Waiting for a named client" in home and fp in home
         page("example.invalid", 404)
-        with client(directory, port) as (proc, expect):
+        # Wrong hub fingerprint must fail immediately without pinning.
+        with client(directory, port, "0" * 64) as (proc, _):
+            assert proc.wait(timeout=5) != 0
+        # Plain TCP client without pin or fingerprint must fail against TLS hub.
+        with client(directory, port) as (proc, _):
+            assert proc.wait(timeout=8) != 0
+        with client(directory, port, fp) as (proc, expect):
             code = expect("PAIR ").split()[1]
             link = "/pair?code=" + code
             assert expect("http") == origin + link
@@ -132,14 +146,20 @@ with TemporaryDirectory() as directory:
             assert "office" in html and "1 online" in html
             server.kill()
             server.wait(timeout=5)
-    with hub(directory, port):
+    with hub(directory, port) as (_, _, fp2):
+        assert fp2 == fp
         logged_out = page()
         assert "Administrator sign-in" in logged_out and "office" not in logged_out
         page(status=303, path="/login")
         html = page()
         assert "office" in html and "0 online" in html and ">Offline<" in html
-        with client(Path(directory)/"other", port) as (proc, expect):
+        # Conflicting supplied fingerprint against existing pin must fail.
+        with client(directory, port, "F" * 64) as (proc, _):
             assert proc.wait(timeout=5) != 0
+        # Different device key with valid hub fingerprint must be rejected.
+        with client(Path(directory)/"other", port, fp) as (proc, _):
+            assert proc.wait(timeout=5) != 0
+        # Reconnect using persisted pin without passing --hub-fingerprint.
         with client(directory, port) as (proc, expect):
             expect("ONLINE office")
             page(status=303, path="/revoke", code="office")
@@ -155,4 +175,10 @@ with TemporaryDirectory() as directory:
         for _ in range(5):
             page(status=401, path="/login", secret="wrong")
         page(status=429, path="/login")
-print("Dashboard authentication and persistence passed")
+    # Impostor hub (fresh identity on the same port) must be rejected by pinned client.
+    with TemporaryDirectory() as rogue_dir:
+        with hub(rogue_dir, port) as (_, _, rogue_fp):
+            assert rogue_fp != fp
+            with client(directory, port) as (proc, _):
+                assert proc.wait(timeout=5) != 0
+print("Dashboard authentication, TLS pinning and persistence passed")
