@@ -4,7 +4,8 @@ use std::{
     io,
     sync::{Mutex, OnceLock},
 };
-use tiny_http::{Header, Method, Response, Server};
+use tiny_http::Server;
+mod admin;
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 
@@ -19,6 +20,7 @@ pub fn remember(name: &str) -> io::Result<()> {
 }
 
 pub fn start() -> io::Result<()> {
+    let admin = admin::Admin::load()?;
     let host = "127.0.0.1:8787";
     let server = Server::http(host).map_err(io::Error::other)?;
     let db = Connection::open("smh.sqlite3").map_err(io::Error::other)?;
@@ -42,18 +44,9 @@ pub fn start() -> io::Result<()> {
     }
     DB.set(Mutex::new(db))
         .map_err(|_| io::Error::other("already running"))?;
-    std::thread::Builder::new().name("dashboard".into()).spawn(move||{
-for req in server.incoming_requests(){
-if req.method()!=&Method::Get || req.url()!="/" || !req.headers().iter().any(|h|h.field.equiv("Host") && h.value.as_str()==host){
-let _=req.respond(Response::empty(404));continue;
-}
-let mut response=Response::from_string(page());
-for h in ["Content-Type: text/html; charset=utf-8","Cache-Control: no-store","Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'","Cross-Origin-Resource-Policy: same-origin"] {
-response.add_header(h.parse::<Header>().unwrap());
-}
-let _=req.respond(response);
-}
-})?;
+    std::thread::Builder::new()
+        .name("dashboard".into())
+        .spawn(move || admin.serve(server))?;
     eprintln!("Dashboard http://{host}/");
     Ok(())
 }

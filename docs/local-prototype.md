@@ -27,7 +27,7 @@ cargo run -p smh-client -- 127.0.0.1:7878
 
 The client sends a fixed greeting, receives an acknowledgement, and disconnects. The server supports concurrent connections. After HELLO and OK, persistent clients can send PING and receive PONG (each frame ends with LF). Send a ping within 60 seconds to keep the session open. See the [threaded comparison](comparison.md) for measurements and reproduction steps. Use Ctrl+C to stop the server. Add `--once` after the server address to exit after one connection.
 
-The prototype binds and connects only to loopback addresses. It has no authentication, encryption, remote execution, plugin runtime, or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
+The prototype binds and connects only to loopback addresses. It has no device authentication, encryption, remote execution, plugin runtime, or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
 
 ## Windows smoke test
 
@@ -59,8 +59,27 @@ After cargo build, run python scripts/reconnect.py from the workspace root to te
 
 ## Local device dashboard
 
-Run `cargo run -p smh-server -- --dashboard` and visit http://127.0.0.1:8787/ on the same machine. In another terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`. The view refreshes every five seconds. Stop both with Ctrl+C.
+Set SMH_ADMIN_PASSWORD in the server environment (at least 15 non-padding characters, up to 512 bytes). SMH_ADMIN_USER defaults to admin. The dashboard refuses to start without a valid password. No registration or credential database is required. Keep the password out of source control and shell history.
 
-Dashboard mode saves up to 4096 distinct device names in smh.sqlite3 in the server working directory. Start from the same directory to reuse history. All devices start offline. Only names persist. Anyone with local access can view the dashboard and submit names, so use a trusted development machine. Without --dashboard the registry remains in memory. The dashboard requires continuous server mode.
+For a temporary PowerShell session, build first and enter the password in the masked prompt. Use a fresh shell.
+
+```powershell
+cargo build --locked
+$credential = Get-Credential -UserName admin -Message 'Choose the local SMH dashboard password'
+try {
+    $env:SMH_ADMIN_USER = $credential.UserName
+    $env:SMH_ADMIN_PASSWORD = $credential.GetNetworkCredential().Password
+    .\target\debug\smh-server.exe --dashboard
+} finally {
+    Remove-Item Env:SMH_ADMIN_PASSWORD, Env:SMH_ADMIN_USER -ErrorAction SilentlyContinue
+    Remove-Variable credential
+}
+```
+
+One browser session is active at a time. Sign-in replaces the previous session. Logout, restart or eight hours invalidate it. Five failed attempts in a rolling minute temporarily block sign-in. The HTTP dashboard is for trusted loopback development only. Do not expose it through a proxy. Device connections remain unauthenticated.
+
+Visit http://127.0.0.1:8787/ on the same machine. In another terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`. The view refreshes every five seconds. Stop both with Ctrl+C.
+
+Dashboard mode saves up to 4096 distinct device names in smh.sqlite3 in the server working directory. Start from the same directory to reuse history. All devices start offline. Only names persist. Local clients can still submit names without authentication, so use a trusted development machine. Without --dashboard the registry remains in memory. The dashboard requires continuous server mode.
 
 Run `python scripts/dashboard.py` after cargo build with port 8787 free to verify the view and restart behavior using a temporary database.
