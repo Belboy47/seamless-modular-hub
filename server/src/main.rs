@@ -26,16 +26,19 @@ impl Drop for Device {
         eprintln!("OFFLINE {}", self.0);
     }
 }
+mod dashboard;
+fn valid_id(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
 fn register(raw: [u8; 32]) -> io::Result<Device> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid device ID");
     let name = std::str::from_utf8(&raw)
         .map_err(|_| invalid())?
         .trim_end_matches('\0');
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    {
+    if !valid_id(name) {
         return Err(invalid());
     }
     let mut map = DEVICES.lock().unwrap();
@@ -50,6 +53,9 @@ fn register(raw: [u8; 32]) -> io::Result<Device> {
         None if map.len() >= 4096 => return Err(io::Error::other("device registry full")),
         None => "NEW",
     };
+    if status == "NEW" {
+        dashboard::remember(name)?;
+    }
     map.insert(name.into(), true);
     eprintln!("ONLINE {name} {status}");
     Ok(Device(name.into()))
@@ -158,17 +164,19 @@ async fn serve(listener: TcpListener, once: bool) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let mut web = false;
     let mut once = false;
     let mut threaded = false;
     let mut addr = None;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-server [loopback-address:port] [--once] [--threaded]",
+            "usage: smh-server [loopback-address:port] [--once] [--threaded] [--dashboard]",
         )
     };
     for arg in env::args().skip(1) {
         match arg.as_str() {
+            "--dashboard" if !web => web = true,
             "--once" if !once => once = true,
             "--threaded" if !threaded => threaded = true,
             _ if addr.is_none() => addr = Some(arg.parse::<SocketAddr>().map_err(|_| invalid())?),
@@ -180,6 +188,12 @@ fn main() -> io::Result<()> {
         return Err(invalid());
     }
     let listener = TcpListener::bind(address)?;
+    if web {
+        if once {
+            return Err(invalid());
+        }
+        dashboard::start()?;
+    }
     println!("LISTENING {}", listener.local_addr()?);
     io::stdout().flush()?;
     if !threaded {

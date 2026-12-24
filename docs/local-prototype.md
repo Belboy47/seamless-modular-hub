@@ -56,3 +56,11 @@ Named clients retry temporary network errors even if the hub is unavailable at s
 Invalid input, unexpected replies and explicit registration refusal stop the client. If a previous session still occupies an ID, wait for the hub to detect its disconnect before restarting the client. Restarting the hub clears the registry. Reconnecting establishes a fresh session.
 
 After cargo build, run python scripts/reconnect.py from the workspace root to test duplicate rejection and hub restarts in both modes.
+
+## Local device dashboard
+
+Run `cargo run -p smh-server -- --dashboard` and visit http://127.0.0.1:8787/ on the same machine. In another terminal run `cargo run -p smh-client -- 127.0.0.1:7878 office`. The view refreshes every five seconds. Stop both with Ctrl+C.
+
+Dashboard mode saves up to 4096 distinct device names in smh.sqlite3 in the server working directory. Start from the same directory to reuse history. All devices start offline. Only names persist. Anyone with local access can view the dashboard and submit names, so use a trusted development machine. Without --dashboard the registry remains in memory. The dashboard requires continuous server mode.
+
+Run `python scripts/dashboard.py` after cargo build with port 8787 free to verify the view and restart behavior using a temporary database.
