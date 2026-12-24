@@ -38,3 +38,13 @@ With both executables built in debug mode, run:
 ```
 
 The script starts the server on an available loopback port, runs the client, verifies the acknowledgement and both exit codes, and shuts down the test server. The initial Windows validation passed the workspace build, formatting check, Clippy, all five unit tests and the executable greeting exchange.
+
+## Named sessions
+
+Run the default server and then run this command in another terminal.
+
+~~~sh
+cargo run -p smh-client -- 127.0.0.1:7878 office
+~~~
+
+Use a distinct ID of 1-32 ASCII letters, digits, underscores or hyphens per device. The client sends DEVICE followed by the ID padded with zero bytes to 32 bytes, waits for OK and pings every ten seconds. Ctrl+C stops the client. Restart with the same ID to reconnect manually. The server reports new, offline and returning devices and rejects duplicate active IDs by closing the connection. IDs are self-declared and unauthenticated. The in-memory registry retains up to 4096 names until restart. Anonymous greetings remain available for the smoke test and benchmark. Named sessions require continuous server mode.

@@ -2,7 +2,7 @@
 
 Connect your devices to the AI assistants you choose. Decide what each assistant can access and which tools it can use.
 
-SMH is an early-stage Rust project inspired by everyday use of Better Remote Commander (BRC). The initial Rust workspace contains a localhost server-client connectivity prototype. There is no installable release yet.
+SMH is an early-stage Rust project. The initial Rust workspace contains a localhost server-client connectivity prototype. There is no installable release yet.
 
 ## What we want to make easy
 
@@ -24,3 +24,5 @@ We will build the server and client in Rust. Protocols, message formats, hosting
 ## License
 
 [MIT](LICENSE)
+
+*Inspired by Desktop Commander MCP and Better Remote Commander (BRC).*

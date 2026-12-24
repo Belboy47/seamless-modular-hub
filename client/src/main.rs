@@ -9,7 +9,7 @@ const HELLO: &[u8; 6] = b"HELLO\n";
 const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn exchange(address: SocketAddr) -> io::Result<()> {
+fn exchange(address: SocketAddr, device: Option<&str>) -> io::Result<()> {
     if !address.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -20,8 +20,27 @@ fn exchange(address: SocketAddr) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     println!("CONNECTED {address}");
-    stream.write_all(HELLO)?;
-    println!("HELLO sent");
+    if let Some(id) = device {
+        if id.is_empty()
+            || id.len() > 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 1-32 ASCII letters, digits, - or _",
+            ));
+        }
+        let mut frame = [0; 38];
+        frame[..6].copy_from_slice(b"DEVICE");
+        frame[6..6 + id.len()].copy_from_slice(id.as_bytes());
+        stream.write_all(&frame)?;
+        println!("Registering {id}");
+    } else {
+        stream.write_all(HELLO)?;
+        println!("HELLO sent");
+    }
     let mut response = [0; ACK.len()];
     stream.read_exact(&mut response)?;
     if &response != ACK {
@@ -31,6 +50,17 @@ fn exchange(address: SocketAddr) -> io::Result<()> {
         ));
     }
     println!("OK received");
+    if device.is_some() {
+        loop {
+            stream.write_all(b"PING\n")?;
+            let mut pong = [0; 5];
+            stream.read_exact(&mut pong)?;
+            if &pong != b"PONG\n" {
+                return Err(io::Error::other("invalid heartbeat"));
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    }
     Ok(())
 }
 
@@ -41,13 +71,14 @@ fn main() -> io::Result<()> {
         .unwrap_or_else(|| "127.0.0.1:7878".to_string())
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let device = args.next();
     if args.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [loopback-address:port]",
+            "usage: smh-client [loopback-address:port] [device-id]",
         ));
     }
-    exchange(address)?;
+    exchange(address, device.as_deref())?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -68,7 +99,7 @@ mod tests {
             assert_eq!(&greeting, HELLO);
             stream.write_all(response).unwrap();
         });
-        let result = exchange(address);
+        let result = exchange(address, None);
         server.join().unwrap();
         result
     }
@@ -89,7 +120,7 @@ mod tests {
     #[test]
     fn rejects_non_loopback_address() {
         assert_eq!(
-            exchange("192.0.2.1:7878".parse().unwrap())
+            exchange("192.0.2.1:7878".parse().unwrap(), None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput

@@ -13,6 +13,47 @@ const PING: &[u8; 5] = b"PING\n";
 const PONG: &[u8; 5] = b"PONG\n";
 const IDLE: Duration = Duration::from_secs(60);
 
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+static DEVICES: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+struct Device(String);
+impl Drop for Device {
+    fn drop(&mut self) {
+        let mut map = DEVICES.lock().unwrap();
+        map.insert(self.0.clone(), false);
+        eprintln!("OFFLINE {}", self.0);
+    }
+}
+fn register(raw: [u8; 32]) -> io::Result<Device> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid device ID");
+    let name = std::str::from_utf8(&raw)
+        .map_err(|_| invalid())?
+        .trim_end_matches('\0');
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return Err(invalid());
+    }
+    let mut map = DEVICES.lock().unwrap();
+    let status = match map.get(name) {
+        Some(true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "device already connected",
+            ))
+        }
+        Some(false) => "RETURNING",
+        None if map.len() >= 4096 => return Err(io::Error::other("device registry full")),
+        None => "NEW",
+    };
+    map.insert(name.into(), true);
+    eprintln!("ONLINE {name} {status}");
+    Ok(Device(name.into()))
+}
 fn check(actual: &[u8], expected: &[u8]) -> io::Result<()> {
     if actual != expected {
         return Err(io::Error::new(
@@ -29,7 +70,14 @@ fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut greeting = [0; HELLO.len()];
     stream.read_exact(&mut greeting)?;
-    check(&greeting, HELLO)?;
+    let _device = if &greeting == b"DEVICE" && !once {
+        let mut id = [0; 32];
+        stream.read_exact(&mut id)?;
+        Some(register(id)?)
+    } else {
+        check(&greeting, HELLO)?;
+        None
+    };
     stream.write_all(ACK)?;
     if once {
         return Ok(());
@@ -52,7 +100,14 @@ async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()
     stream.set_nodelay(true)?;
     let mut greeting = [0; HELLO.len()];
     timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
-    check(&greeting, HELLO)?;
+    let _device = if &greeting == b"DEVICE" && !once {
+        let mut id = [0; 32];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut id)).await??;
+        Some(register(id)?)
+    } else {
+        check(&greeting, HELLO)?;
+        None
+    };
     timeout(IO_TIMEOUT, stream.write_all(ACK)).await??;
     if once {
         return Ok(());
@@ -168,4 +223,15 @@ mod tests {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn device_identity_lifecycle() {
+    assert!(register([0; 32]).is_err());
+    let id = [b'a'; 32];
+    let active = register(id).unwrap();
+    assert!(matches!(register(id),Err(e) if e.kind()==io::ErrorKind::AlreadyExists));
+    drop(active);
+    assert_eq!(DEVICES.lock().unwrap().get(&"a".repeat(32)), Some(&false));
+    let _returning = register(id).unwrap();
 }
