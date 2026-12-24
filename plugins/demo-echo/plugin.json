@@ -1,0 +1,9 @@
+{
+  "id": "demo_echo",
+  "version": "1.0.0",
+  "api_version": 1,
+  "min_hub_version": "0.1.0",
+  "description": "Demonstration out-of-process JSON-RPC over stdio plugin (echo + word_count).",
+  "operations": ["echo", "word_count"],
+  "command": ["python", "echo_plugin.py"]
+}

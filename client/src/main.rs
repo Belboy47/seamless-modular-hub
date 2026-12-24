@@ -470,6 +470,9 @@ fn main() -> io::Result<()> {
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut plugin_dir = env::var_os("SMH_PLUGIN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let mut transport = match env::var("SMH_TRANSPORT").ok().as_deref() {
         None | Some("") | Some("tls") => Transport::Tls,
         Some("ws") | Some("wss") => Transport::Ws,
@@ -499,6 +502,10 @@ fn main() -> io::Result<()> {
             allow_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--allow-dir=") {
             allow_dir = Some(std::path::PathBuf::from(val));
+        } else if arg == "--plugin-dir" {
+            plugin_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
+        } else if let Some(val) = arg.strip_prefix("--plugin-dir=") {
+            plugin_dir = Some(std::path::PathBuf::from(val));
         } else if arg == "--disable-plugin" {
             disabled_plugins.push(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--disable-plugin=") {
@@ -537,6 +544,12 @@ fn main() -> io::Result<()> {
     let mut registry = plugins::PluginRegistry::new();
     registry.register(Box::new(plugins::files::FilesPlugin::new(allow_root)), true);
     registry.register(Box::new(plugins::sysinfo::SysinfoPlugin::new()), true);
+    if let Some(ref pdir) = plugin_dir {
+        let errs = registry.load_external_dir(pdir);
+        for err in errs {
+            eprintln!("PLUGIN_LOAD_ERROR {}: {}", err.path, err.error);
+        }
+    }
     for name in &disabled_plugins {
         registry
             .set_local_enabled(name, false)
