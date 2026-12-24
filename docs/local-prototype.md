@@ -1,6 +1,6 @@
 # Local connectivity prototype
 
-This is a small experiment with two Rust executables and independently versioned packages. It uses only the Rust standard library. TCP and the greeting format used here are provisional; future experiments may use a different transport or message format.
+This is a small experiment with two Rust executables and independently versioned packages. The server uses Tokio by default. TCP and the greeting format used here are provisional; future experiments may use a different transport or message format.
 
 ## Build and test
 
@@ -25,7 +25,7 @@ Run the client in another terminal:
 cargo run -p smh-client -- 127.0.0.1:7878
 ```
 
-The client sends a fixed greeting, receives an acknowledgement, and disconnects. The server accepts sequential connections and logs each outcome. Use Ctrl+C to stop the server. Add `--once` after the server address to exit after one connection.
+The client sends a fixed greeting, receives an acknowledgement, and disconnects. The server supports concurrent connections. After HELLO and OK, persistent clients can send PING and receive PONG (each frame ends with LF). Send a ping within 60 seconds to keep the session open. See the [threaded comparison](comparison.md) for measurements and reproduction steps. Use Ctrl+C to stop the server. Add `--once` after the server address to exit after one connection.
 
 The prototype binds and connects only to loopback addresses. It has no authentication, encryption, remote execution, plugin runtime, or hosting integration. It is intended for local development only. Network-facing functionality will need its own design and tests.
 

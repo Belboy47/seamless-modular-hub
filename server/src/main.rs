@@ -9,63 +9,135 @@ const HELLO: &[u8; 6] = b"HELLO\n";
 const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn handle_client(mut stream: TcpStream) -> io::Result<()> {
+const PING: &[u8; 5] = b"PING\n";
+const PONG: &[u8; 5] = b"PONG\n";
+const IDLE: Duration = Duration::from_secs(60);
+
+fn check(actual: &[u8], expected: &[u8]) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected frame",
+        ));
+    }
+    Ok(())
+}
+
+fn handle_client(mut stream: TcpStream, once: bool) -> io::Result<()> {
+    stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut greeting = [0; HELLO.len()];
     stream.read_exact(&mut greeting)?;
-    if &greeting != HELLO {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid greeting",
-        ));
-    }
+    check(&greeting, HELLO)?;
     stream.write_all(ACK)?;
+    if once {
+        return Ok(());
+    }
+    stream.set_read_timeout(Some(IDLE))?;
+    let mut buf = [0; PING.len()];
+    while stream.read(&mut buf[..1])? != 0 {
+        stream.read_exact(&mut buf[1..])?;
+        check(&buf, PING)?;
+        stream.write_all(PONG)?;
+    }
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let mut args = env::args().skip(1);
-    let address: SocketAddr = args
-        .next()
-        .unwrap_or_else(|| "127.0.0.1:7878".to_string())
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let once = match args.next().as_deref() {
-        None => false,
-        Some("--once") => true,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected --once",
-            ))
-        }
+async fn session(mut stream: tokio::net::TcpStream, once: bool) -> io::Result<()> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
     };
-    if args.next().is_some() || !address.ip().is_loopback() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: smh-server [loopback-address:port] [--once]",
-        ));
+    stream.set_nodelay(true)?;
+    let mut greeting = [0; HELLO.len()];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
+    check(&greeting, HELLO)?;
+    timeout(IO_TIMEOUT, stream.write_all(ACK)).await??;
+    if once {
+        return Ok(());
     }
+    let mut buf = [0; PING.len()];
+    while timeout(IDLE, stream.read(&mut buf[..1])).await?? != 0 {
+        timeout(IDLE, stream.read_exact(&mut buf[1..])).await??;
+        check(&buf, PING)?;
+        timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
+    }
+    Ok(())
+}
 
-    let listener = TcpListener::bind(address)?;
-    println!("LISTENING {}", listener.local_addr()?);
-    io::stdout().flush()?;
+fn finish(peer: SocketAddr, result: io::Result<()>) -> io::Result<()> {
+    if result.is_ok() {
+        println!("HELLO received; OK sent");
+    }
+    println!("DISCONNECTED {peer}");
+    result
+}
+
+async fn serve(listener: TcpListener, once: bool) -> io::Result<()> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     loop {
-        let (stream, peer) = listener.accept()?;
-        println!("CONNECTED {peer}");
-        let result = handle_client(stream);
-        match &result {
-            Ok(()) => println!("HELLO received; OK sent"),
-            Err(error) => eprintln!("Connection rejected: {error}"),
-        }
-        println!("DISCONNECTED {peer}");
+        let (stream, peer) = listener.accept().await?;
         if once {
-            return result;
+            println!("CONNECTED {peer}");
+            return finish(peer, session(stream, true).await);
         }
+        tokio::spawn(async move {
+            if let Err(e) = session(stream, false).await {
+                eprintln!("{peer}: {e}")
+            }
+        });
     }
 }
 
+fn main() -> io::Result<()> {
+    let mut once = false;
+    let mut threaded = false;
+    let mut addr = None;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: smh-server [loopback-address:port] [--once] [--threaded]",
+        )
+    };
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "--once" if !once => once = true,
+            "--threaded" if !threaded => threaded = true,
+            _ if addr.is_none() => addr = Some(arg.parse::<SocketAddr>().map_err(|_| invalid())?),
+            _ => return Err(invalid()),
+        }
+    }
+    let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
+    if !address.ip().is_loopback() {
+        return Err(invalid());
+    }
+    let listener = TcpListener::bind(address)?;
+    println!("LISTENING {}", listener.local_addr()?);
+    io::stdout().flush()?;
+    if !threaded {
+        listener.set_nonblocking(true)?;
+        return tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(serve(listener, once));
+    }
+    loop {
+        let (stream, peer) = listener.accept()?;
+        if once {
+            println!("CONNECTED {peer}");
+            return finish(peer, handle_client(stream, true));
+        }
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            if let Err(e) = handle_client(stream, false) {
+                eprintln!("{peer}: {e}")
+            }
+        }) {
+            eprintln!("thread creation failed: {e}")
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,7 +146,7 @@ mod tests {
     fn accepts_valid_greeting() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || handle_client(listener.accept().unwrap().0));
+        let server = std::thread::spawn(move || handle_client(listener.accept().unwrap().0, true));
         let mut client = TcpStream::connect(address).unwrap();
         client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         client.write_all(HELLO).unwrap();
@@ -88,7 +160,7 @@ mod tests {
     fn rejects_invalid_greeting() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || handle_client(listener.accept().unwrap().0));
+        let server = std::thread::spawn(move || handle_client(listener.accept().unwrap().0, true));
         let mut client = TcpStream::connect(address).unwrap();
         client.write_all(b"WRONG\n").unwrap();
         assert_eq!(

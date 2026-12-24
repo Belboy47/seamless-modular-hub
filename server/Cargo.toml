@@ -5,3 +5,4 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+tokio = { version = "1", features = ["net", "rt-multi-thread", "io-util", "time"] }
