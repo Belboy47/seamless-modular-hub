@@ -28,3 +28,11 @@ Verified end-to-end between Ubuntu 22.04 VPS `reality-test` (`smh-server 0.0.0.0
 - **MCP over WAN TLS:** Unauthenticated `POST /mcp` returned `401`; `list_devices` reported `win-live` online; `list_files` listed approved root (`312.6 ms` RTT) and nested directory, and denied both `../outside` traversal and `C:\Windows`.
 - **Drop/reconnect recovery:** Killing and restarting `smh-server` reloaded the persisted hub TLS identity, paired device, and MCP token from `smh.sqlite3`; `win-live` automatically reconnected (`ONLINE win-live RETURNING`) and `list_files` succeeded immediately afterward.
 - **Live revocation:** Revoking `win-live` disconnected the device and caused subsequent `list_files` calls to fail; revoking the MCP bearer token immediately returned `401`. Temporary firewall rule and test directories were cleaned up afterward.
+
+## Live cPanel port-443 WSS + static musl verification (2026-12-24)
+
+Verified end-to-end between Linux VPS `node-ir-test` (`smh-server 0.0.0.0:443 --dashboard --allow-remote`, static-pie `x86_64-unknown-linux-musl` binary) and CloudLinux EL8 cPanel host `cpanel-host` (`glibc 2.28`, static-pie `x86_64-unknown-linux-musl` `smh-client --transport ws`):
+
+- **Firewall contrast confirmed:** Outbound TCP `7878` from `cpanel-host` to `node-ir-test` was blocked by cPanel's egress firewall (`ConnectionRefusedError` after `1054.4 ms`), while TCP `443` reached `node-ir-test` directly (`88.6 ms`).
+- **Static musl portability:** Built with `RUSTFLAGS="-C target-feature=+crt-static"` and `CC_x86_64_unknown_linux_musl=musl-gcc` (`smh-client` 2.7 MB, `smh-server` 6.4 MB, both `static-pie linked`), running directly on CloudLinux `glibc 2.28` with zero shared-library dependencies.
+- **WSS pairing, ACLs, and audit over WAN port 443:** `cpanel-live` connected over TLS 1.3 + RFC 6455 `/ws`, paired via dashboard approval, served `list_files` across 5 WAN calls (`198.3–230.0 ms`, median `228.0 ms`) and `device_info`, denied path traversal (`../`), enforced per-integration plugin ACLs (`ops-sysinfo` denied `list_files`, then granted live via `POST /tokens/acl` without token rotation), and logged 15 verified audit entries (`GET /audit`). All temporary processes and directories were removed afterward.
