@@ -90,7 +90,10 @@ pub fn init(db: &Connection) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
-fn load_acl_in(db: &Connection, name: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+pub(crate) fn load_acl_in_db(
+    db: &Connection,
+    name: &str,
+) -> io::Result<(Vec<String>, Vec<String>)> {
     let mut stmt = db
         .prepare("SELECT allowed_devices, allowed_plugins FROM integration_acls WHERE name=?1")
         .map_err(io::Error::other)?;
@@ -170,14 +173,21 @@ pub fn update_acl(name: &str, devices_raw: &str, plugins_raw: &str) -> io::Resul
     let plugs_csv = plugs.join(",");
     let exists = {
         let db = DB.get().unwrap().lock().unwrap();
-        let count: usize = db
+        let static_count: usize = db
             .query_row(
                 "SELECT count(*) FROM integrations WHERE name=?1",
                 [name],
                 |r| r.get(0),
             )
             .map_err(io::Error::other)?;
-        if count == 0 {
+        let oauth_count: usize = db
+            .query_row(
+                "SELECT count(*) FROM oauth_tokens WHERE integration_name=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if static_count == 0 && oauth_count == 0 {
             false
         } else {
             db.execute(
@@ -202,11 +212,12 @@ pub fn update_acl(name: &str, devices_raw: &str, plugins_raw: &str) -> io::Resul
 pub fn revoke_token(name: &str) -> io::Result<bool> {
     let removed = {
         let db = DB.get().unwrap().lock().unwrap();
-        let removed = db
+        let r1 = db
             .execute("DELETE FROM integrations WHERE name=?1", [name])
             .map_err(io::Error::other)?;
+        let r2 = super::oauth::revoke_integration_in_db(&db, name)?;
         let _ = db.execute("DELETE FROM integration_acls WHERE name=?1", [name]);
-        removed
+        r1 + r2
     };
     if removed > 0 {
         super::audit::record("admin", "token_revoke", name, "ok", "integration revoked");
@@ -217,7 +228,9 @@ pub fn revoke_token(name: &str) -> io::Result<bool> {
 pub fn list_tokens() -> io::Result<Vec<IntegrationInfo>> {
     let db = DB.get().unwrap().lock().unwrap();
     let mut stmt = db
-        .prepare("SELECT name FROM integrations ORDER BY name")
+        .prepare(
+            "SELECT name FROM integrations UNION SELECT integration_name FROM oauth_tokens ORDER BY 1",
+        )
         .map_err(io::Error::other)?;
     let mut names = Vec::new();
     for row in stmt
@@ -228,7 +241,7 @@ pub fn list_tokens() -> io::Result<Vec<IntegrationInfo>> {
     }
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let (allowed_devices, allowed_plugins) = load_acl_in(&db, &name)?;
+        let (allowed_devices, allowed_plugins) = load_acl_in_db(&db, &name)?;
         out.push(IntegrationInfo {
             name,
             allowed_devices,
@@ -263,7 +276,7 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
         }
     }
     if let Some(name) = matched_name {
-        let (allowed_devices, allowed_plugins) = load_acl_in(&db, &name)?;
+        let (allowed_devices, allowed_plugins) = load_acl_in_db(&db, &name)?;
         Ok(Some(IntegrationInfo {
             name,
             allowed_devices,
@@ -450,14 +463,20 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
     }
     let id = req.id.unwrap_or(Value::Null);
     match req.method.as_str() {
-        "initialize" => ok_response(
-            id,
-            json!({
-                "protocolVersion": "2025-03-26",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "smh-server", "version": "0.1.0" }
-            }),
-        ),
+        "initialize" => {
+            let negotiated = match req.params.get("protocolVersion").and_then(Value::as_str) {
+                Some("2025-06-18") => "2025-06-18",
+                _ => "2025-03-26",
+            };
+            ok_response(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "smh-server", "version": "0.1.0" }
+                }),
+            )
+        }
         "tools/list" => ok_response(
             id,
             json!({

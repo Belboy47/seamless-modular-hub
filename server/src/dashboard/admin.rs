@@ -48,6 +48,10 @@ impl Admin {
         })
     }
 
+    pub fn credentials(&self) -> (String, String) {
+        (self.user.clone(), self.password.clone())
+    }
+
     fn signed_in(&self, r: &Request) -> bool {
         let state = self.state.lock().unwrap();
         let Some((token, start)) = &state.session else {

@@ -473,42 +473,96 @@ fn main() -> io::Result<()> {
     let mut once = false;
     let mut threaded = false;
     let mut allow_remote = false;
+    let mut trust_proxy = matches!(
+        env::var("SMH_TRUST_PROXY").ok().as_deref(),
+        Some("1") | Some("true")
+    );
+    let mut mcp_listen = env::var("SMH_MCP_LISTEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<SocketAddr>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SMH_MCP_LISTEN"))
+        })
+        .transpose()?;
+    let mut public_origin = env::var("SMH_PUBLIC_ORIGIN").ok().filter(|v| !v.is_empty());
     let mut addr = None;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-server [address:port] [--once] [--threaded] [--dashboard] [--allow-remote]",
+            "usage: smh-server [address:port] [--once] [--threaded] [--dashboard] [--allow-remote] [--mcp-listen <addr:port>] [--public-origin <origin>] [--trust-proxy]",
         )
     };
-    for arg in env::args().skip(1) {
-        match arg.as_str() {
-            "--dashboard" if !web => web = true,
-            "--once" if !once => once = true,
-            "--threaded" if !threaded => threaded = true,
-            "--allow-remote" if !allow_remote => allow_remote = true,
-            _ if addr.is_none() => addr = Some(arg.parse::<SocketAddr>().map_err(|_| invalid())?),
-            _ => return Err(invalid()),
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--dashboard" && !web {
+            web = true;
+        } else if arg == "--once" && !once {
+            once = true;
+        } else if arg == "--threaded" && !threaded {
+            threaded = true;
+        } else if arg == "--allow-remote" && !allow_remote {
+            allow_remote = true;
+        } else if arg == "--trust-proxy" {
+            trust_proxy = true;
+        } else if arg == "--mcp-listen" {
+            let val = args.next().ok_or_else(invalid)?;
+            mcp_listen = Some(val.parse::<SocketAddr>().map_err(|_| invalid())?);
+        } else if let Some(val) = arg.strip_prefix("--mcp-listen=") {
+            mcp_listen = Some(val.parse::<SocketAddr>().map_err(|_| invalid())?);
+        } else if arg == "--public-origin" {
+            public_origin = Some(args.next().ok_or_else(invalid)?);
+        } else if let Some(val) = arg.strip_prefix("--public-origin=") {
+            public_origin = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(invalid());
+        } else if addr.is_none() {
+            addr = Some(arg.parse::<SocketAddr>().map_err(|_| invalid())?);
+        } else {
+            return Err(invalid());
         }
     }
-    if allow_remote && !web {
+    if (allow_remote || mcp_listen.is_some() || public_origin.is_some() || trust_proxy) && !web {
         return Err(invalid());
+    }
+    if let Some(mcp_addr) = mcp_listen {
+        if !mcp_addr.ip().is_loopback() && !allow_remote {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback --mcp-listen requires --allow-remote",
+            ));
+        }
+        if !mcp_addr.ip().is_loopback() && public_origin.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback --mcp-listen requires --public-origin",
+            ));
+        }
     }
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
     if !address.ip().is_loopback() && !allow_remote {
         return Err(invalid());
     }
     let listener = TcpListener::bind(address)?;
-    let fingerprint = if web {
+    let (fingerprint, public_bound) = if web {
         if once {
             return Err(invalid());
         }
-        Some(dashboard::start()?)
+        let (fp, mcp_bound) = dashboard::start(dashboard::PublicMcpOpts {
+            listen: mcp_listen,
+            public_origin,
+            trust_proxy,
+        })?;
+        (Some(fp), mcp_bound)
     } else {
-        None
+        (None, None)
     };
     println!("LISTENING {}", listener.local_addr()?);
     if let Some(fp) = fingerprint {
         println!("HUB_FINGERPRINT {fp}");
+    }
+    if let Some(mcp_addr) = public_bound {
+        println!("MCP_LISTENING {mcp_addr}");
     }
     io::stdout().flush()?;
     if !threaded {

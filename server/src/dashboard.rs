@@ -2,14 +2,23 @@ use super::DEVICES;
 use rusqlite::Connection;
 use std::{
     io,
+    net::SocketAddr,
     sync::{Mutex, OnceLock},
 };
 use tiny_http::Server;
 mod admin;
 pub mod audit;
 pub mod mcp;
+pub mod oauth;
 pub mod pair;
 pub mod plugins;
+pub mod public_mcp;
+
+pub struct PublicMcpOpts {
+    pub listen: Option<SocketAddr>,
+    pub public_origin: Option<String>,
+    pub trust_proxy: bool,
+}
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 
@@ -23,8 +32,9 @@ pub fn remember(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn start() -> io::Result<String> {
+pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAddr>)> {
     let admin = admin::Admin::load()?;
+    let (admin_user, admin_password) = admin.credentials();
     let host = "127.0.0.1:8787";
     let server = Server::http(host).map_err(io::Error::other)?;
     let db = Connection::open("smh.sqlite3").map_err(io::Error::other)?;
@@ -33,6 +43,7 @@ pub fn start() -> io::Result<String> {
     let fingerprint = crate::tls::init(&db)?;
     audit::init(&db)?;
     mcp::init(&db)?;
+    oauth::init(&db)?;
     plugins::init(&db)?;
     {
         let mut q = db
@@ -52,9 +63,26 @@ pub fn start() -> io::Result<String> {
     }
     DB.set(Mutex::new(db))
         .map_err(|_| io::Error::other("already running"))?;
+    let public_bound = if let Some(listen_addr) = public_opts.listen {
+        let (public_origin, expected_host) = match public_opts.public_origin.as_deref() {
+            Some(raw) => public_mcp::parse_origin_host(raw)?,
+            None => (String::new(), String::new()),
+        };
+        let bound = public_mcp::start(public_mcp::PublicMcpConfig {
+            listen_addr,
+            public_origin,
+            expected_host,
+            trust_proxy: public_opts.trust_proxy,
+            admin_user,
+            admin_password,
+        })?;
+        Some(bound)
+    } else {
+        None
+    };
     admin.start_workers(server)?;
     eprintln!("Dashboard http://{host}/");
-    Ok(fingerprint)
+    Ok((fingerprint, public_bound))
 }
 
 fn page() -> String {
