@@ -10,9 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub struct RpcCall {
+    pub req_json: Vec<u8>,
+    pub reply: std::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+}
+
 pub enum Stop {
-    Blocking(Socket),
-    Async(tokio::sync::oneshot::Sender<()>),
+    Blocking(Socket, std::sync::mpsc::Sender<RpcCall>),
+    Async(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::mpsc::UnboundedSender<RpcCall>,
+    ),
 }
 struct Request {
     name: String,
@@ -165,10 +173,10 @@ pub fn action(path: &str, value: &str) -> io::Result<bool> {
             return Ok(false);
         }
         match state.active.remove(value) {
-            Some(Stop::Blocking(s)) => {
+            Some(Stop::Blocking(s, _)) => {
                 let _ = s.shutdown(Shutdown::Both);
             }
-            Some(Stop::Async(tx)) => {
+            Some(Stop::Async(tx, _)) => {
                 let _ = tx.send(());
             }
             None => {}
@@ -220,6 +228,56 @@ pub fn control(name: &str) -> String {
 
 pub fn active(name: &str) -> bool {
     STATE.lock().unwrap().active.contains_key(name)
+}
+
+pub fn call_device(name: &str, req_json: Vec<u8>) -> Result<Vec<u8>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let call = RpcCall {
+        req_json,
+        reply: tx,
+    };
+    {
+        let state = STATE.lock().unwrap();
+        match state.active.get(name) {
+            Some(Stop::Blocking(_, rpc_tx)) => rpc_tx
+                .send(call)
+                .map_err(|_| "device disconnected".to_string())?,
+            Some(Stop::Async(_, rpc_tx)) => rpc_tx
+                .send(call)
+                .map_err(|_| "device disconnected".to_string())?,
+            None => return Err("device is offline or not paired".to_string()),
+        }
+    }
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("device disconnected or timed out".to_string()),
+    }
+}
+
+pub fn paired_devices() -> io::Result<Vec<(String, bool)>> {
+    let names = {
+        let db = DB.get().unwrap().lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT name FROM paired ORDER BY name")
+            .map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        for row in stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(io::Error::other)?
+        {
+            out.push(row.map_err(io::Error::other)?);
+        }
+        out
+    };
+    let state = STATE.lock().unwrap();
+    Ok(names
+        .into_iter()
+        .map(|n| {
+            let online = state.active.contains_key(&n);
+            (n, online)
+        })
+        .collect())
 }
 
 #[test]

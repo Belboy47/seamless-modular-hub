@@ -11,6 +11,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PING: &[u8; 5] = b"PING\n";
 const PONG: &[u8; 5] = b"PONG\n";
+const CALL: &[u8; 5] = b"CALL\n";
+const RESP: &[u8; 5] = b"RESP\n";
+const MAX_RPC_BYTES: usize = 65_536;
 const IDLE: Duration = Duration::from_secs(60);
 
 use std::{
@@ -110,6 +113,7 @@ fn handle_client(stream: TcpStream, once: bool) -> io::Result<()> {
 
 fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result<()> {
     let mut greeting = [0; HELLO.len()];
+    let mut rpc_rx = None;
     stream.read_exact(&mut greeting)?;
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
@@ -133,8 +137,10 @@ fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result
                             stream.write_all(b".")?;
                         }
                     }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    rpc_rx = Some(rx);
                     proof.attach(
-                        dashboard::pair::Stop::Blocking(stream.clone_stop_socket()?),
+                        dashboard::pair::Stop::Blocking(stream.clone_stop_socket()?, tx),
                         id,
                     )
                 }
@@ -166,11 +172,22 @@ fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result
     }
     if dashboard::pair::enabled() {
         let device = _device.as_ref().unwrap();
-        stream.set_read_timeout_opt(Some(Duration::from_millis(400)))?;
+        let rx = rpc_rx.unwrap();
+        let mut pending: Option<std::sync::mpsc::Sender<io::Result<Vec<u8>>>> = None;
+        stream.set_read_timeout_opt(Some(Duration::from_millis(100)))?;
         let mut frame = [0; PING.len()];
         let mut used = 0;
         let mut last = std::time::Instant::now();
         while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
+            if pending.is_none() {
+                if let Ok(call) = rx.try_recv() {
+                    stream.write_all(CALL)?;
+                    stream.write_all(&(call.req_json.len() as u32).to_be_bytes())?;
+                    stream.write_all(&call.req_json)?;
+                    stream.flush()?;
+                    pending = Some(call.reply);
+                }
+            }
             match stream.read(&mut frame[used..]) {
                 Ok(0) => break,
                 Ok(n) => used += n,
@@ -185,13 +202,38 @@ fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result
                 Err(e) => return Err(e),
             }
             if used == frame.len() {
-                check(&frame, PING)?;
-                if !dashboard::pair::active(&device.0) {
-                    break;
-                }
-                stream.write_all(PONG)?;
                 used = 0;
-                last = std::time::Instant::now();
+                if &frame == PING {
+                    if !dashboard::pair::active(&device.0) {
+                        break;
+                    }
+                    stream.write_all(PONG)?;
+                    stream.flush()?;
+                    last = std::time::Instant::now();
+                } else if &frame == RESP {
+                    stream.set_read_timeout_opt(Some(IO_TIMEOUT))?;
+                    let mut len_buf = [0u8; 4];
+                    stream.read_exact(&mut len_buf)?;
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len == 0 || len > MAX_RPC_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid rpc response length",
+                        ));
+                    }
+                    let mut payload = vec![0u8; len];
+                    stream.read_exact(&mut payload)?;
+                    if let Some(reply) = pending.take() {
+                        let _ = reply.send(Ok(payload));
+                    }
+                    stream.set_read_timeout_opt(Some(Duration::from_millis(100)))?;
+                    last = std::time::Instant::now();
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected frame",
+                    ));
+                }
             }
         }
         return Ok(());
@@ -226,6 +268,7 @@ where
     };
     let mut greeting = [0; HELLO.len()];
     let mut cancel = None;
+    let mut rpc_rx = None;
     timeout(IO_TIMEOUT, stream.read_exact(&mut greeting)).await??;
     let _device = if &greeting == b"DEVICE" && !once {
         let mut id = [0; 32];
@@ -250,8 +293,10 @@ where
                         }
                     }
                     let (tx, rx) = tokio::sync::oneshot::channel();
+                    let (rpc_tx, rx_rpc) = tokio::sync::mpsc::unbounded_channel();
                     cancel = Some(rx);
-                    proof.attach(dashboard::pair::Stop::Async(tx), id)
+                    rpc_rx = Some(rx_rpc);
+                    proof.attach(dashboard::pair::Stop::Async(tx, rpc_tx), id)
                 }
                 Err(e) => Err(e),
             }
@@ -278,6 +323,57 @@ where
     let run = async {
         timeout(IO_TIMEOUT, stream.write_all(ACK)).await??;
         if once {
+            return Ok(());
+        }
+        if let Some(mut rx_rpc) = rpc_rx {
+            let mut pending: Option<std::sync::mpsc::Sender<io::Result<Vec<u8>>>> = None;
+            let mut buf = [0; PING.len()];
+            let mut used = 0usize;
+            loop {
+                let n = tokio::select! {
+                    Some(call) = rx_rpc.recv(), if pending.is_none() => {
+                        timeout(IO_TIMEOUT, stream.write_all(CALL)).await??;
+                        timeout(IO_TIMEOUT, stream.write_all(&(call.req_json.len() as u32).to_be_bytes())).await??;
+                        timeout(IO_TIMEOUT, stream.write_all(&call.req_json)).await??;
+                        timeout(IO_TIMEOUT, stream.flush()).await??;
+                        pending = Some(call.reply);
+                        continue;
+                    }
+                    res = timeout(IDLE, stream.read(&mut buf[used..])) => res??,
+                };
+                if n == 0 {
+                    break;
+                }
+                used += n;
+                if used < buf.len() {
+                    continue;
+                }
+                used = 0;
+                if &buf == PING {
+                    timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
+                    timeout(IO_TIMEOUT, stream.flush()).await??;
+                } else if &buf == RESP {
+                    let mut len_buf = [0u8; 4];
+                    timeout(IO_TIMEOUT, stream.read_exact(&mut len_buf)).await??;
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len == 0 || len > MAX_RPC_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid rpc response length",
+                        ));
+                    }
+                    let mut payload = vec![0u8; len];
+                    timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await??;
+                    if let Some(reply) = pending.take() {
+                        let _ = reply.send(Ok(payload));
+                    }
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected frame",
+                    ));
+                }
+            }
             return Ok(());
         }
         let mut buf = [0; PING.len()];

@@ -97,3 +97,14 @@ The hub generates and stores a persistent self-signed Ed25519 TLS certificate an
 Dashboard mode encrypts the device channel with TLS 1.3 and mutually authenticates both hub (pinned certificate fingerprint) and device (channel-bound Ed25519 proof). The local HTTP dashboard remains loopback-only. Running without `--dashboard` uses the older unencrypted benchmark protocol and does not enforce approval.
 
 Run `python scripts/dashboard.py` and `python scripts/dashboard.py --threaded` separately after building to exercise both implementations with temporary keys, TLS pins and databases.
+
+## Local MCP endpoint and approved-folder file listing
+
+In dashboard mode, the hub exposes a local JSON-RPC 2.0 MCP endpoint at `POST /mcp` on the dashboard loopback address (`127.0.0.1:8787`), protected by separate AI integration bearer tokens rather than the administrator browser session:
+
+1. Sign in to the dashboard and create an integration token under **AI Integrations (MCP)**. The plaintext `smh_...` bearer token is shown once; only its SHA-256 hash is stored in `smh.sqlite3` (`integrations` table).
+2. Start the client with `--allow-dir <path>` (or `SMH_ALLOW_DIR`) to grant read-only listing inside one approved directory. Without `--allow-dir`, file listing requests are denied on the device.
+3. Call `POST /mcp` with `Authorization: Bearer <token>` and `Content-Type: application/json` using `initialize`, `tools/list`, and `tools/call` (`list_devices`, `list_files`).
+4. Paths outside the canonical approved root (including `..` traversal or external absolute paths) are denied on the device. Revoking either the device or the integration token in the dashboard takes effect immediately.
+
+Run `python scripts/mcp.py` and `python scripts/mcp.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, and live device and token revocation in both server modes.

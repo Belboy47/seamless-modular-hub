@@ -6,6 +6,7 @@ use std::{
 };
 use tiny_http::Server;
 mod admin;
+pub mod mcp;
 pub mod pair;
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -28,6 +29,7 @@ pub fn start() -> io::Result<String> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS paired(name TEXT PRIMARY KEY NOT NULL,pub BLOB NOT NULL)")
         .map_err(io::Error::other)?;
     let fingerprint = crate::tls::init(&db)?;
+    mcp::init(&db)?;
     {
         let mut q = db
             .prepare("SELECT name FROM devices")
@@ -74,9 +76,19 @@ fn page() -> String {
     if rows.is_empty() {
         rows.push_str("<tr><td colspan=3>Waiting for a named client. Try <code>smh-client 127.0.0.1:7878 office</code> on the default port.</td></tr>");
     }
+    let mut token_rows = String::new();
+    for name in mcp::list_tokens().unwrap_or_default() {
+        token_rows.push_str(&format!(
+            "<tr><td>{name}</td><td><form method=\"post\" action=\"/tokens/revoke\"><button name=\"name\" value=\"{name}\">Revoke</button></form></td></tr>"
+        ));
+    }
+    if token_rows.is_empty() {
+        token_rows.push_str("<tr><td colspan=2>No AI integrations configured.</td></tr>");
+    }
     include_str!("dashboard.html")
         .replace("@online", &online.to_string())
         .replace("@total", &entries.len().to_string())
         .replace("@fingerprint", crate::tls::fingerprint_hex().unwrap_or(""))
         .replace("@rows", &rows)
+        .replace("@tokens", &token_rows)
 }

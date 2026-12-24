@@ -51,16 +51,53 @@ impl Admin {
                 .any(|v| bool::from(token.as_bytes().ct_eq(v.as_bytes())))
     }
 
-    fn handle(&mut self, r: &mut Request) -> io::Result<(u16, String, Option<String>)> {
-        let empty = |code| (code, String::new(), None);
+    fn handle(&mut self, r: &mut Request) -> io::Result<(u16, String, Option<String>, bool)> {
+        let empty = |code| (code, String::new(), None, false);
         if header(r, "Host") != Some("127.0.0.1:8787") {
             return Ok(empty(404));
+        }
+        if r.method() == &Method::Post && r.url() == "/mcp" {
+            if !super::mcp::authenticate(header(r, "Authorization"))? {
+                return Ok((
+                    401,
+                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unauthorized"}}"#
+                        .into(),
+                    None,
+                    true,
+                ));
+            }
+            let is_json = header(r, "Content-Type")
+                .map(|v| v.to_ascii_lowercase().starts_with("application/json"))
+                .unwrap_or(false);
+            if !is_json || !matches!(r.body_length(), Some(1..=65536)) {
+                return Ok((
+                    400,
+                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#
+                        .into(),
+                    None,
+                    true,
+                ));
+            }
+            let mut body = Vec::new();
+            r.as_reader().take(65537).read_to_end(&mut body)?;
+            if Some(body.len()) != r.body_length() {
+                return Ok((
+                    400,
+                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#
+                        .into(),
+                    None,
+                    true,
+                ));
+            }
+            let (code, resp) = super::mcp::handle_rpc(&body);
+            return Ok((code, resp, None, true));
         }
         let login = |code, msg: &str| {
             (
                 code,
                 include_str!("login.html").replace("@message", msg),
                 None,
+                false,
             )
         };
 
@@ -84,6 +121,7 @@ impl Admin {
                             &format!("action=\"/login?code={code}\""),
                         ),
                     None,
+                    false,
                 ));
             }
             let content = if code.is_empty() {
@@ -100,11 +138,12 @@ impl Admin {
                 200,
                 format!("{template}{content}<a href=\"/\">Back to devices</a></main></html>"),
                 None,
+                false,
             ));
         }
         if r.method() == &Method::Get && r.url() == "/" {
             return Ok(if self.signed_in(r) {
-                (200, super::page(), None)
+                (200, super::page(), None, false)
             } else {
                 login(200, "")
             });
@@ -118,9 +157,13 @@ impl Admin {
                 303,
                 String::new(),
                 Some("smh_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict".into()),
+                false,
             ));
         }
-        let action = matches!(r.url(), "/approve" | "/deny" | "/revoke");
+        let action = matches!(
+            r.url(),
+            "/approve" | "/deny" | "/revoke" | "/tokens/create" | "/tokens/revoke"
+        );
         if action && !self.signed_in(r) {
             return Ok(empty(403));
         }
@@ -141,6 +184,37 @@ impl Admin {
             return Ok(empty(400));
         }
         let fields = form_urlencoded::parse(&body).collect::<std::collections::HashMap<_, _>>();
+        if r.url() == "/tokens/create" {
+            let Some(name) = fields.get("name") else {
+                return Ok(empty(400));
+            };
+            let Some(token) = super::mcp::create_token(name)? else {
+                return Ok(empty(400));
+            };
+            let template = include_str!("login.html")
+                .split("<h1>")
+                .next()
+                .unwrap()
+                .replace("Sign in |", "Integration token |");
+            return Ok((
+                200,
+                format!(
+                    "{template}<h1>Token for {name}</h1><p>Copy this bearer token now. It will not be shown again.</p><p><code id=\"token\">{token}</code></p><a href=\"/\">Back to devices</a></main></html>"
+                ),
+                None,
+                false,
+            ));
+        }
+        if r.url() == "/tokens/revoke" {
+            let Some(name) = fields.get("name") else {
+                return Ok(empty(400));
+            };
+            return Ok(if super::mcp::revoke_token(name)? {
+                empty(303)
+            } else {
+                empty(404)
+            });
+        }
         if action {
             let Some(code) = fields.get("code") else {
                 return Ok(empty(400));
@@ -152,6 +226,7 @@ impl Admin {
                     409,
                     "Request expired or already handled. <a href='/'>Devices</a>".into(),
                     None,
+                    false,
                 )
             });
         }
@@ -174,14 +249,21 @@ impl Admin {
             format!("smh_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800");
         self.session = Some((token, Instant::now()));
         self.failures.clear();
-        Ok((303, String::new(), Some(cookie)))
+        Ok((303, String::new(), Some(cookie), false))
     }
 
     pub fn serve(mut self, server: Server) {
         for mut req in server.incoming_requests() {
-            let (code, body, cookie) = self.handle(&mut req).unwrap_or((500, String::new(), None));
+            let (code, body, cookie, is_json) =
+                self.handle(&mut req)
+                    .unwrap_or((500, String::new(), None, false));
             let mut response = Response::from_string(body).with_status_code(code);
-            for h in ["Content-Type: text/html; charset=utf-8","Cache-Control: no-store","Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'","Cross-Origin-Resource-Policy: same-origin"]{
+            let content_type = if is_json {
+                "Content-Type: application/json; charset=utf-8"
+            } else {
+                "Content-Type: text/html; charset=utf-8"
+            };
+            for h in [content_type,"Cache-Control: no-store","Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'","Cross-Origin-Resource-Policy: same-origin"]{
  response.add_header(h.parse::<Header>().unwrap());
  }
             if let Some(value) = cookie {

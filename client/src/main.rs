@@ -8,8 +8,26 @@ use std::time::Duration;
 const HELLO: &[u8; 6] = b"HELLO\n";
 const ACK: &[u8; 3] = b"OK\n";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RPC_BYTES: usize = 65_536;
 
+mod files;
 mod tls;
+
+trait ClientStream: Read + Write {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+impl ClientStream for TcpStream {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+}
+
+impl ClientStream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.get_ref().set_read_timeout(dur)
+    }
+}
 
 fn retryable(kind: io::ErrorKind) -> bool {
     use io::ErrorKind::*;
@@ -39,12 +57,13 @@ fn exchange(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
+    allow_root: Option<&std::path::Path>,
 ) -> io::Result<()> {
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, hub_fingerprint, &mut attempt) {
+        match session(address, device, hub_fingerprint, allow_root, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -63,6 +82,7 @@ fn session(
     address: SocketAddr,
     device: Option<&str>,
     hub_fingerprint: Option<&str>,
+    allow_root: Option<&std::path::Path>,
     attempt: &mut u32,
 ) -> io::Result<()> {
     if !address.ip().is_loopback() {
@@ -98,16 +118,24 @@ fn session(
         if should_pin {
             tls::save_pinned(address, fp)?;
         }
-        return session_io(&mut tls_stream, address, device, Some(fp), attempt);
+        return session_io(
+            &mut tls_stream,
+            address,
+            device,
+            Some(fp),
+            allow_root,
+            attempt,
+        );
     }
-    session_io(&mut stream, address, device, None, attempt)
+    session_io(&mut stream, address, device, None, allow_root, attempt)
 }
 
-fn session_io<S: Read + Write>(
+fn session_io<S: ClientStream>(
     stream: &mut S,
     address: SocketAddr,
     device: Option<&str>,
     hub_fp: Option<[u8; 32]>,
+    allow_root: Option<&std::path::Path>,
     attempt: &mut u32,
 ) -> io::Result<()> {
     if let Some(id) = device {
@@ -141,20 +169,99 @@ fn session_io<S: Read + Write>(
     }
     println!("OK received");
     if let Some(id) = device {
+        if hub_fp.is_none() {
+            let mut first = true;
+            loop {
+                stream.write_all(b"PING\n")?;
+                let mut pong = [0; 5];
+                stream.read_exact(&mut pong)?;
+                if &pong != b"PONG\n" {
+                    return Err(io::Error::other("invalid heartbeat"));
+                }
+                if first {
+                    println!("ONLINE {id}");
+                    first = false;
+                }
+                *attempt = 0;
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        }
+        stream.set_read_timeout_opt(Some(Duration::from_millis(200)))?;
         let mut first = true;
+        let mut ping_sent: Option<std::time::Instant> = None;
+        let mut last_ping = std::time::Instant::now() - Duration::from_secs(10);
+        let mut hdr = [0u8; 5];
+        let mut used = 0usize;
         loop {
-            stream.write_all(b"PING\n")?;
-            let mut pong = [0; 5];
-            stream.read_exact(&mut pong)?;
-            if &pong != b"PONG\n" {
-                return Err(io::Error::other("invalid heartbeat"));
+            if ping_sent.is_none() && last_ping.elapsed() >= Duration::from_secs(10) {
+                stream.write_all(b"PING\n")?;
+                stream.flush()?;
+                ping_sent = Some(std::time::Instant::now());
+                last_ping = std::time::Instant::now();
             }
-            if first {
-                println!("ONLINE {id}");
-                first = false;
+            if let Some(sent) = ping_sent {
+                if sent.elapsed() >= IO_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "heartbeat timed out",
+                    ));
+                }
             }
-            *attempt = 0;
-            std::thread::sleep(Duration::from_secs(10));
+            match stream.read(&mut hdr[used..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "hub closed connection",
+                    ));
+                }
+                Ok(n) => used += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            }
+            if used < hdr.len() {
+                continue;
+            }
+            used = 0;
+            if &hdr == b"PONG\n" {
+                ping_sent = None;
+                if first {
+                    println!("ONLINE {id}");
+                    io::stdout().flush()?;
+                    first = false;
+                }
+                *attempt = 0;
+            } else if &hdr == b"CALL\n" {
+                stream.set_read_timeout_opt(Some(IO_TIMEOUT))?;
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf)?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > MAX_RPC_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid rpc payload length",
+                    ));
+                }
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload)?;
+                let resp = files::handle_request(&payload, allow_root);
+                stream.write_all(b"RESP\n")?;
+                stream.write_all(&(resp.len() as u32).to_be_bytes())?;
+                stream.write_all(&resp)?;
+                stream.flush()?;
+                stream.set_read_timeout_opt(Some(Duration::from_millis(200)))?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected frame from hub",
+                ));
+            }
         }
     }
     Ok(())
@@ -269,7 +376,7 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [loopback-address:port] [device-id] [--hub-fingerprint <sha256-hex>]",
+            "usage: smh-client [loopback-address:port] [device-id] [--hub-fingerprint <sha256-hex>] [--allow-dir <path>]",
         )
     };
     let mut args = env::args().skip(1);
@@ -278,11 +385,18 @@ fn main() -> io::Result<()> {
     let mut hub_fp = env::var("SMH_HUB_FINGERPRINT")
         .ok()
         .filter(|v| !v.is_empty());
+    let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     while let Some(arg) = args.next() {
         if arg == "--hub-fingerprint" {
             hub_fp = Some(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--hub-fingerprint=") {
             hub_fp = Some(val.to_string());
+        } else if arg == "--allow-dir" {
+            allow_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
+        } else if let Some(val) = arg.strip_prefix("--allow-dir=") {
+            allow_dir = Some(std::path::PathBuf::from(val));
         } else if arg.starts_with('-') {
             return Err(usage());
         } else if addr.is_none() {
@@ -296,8 +410,17 @@ fn main() -> io::Result<()> {
             return Err(usage());
         }
     }
+    let allow_root = match allow_dir {
+        Some(p) => Some(files::validate_root(&p)?),
+        None => None,
+    };
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());
-    exchange(address, device.as_deref(), hub_fp.as_deref())?;
+    exchange(
+        address,
+        device.as_deref(),
+        hub_fp.as_deref(),
+        allow_root.as_deref(),
+    )?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -318,7 +441,7 @@ mod tests {
             assert_eq!(&greeting, HELLO);
             stream.write_all(response).unwrap();
         });
-        let result = exchange(address, None, None);
+        let result = exchange(address, None, None, None);
         server.join().unwrap();
         result
     }
@@ -339,7 +462,7 @@ mod tests {
     #[test]
     fn rejects_non_loopback_address() {
         assert_eq!(
-            exchange("192.0.2.1:7878".parse().unwrap(), None, None)
+            exchange("192.0.2.1:7878".parse().unwrap(), None, None, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -364,7 +487,7 @@ mod tests {
             assert!(!retryable(kind));
         }
         assert_eq!(
-            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"), None)
+            exchange("127.0.0.1:0".parse().unwrap(), Some("bad name"), None, None)
                 .unwrap_err()
                 .kind(),
             InvalidInput
