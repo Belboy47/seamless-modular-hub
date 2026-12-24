@@ -1,16 +1,23 @@
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Method, Request, Response, Server};
 
+const HTTP_WORKERS: usize = 8;
+
+struct AdminState {
+    session: Option<(String, Instant)>,
+    failures: Vec<Instant>,
+}
+
 pub struct Admin {
     user: String,
     password: String,
-    session: Option<(String, Instant)>,
-    failures: Vec<Instant>,
+    state: Mutex<AdminState>,
 }
 
 fn header<'a>(r: &'a Request, key: &'static str) -> Option<&'a str> {
@@ -34,13 +41,16 @@ impl Admin {
         Ok(Self {
             user,
             password,
-            session: None,
-            failures: vec![],
+            state: Mutex::new(AdminState {
+                session: None,
+                failures: vec![],
+            }),
         })
     }
 
     fn signed_in(&self, r: &Request) -> bool {
-        let Some((token, start)) = &self.session else {
+        let state = self.state.lock().unwrap();
+        let Some((token, start)) = &state.session else {
             return false;
         };
         start.elapsed() < Duration::from_secs(28800)
@@ -51,7 +61,7 @@ impl Admin {
                 .any(|v| bool::from(token.as_bytes().ct_eq(v.as_bytes())))
     }
 
-    fn handle(&mut self, r: &mut Request) -> io::Result<(u16, String, Option<String>, bool)> {
+    fn handle(&self, r: &mut Request) -> io::Result<(u16, String, Option<String>, bool)> {
         let empty = |code| (code, String::new(), None, false);
         if header(r, "Host") != Some("127.0.0.1:8787") {
             return Ok(empty(404));
@@ -152,7 +162,7 @@ impl Admin {
             return Ok(empty(403));
         }
         if r.url() == "/logout" && self.signed_in(r) {
-            self.session = None;
+            self.state.lock().unwrap().session = None;
             return Ok((
                 303,
                 String::new(),
@@ -178,10 +188,14 @@ impl Admin {
         {
             return Ok(empty(400));
         }
-        self.failures
-            .retain(|t| t.elapsed() < Duration::from_secs(60));
-        if !action && self.failures.len() >= 5 {
-            return Ok(login(429, "Too many attempts. Try again in one minute."));
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .failures
+                .retain(|t| t.elapsed() < Duration::from_secs(60));
+            if !action && state.failures.len() >= 5 {
+                return Ok(login(429, "Too many attempts. Try again in one minute."));
+            }
         }
         let mut body = Vec::new();
         r.as_reader().take(2049).read_to_end(&mut body)?;
@@ -263,7 +277,7 @@ impl Admin {
         if !bool::from(matches)
             || fields.get("user").map(|v| v.as_ref()) != Some(self.user.as_str())
         {
-            self.failures.push(Instant::now());
+            self.state.lock().unwrap().failures.push(Instant::now());
             return Ok(login(401, "Check your username and password."));
         }
         let mut random = [0u8; 32];
@@ -271,12 +285,28 @@ impl Admin {
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let cookie =
             format!("smh_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800");
-        self.session = Some((token, Instant::now()));
-        self.failures.clear();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.session = Some((token, Instant::now()));
+            state.failures.clear();
+        }
         Ok((303, String::new(), Some(cookie), false))
     }
 
-    pub fn serve(mut self, server: Server) {
+    pub fn start_workers(self, server: Server) -> io::Result<()> {
+        let admin = Arc::new(self);
+        let server = Arc::new(server);
+        for i in 0..HTTP_WORKERS {
+            let admin = Arc::clone(&admin);
+            let server = Arc::clone(&server);
+            std::thread::Builder::new()
+                .name(format!("dashboard-{i}"))
+                .spawn(move || admin.serve_loop(&server))?;
+        }
+        Ok(())
+    }
+
+    fn serve_loop(&self, server: &Server) {
         for mut req in server.incoming_requests() {
             let (code, body, cookie, is_json) =
                 self.handle(&mut req)

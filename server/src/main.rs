@@ -14,7 +14,23 @@ const PONG: &[u8; 5] = b"PONG\n";
 const CALL: &[u8; 5] = b"CALL\n";
 const RESP: &[u8; 5] = b"RESP\n";
 const MAX_RPC_BYTES: usize = 65_536;
+const MAX_INFLIGHT_RPC: usize = 16;
 const IDLE: Duration = Duration::from_secs(60);
+
+type PendingRpc = HashMap<
+    u64,
+    (
+        std::time::Instant,
+        std::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+    ),
+>;
+
+fn extract_rpc_id(payload: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()?
+        .get("id")?
+        .as_u64()
+}
 
 use std::{
     collections::HashMap,
@@ -173,19 +189,21 @@ fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result
     if dashboard::pair::enabled() {
         let device = _device.as_ref().unwrap();
         let rx = rpc_rx.unwrap();
-        let mut pending: Option<std::sync::mpsc::Sender<io::Result<Vec<u8>>>> = None;
+        dashboard::plugins::spawn_sync(device.0.clone());
+        let mut pending = PendingRpc::new();
         stream.set_read_timeout_opt(Some(Duration::from_millis(100)))?;
         let mut frame = [0; PING.len()];
         let mut used = 0;
         let mut last = std::time::Instant::now();
         while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
-            if pending.is_none() {
+            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+            if pending.len() < MAX_INFLIGHT_RPC {
                 if let Ok(call) = rx.try_recv() {
                     stream.write_all(CALL)?;
                     stream.write_all(&(call.req_json.len() as u32).to_be_bytes())?;
                     stream.write_all(&call.req_json)?;
                     stream.flush()?;
-                    pending = Some(call.reply);
+                    pending.insert(call.id, (std::time::Instant::now(), call.reply));
                 }
             }
             match stream.read(&mut frame[used..]) {
@@ -223,8 +241,10 @@ fn handle_client_io<S: BlockingStream>(stream: &mut S, once: bool) -> io::Result
                     }
                     let mut payload = vec![0u8; len];
                     stream.read_exact(&mut payload)?;
-                    if let Some(reply) = pending.take() {
-                        let _ = reply.send(Ok(payload));
+                    if let Some(resp_id) = extract_rpc_id(&payload) {
+                        if let Some((_, reply)) = pending.remove(&resp_id) {
+                            let _ = reply.send(Ok(payload));
+                        }
                     }
                     stream.set_read_timeout_opt(Some(Duration::from_millis(100)))?;
                     last = std::time::Instant::now();
@@ -326,17 +346,21 @@ where
             return Ok(());
         }
         if let Some(mut rx_rpc) = rpc_rx {
-            let mut pending: Option<std::sync::mpsc::Sender<io::Result<Vec<u8>>>> = None;
+            let device_name = _device.as_ref().unwrap().0.clone();
+            dashboard::plugins::spawn_sync(device_name);
+            let mut pending = PendingRpc::new();
             let mut buf = [0; PING.len()];
             let mut used = 0usize;
             loop {
+                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+                let can_accept = pending.len() < MAX_INFLIGHT_RPC;
                 let n = tokio::select! {
-                    Some(call) = rx_rpc.recv(), if pending.is_none() => {
+                    Some(call) = rx_rpc.recv(), if can_accept => {
                         timeout(IO_TIMEOUT, stream.write_all(CALL)).await??;
                         timeout(IO_TIMEOUT, stream.write_all(&(call.req_json.len() as u32).to_be_bytes())).await??;
                         timeout(IO_TIMEOUT, stream.write_all(&call.req_json)).await??;
                         timeout(IO_TIMEOUT, stream.flush()).await??;
-                        pending = Some(call.reply);
+                        pending.insert(call.id, (std::time::Instant::now(), call.reply));
                         continue;
                     }
                     res = timeout(IDLE, stream.read(&mut buf[used..])) => res??,
@@ -364,8 +388,10 @@ where
                     }
                     let mut payload = vec![0u8; len];
                     timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await??;
-                    if let Some(reply) = pending.take() {
-                        let _ = reply.send(Ok(payload));
+                    if let Some(resp_id) = extract_rpc_id(&payload) {
+                        if let Some((_, reply)) = pending.remove(&resp_id) {
+                            let _ = reply.send(Ok(payload));
+                        }
                     }
                 } else {
                     return Err(io::Error::new(

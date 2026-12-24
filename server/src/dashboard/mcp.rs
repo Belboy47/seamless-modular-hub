@@ -113,7 +113,7 @@ fn invoke_device_rpc(
         return err_response(id, -32602, "Invalid device ID");
     }
     if let Some(plugin_name) = plugin {
-        match super::plugins::is_enabled(device, plugin_name) {
+        match super::plugins::desired_enabled(device, plugin_name) {
             Ok(true) => {}
             Ok(false) => {
                 return ok_response(
@@ -121,7 +121,7 @@ fn invoke_device_rpc(
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": format!("plugin '{plugin_name}' is disabled for device '{device}'")
+                            "text": format!("plugin '{plugin_name}' is disabled by hub policy for device '{device}'")
                         }],
                         "isError": true
                     }),
@@ -138,13 +138,7 @@ fn invoke_device_rpc(
             }
         }
     }
-    let payload = serde_json::to_vec(&json!({
-        "id": 1,
-        "op": op,
-        "args": args
-    }))
-    .unwrap();
-    match super::pair::call_device(device, payload) {
+    match super::pair::call_device_op(device, op, args) {
         Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
             Ok(reply) if reply.ok => ok_response(
                 id,

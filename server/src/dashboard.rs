@@ -50,9 +50,7 @@ pub fn start() -> io::Result<String> {
     }
     DB.set(Mutex::new(db))
         .map_err(|_| io::Error::other("already running"))?;
-    std::thread::Builder::new()
-        .name("dashboard".into())
-        .spawn(move || admin.serve(server))?;
+    admin.start_workers(server)?;
     eprintln!("Dashboard http://{host}/");
     Ok(fingerprint)
 }

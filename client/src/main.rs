@@ -430,7 +430,7 @@ fn main() -> io::Result<()> {
     registry.register(Box::new(plugins::sysinfo::SysinfoPlugin::new()), true);
     for name in &disabled_plugins {
         registry
-            .set_enabled(name, false)
+            .set_local_enabled(name, false)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     let address = addr.unwrap_or(([127, 0, 0, 1], 7878).into());

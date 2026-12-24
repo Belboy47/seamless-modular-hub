@@ -113,9 +113,9 @@ Device capabilities live behind a client-side `Plugin` trait (`client/src/plugin
 
 - **`files` plugin (`list_files`):** Read-only approved-folder listing with canonical root containment (`--allow-dir` / `SMH_ALLOW_DIR`).
 - **`sysinfo` plugin (`device_info`):** Safe cross-platform metadata (`os`, `arch`, `family`, `hostname`, `client_uptime_secs`) added as a second distinct capability to validate the plugin interface before designing an external SDK.
-- **Live enable/disable without disconnecting:** Plugins can be disabled at startup (`--disable-plugin <name>` / `SMH_DISABLE_PLUGINS`) or toggled live per paired device from the dashboard (`POST /plugins/toggle`, persisted in `smh.sqlite3` `device_plugins` and pushed to the online device via `set_plugin`). Disabling a plugin rejects its MCP tool calls while keeping the device connected and other plugins active.
+- **Two-layer permission hierarchy & synchronization:** Device-local restrictions (`--disable-plugin <name>` / `SMH_DISABLE_PLUGINS`) cannot be overridden by the hub. Hub-desired settings persist in `smh.sqlite3` (`device_plugins`), synchronize automatically on connect and reconnect, and report explicit sync status (`synced:on`, `synced:off`, `local-disabled`, `sync-failed`, `pending`) in the dashboard. See `docs/architecture-refinement.md` for design rationale.
 
-Run `python scripts/mcp.py` and `python scripts/mcp.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, `sysinfo` metadata, live plugin toggle without disconnection, and live device and token revocation in both server modes.
+Run `python scripts/mcp.py`, `python scripts/mcp.py --threaded`, `python scripts/milestone25.py`, and `python scripts/milestone25.py --threaded` after building to verify MCP authorization, approved-folder listing, boundary denial, `sysinfo` metadata, two-layer plugin permissions, bounded concurrent request isolation, connect/reconnect state sync, and live revocation in both server modes.
 
 ## Two integrations on one device
 

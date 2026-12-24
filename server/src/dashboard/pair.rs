@@ -6,11 +6,18 @@ use std::{
     collections::HashMap,
     io,
     net::Shutdown,
-    sync::{LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct RpcCall {
+    pub id: u64,
     pub req_json: Vec<u8>,
     pub reply: std::sync::mpsc::Sender<io::Result<Vec<u8>>>,
 }
@@ -152,6 +159,7 @@ impl Proof {
 }
 pub fn disconnect(name: &str) {
     STATE.lock().unwrap().active.remove(name);
+    super::plugins::mark_offline(name);
 }
 pub fn review(code: &str) -> Option<String> {
     let state = STATE.lock().unwrap();
@@ -181,6 +189,9 @@ pub fn action(path: &str, value: &str) -> io::Result<bool> {
             }
             None => {}
         }
+        drop(db);
+        drop(state);
+        super::plugins::clear_device(value);
         return Ok(true);
     }
     let Some(p) = state.pending.remove(value).filter(|p| p.valid()) else {
@@ -230,9 +241,17 @@ pub fn active(name: &str) -> bool {
     STATE.lock().unwrap().active.contains_key(name)
 }
 
-pub fn call_device(name: &str, req_json: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn call_device_op(name: &str, op: &str, args: serde_json::Value) -> Result<Vec<u8>, String> {
+    let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+    let req_json = serde_json::to_vec(&serde_json::json!({
+        "id": id,
+        "op": op,
+        "args": args
+    }))
+    .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let call = RpcCall {
+        id,
         req_json,
         reply: tx,
     };
@@ -248,7 +267,7 @@ pub fn call_device(name: &str, req_json: Vec<u8>) -> Result<Vec<u8>, String> {
             None => return Err("device is offline or not paired".to_string()),
         }
     }
-    match rx.recv_timeout(Duration::from_secs(10)) {
+    match rx.recv_timeout(RPC_TIMEOUT) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("device disconnected or timed out".to_string()),
