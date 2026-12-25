@@ -5,6 +5,58 @@
 use crate::codec::RawRgbImage;
 use serde::Serialize;
 
+/// Maximum single-axis capture dimension in physical pixels (covers up to 8K).
+pub const MAX_CAPTURE_DIM_PX: u32 = 8_192;
+/// Maximum raw pixel count acquired before any GDI bitmap or readback allocation
+/// (33,554,432 px = 32 Mi pixels; covers 7680x4320 = 33,177,600 px).
+pub const MAX_CAPTURE_PIXELS: usize = 33_554_432;
+/// Maximum raw BGRA readback buffer size (128 MiB).
+pub const MAX_CAPTURE_RAW_BGRA_BYTES: usize = MAX_CAPTURE_PIXELS * 4;
+/// Maximum raw RGB intermediate buffer size (96 MiB).
+pub const MAX_CAPTURE_RAW_RGB_BYTES: usize = MAX_CAPTURE_PIXELS * 3;
+
+/// Validates capture dimensions and computes `(pixel_count, bgra_bytes, rgb_bytes)`
+/// using checked arithmetic BEFORE allocating any GDI bitmap or pixel buffers.
+pub fn validate_capture_bounds(rect: &RectPx) -> Result<(usize, usize, usize), String> {
+    if rect.width == 0 || rect.height == 0 {
+        return Err("capture target has zero dimensions".to_string());
+    }
+    if rect.width > MAX_CAPTURE_DIM_PX || rect.height > MAX_CAPTURE_DIM_PX {
+        return Err(format!(
+            "capture target dimensions {}x{} exceed maximum allowed {}px per side",
+            rect.width, rect.height, MAX_CAPTURE_DIM_PX
+        ));
+    }
+    let pixel_count = (rect.width as usize)
+        .checked_mul(rect.height as usize)
+        .ok_or_else(|| "capture target pixel count overflow".to_string())?;
+    if pixel_count > MAX_CAPTURE_PIXELS {
+        return Err(format!(
+            "capture target pixel count {} ({}x{}) exceeds maximum allowed {} pixels",
+            pixel_count, rect.width, rect.height, MAX_CAPTURE_PIXELS
+        ));
+    }
+    let bgra_bytes = pixel_count
+        .checked_mul(4)
+        .filter(|&b| b <= MAX_CAPTURE_RAW_BGRA_BYTES)
+        .ok_or_else(|| {
+            format!(
+                "capture target raw BGRA size exceeds maximum allowed {} bytes",
+                MAX_CAPTURE_RAW_BGRA_BYTES
+            )
+        })?;
+    let rgb_bytes = pixel_count
+        .checked_mul(3)
+        .filter(|&b| b <= MAX_CAPTURE_RAW_RGB_BYTES)
+        .ok_or_else(|| {
+            format!(
+                "capture target raw RGB size exceeds maximum allowed {} bytes",
+                MAX_CAPTURE_RAW_RGB_BYTES
+            )
+        })?;
+    Ok((pixel_count, bgra_bytes, rgb_bytes))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RectPx {
     pub x: i32,
@@ -383,12 +435,11 @@ mod win_impl {
     }
 
     fn capture_rect_gdi(src_hwnd: Option<HWND>, rect: &RectPx) -> Result<RawRgbImage, String> {
-        if rect.width == 0 || rect.height == 0 {
-            return Err("capture target has zero dimensions".to_string());
-        }
-        if rect.width > 16_384 || rect.height > 16_384 {
-            return Err("capture target exceeds maximum supported dimensions".to_string());
-        }
+        let (_pixel_count, bgra_bytes, rgb_bytes) = validate_capture_bounds(rect)?;
+        let width_i32 = i32::try_from(rect.width)
+            .map_err(|_| "capture target width overflows i32".to_string())?;
+        let height_i32 = i32::try_from(rect.height)
+            .map_err(|_| "capture target height overflows i32".to_string())?;
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
@@ -399,7 +450,7 @@ mod win_impl {
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return Err("CreateCompatibleDC failed".to_string());
             }
-            let bmp = CreateCompatibleBitmap(screen_dc, rect.width as i32, rect.height as i32);
+            let bmp = CreateCompatibleBitmap(screen_dc, width_i32, height_i32);
             if bmp.is_null() {
                 DeleteDC(mem_dc);
                 ReleaseDC(ptr::null_mut(), screen_dc);
@@ -408,28 +459,17 @@ mod win_impl {
             let old = SelectObject(mem_dc, bmp);
 
             let ok = if let Some(hwnd) = src_hwnd {
-                if PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
-                    true
-                } else {
-                    BitBlt(
-                        mem_dc,
-                        0,
-                        0,
-                        rect.width as i32,
-                        rect.height as i32,
-                        screen_dc,
-                        rect.x,
-                        rect.y,
-                        SRCCOPY | CAPTUREBLT,
-                    ) != 0
-                }
+                // Fail closed on window-specific capture: never fall back to desktop
+                // BitBlt over the window rect, which could silently capture unrelated
+                // occluding windows or desktop content.
+                PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
             } else {
                 BitBlt(
                     mem_dc,
                     0,
                     0,
-                    rect.width as i32,
-                    rect.height as i32,
+                    width_i32,
+                    height_i32,
                     screen_dc,
                     rect.x,
                     rect.y,
@@ -437,11 +477,26 @@ mod win_impl {
                 ) != 0
             };
 
+            if !ok {
+                SelectObject(mem_dc, old);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return if src_hwnd.is_some() {
+                    Err(
+                        "window capture failed (PrintWindow returned false; desktop fallback is disabled to prevent capturing occluding windows)"
+                            .to_string(),
+                    )
+                } else {
+                    Err("display capture failed (BitBlt returned false)".to_string())
+                };
+            }
+
             let mut bmi = BITMAPINFO {
                 bmi_header: BITMAPINFOHEADER {
                     bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
-                    bi_width: rect.width as LONG,
-                    bi_height: -(rect.height as LONG), // top-down DIB
+                    bi_width: width_i32 as LONG,
+                    bi_height: -(height_i32 as LONG), // top-down DIB
                     bi_planes: 1,
                     bi_bit_count: 32,
                     bi_compression: BI_RGB,
@@ -453,32 +508,27 @@ mod win_impl {
                 },
                 bmi_colors: [0],
             };
-            let pixel_count = (rect.width as usize) * (rect.height as usize);
-            let mut bgra = vec![0u8; pixel_count * 4];
-            let lines = if ok {
-                GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    rect.height,
-                    bgra.as_mut_ptr() as *mut c_void,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
+            let mut bgra = vec![0u8; bgra_bytes];
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                rect.height,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
 
             SelectObject(mem_dc, old);
             DeleteObject(bmp);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
 
-            if !ok || lines == 0 {
-                return Err("failed to capture screen/window pixels via GDI".to_string());
+            if lines == 0 {
+                return Err("failed to read back captured pixels via GetDIBits".to_string());
             }
 
-            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            let mut rgb = Vec::with_capacity(rgb_bytes);
             for px in bgra.as_chunks::<4>().0 {
                 rgb.push(px[2]); // R
                 rgb.push(px[1]); // G
@@ -552,6 +602,11 @@ mod win_impl {
             if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
                 return Err(format!("unknown or inaccessible window hwnd: {hwnd_val}"));
             }
+            if unsafe { IsWindowVisible(hwnd) == 0 } {
+                return Err(format!(
+                    "window hwnd {hwnd_val} is hidden and cannot be captured"
+                ));
+            }
             if unsafe { IsIconic(hwnd) != 0 } {
                 return Err(format!(
                     "window hwnd {hwnd_val} is minimized and cannot be captured"
@@ -561,11 +616,24 @@ mod win_impl {
             if unsafe { GetWindowRect(hwnd, &mut rect) == 0 } {
                 return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
             }
+            let w_i32 = rect
+                .right
+                .checked_sub(rect.left)
+                .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid horizontal bounds"))?;
+            let h_i32 = rect
+                .bottom
+                .checked_sub(rect.top)
+                .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid vertical bounds"))?;
+            if w_i32 <= 0 || h_i32 <= 0 {
+                return Err(format!(
+                    "window hwnd {hwnd_val} has non-positive dimensions ({w_i32}x{h_i32})"
+                ));
+            }
             let bounds_px = RectPx {
                 x: rect.left,
                 y: rect.top,
-                width: (rect.right - rect.left).max(0) as u32,
-                height: (rect.bottom - rect.top).max(0) as u32,
+                width: w_i32 as u32,
+                height: h_i32 as u32,
             };
             let image = capture_rect_gdi(Some(hwnd), &bounds_px)?;
             let dpi = window_dpi(hwnd);

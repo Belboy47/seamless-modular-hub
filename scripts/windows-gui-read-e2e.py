@@ -244,6 +244,11 @@ def run_main_checks():
                     sleep(0.05)
 
             tok_wild = issue_token("legacy_wildcard", devices="*", plugins="*")
+            tok_wild_dev = issue_token(
+                "gui_wildcard_device",
+                devices="*",
+                plugins="windows_gui_read,sysinfo",
+            )
             tok_a = issue_token(
                 "gui_agent_a",
                 devices="office",
@@ -330,6 +335,25 @@ def run_main_checks():
                 )
                 assert r_wild2["result"]["isError"] is True, r_wild2
 
+                # Explicit plugin + empty/wildcard device ACL MUST be denied for GUI plugin,
+                # while still permitting legacy non-GUI plugin (sysinfo).
+                r_wild_dev_gui = call_tool(
+                    tok_wild_dev,
+                    "call_plugin_tool",
+                    {"device": "office", "plugin": "windows_gui_read", "op": "list_displays"},
+                    req_id=101,
+                )
+                assert r_wild_dev_gui["result"]["isError"] is True, r_wild_dev_gui
+                assert "not allowed to access device" in r_wild_dev_gui["result"]["content"][0]["text"].lower()
+
+                r_wild_dev_sys = call_tool(
+                    tok_wild_dev,
+                    "device_info",
+                    {"device": "office"},
+                    req_id=102,
+                )
+                assert r_wild_dev_sys["result"]["isError"] is False, r_wild_dev_sys
+
                 # list_displays: physical pixels + multi-monitor DPI metadata.
                 ld = call_tool(
                     tok_a,
@@ -362,7 +386,7 @@ def run_main_checks():
                 )
                 assert lw["result"]["isError"] is False, lw
                 lw_data = json.loads(lw["result"]["content"][0]["text"])
-                assert len(lw_data["windows"]) == 4
+                assert len(lw_data["windows"]) >= 4
                 assert any(w["hwnd"] == 1003 and w["is_minimized"] is True for w in lw_data["windows"])
 
                 # capture_screen (display -> PNG) + read_plugin_image -> MCP image block.
@@ -447,10 +471,13 @@ def run_main_checks():
                 assert raw_jpg[:3] == b"\xff\xd8\xff" and raw_jpg[-2:] == b"\xff\xd9"
                 assert hashlib.sha256(raw_jpg).hexdigest() == art_jpg["sha256"]
 
-                # Invalid targets / minimized window / unsupported format / non-existent mutating op.
+                # Invalid targets / minimized / hidden / PrintWindow fail-closed / extreme bounds / unsupported format.
                 for bad_args, expected in [
                     ({"target_type": "display", "display_id": "DISPLAY99"}, "unknown display_id"),
                     ({"target_type": "window", "hwnd": 1003}, "minimized"),
+                    ({"target_type": "window", "hwnd": 1005}, "fallback is disabled"),
+                    ({"target_type": "window", "hwnd": 1006}, "hidden"),
+                    ({"target_type": "window", "hwnd": 1007}, "exceed maximum allowed"),
                     ({"target_type": "display", "display_id": "DISPLAY1", "format": "bmp"}, "unsupported format"),
                     ({}, "target_type"),
                 ]:
@@ -531,15 +558,16 @@ def run_main_checks():
                     assert ri["result"]["isError"] is True, ri
                     assert needle in ri["result"]["content"][0]["text"].lower(), ri
 
-                # Cross-integration denial: gui_agent_b cannot read gui_agent_a's artifact.
-                for tool_name, extra in [("read_plugin_image", {}), ("read_plugin_artifact", {"offset": 0})]:
-                    r_cross = call_tool(
-                        tok_b,
-                        tool_name,
-                        {"device": "office", "plugin": "windows_gui_read", "artifact_id": art_png["artifact_id"], **extra},
-                        req_id=27,
-                    )
-                    assert r_cross["result"]["isError"] is True, r_cross
+                # Cross-integration denial & wildcard-device denial across read_plugin_image and read_plugin_artifact.
+                for tok_denied in (tok_b, tok_wild_dev):
+                    for tool_name, extra in [("read_plugin_image", {}), ("read_plugin_artifact", {"offset": 0})]:
+                        r_cross = call_tool(
+                            tok_denied,
+                            tool_name,
+                            {"device": "office", "plugin": "windows_gui_read", "artifact_id": art_png["artifact_id"], **extra},
+                            req_id=27,
+                        )
+                        assert r_cross["result"]["isError"] is True, r_cross
 
                 # Revocation + same-name recreation denial (credential_id binding).
                 admin_post("/tokens/revoke", {"name": "gui_agent_a"})

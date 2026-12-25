@@ -2,7 +2,9 @@
 //! Never accesses real Windows desktops, monitors, or user windows.
 
 use crate::codec::RawRgbImage;
-use crate::win32::{CapturedFrame, DisplayInfo, GuiBackend, RectPx, WindowInfo};
+use crate::win32::{
+    validate_capture_bounds, CapturedFrame, DisplayInfo, GuiBackend, RectPx, WindowInfo,
+};
 
 pub struct MockGuiBackend;
 
@@ -129,6 +131,57 @@ impl GuiBackend for MockGuiBackend {
                 is_minimized: false,
                 is_visible: true,
             },
+            WindowInfo {
+                hwnd: 1005,
+                title: "SMH Protected Window (PrintWindow Fail)".into(),
+                class_name: "SmhMockProtected".into(),
+                pid: 4646,
+                display_id: Some("DISPLAY1".into()),
+                bounds_px: RectPx {
+                    x: 200,
+                    y: 200,
+                    width: 400,
+                    height: 300,
+                },
+                dpi: 96,
+                scale_factor: 1.0,
+                is_minimized: false,
+                is_visible: true,
+            },
+            WindowInfo {
+                hwnd: 1006,
+                title: "SMH Hidden Window".into(),
+                class_name: "SmhMockHidden".into(),
+                pid: 4747,
+                display_id: Some("DISPLAY1".into()),
+                bounds_px: RectPx {
+                    x: 50,
+                    y: 50,
+                    width: 300,
+                    height: 200,
+                },
+                dpi: 96,
+                scale_factor: 1.0,
+                is_minimized: false,
+                is_visible: false,
+            },
+            WindowInfo {
+                hwnd: 1007,
+                title: "SMH Extreme Bounds Window".into(),
+                class_name: "SmhMockHuge".into(),
+                pid: 4848,
+                display_id: Some("DISPLAY2".into()),
+                bounds_px: RectPx {
+                    x: 1920,
+                    y: 0,
+                    width: 10_000,
+                    height: 5_000,
+                },
+                dpi: 144,
+                scale_factor: 1.5,
+                is_minimized: false,
+                is_visible: true,
+            },
         ])
     }
 
@@ -137,6 +190,7 @@ impl GuiBackend for MockGuiBackend {
         let Some(d) = displays.into_iter().find(|d| d.id == display_id) else {
             return Err(format!("unknown display_id: {display_id}"));
         };
+        validate_capture_bounds(&d.bounds_px)?;
         // Synthetic capture uses compact dimensions unless scaled; reports full physical bounds.
         let (w, h, seed) = if d.id == "DISPLAY1" {
             (320, 180, 17)
@@ -159,13 +213,25 @@ impl GuiBackend for MockGuiBackend {
         let Some(w) = windows.into_iter().find(|w| w.hwnd == hwnd) else {
             return Err(format!("unknown or inaccessible window hwnd: {hwnd}"));
         };
+        if !w.is_visible {
+            return Err(format!(
+                "window hwnd {hwnd} is hidden and cannot be captured"
+            ));
+        }
         if w.is_minimized {
             return Err(format!(
                 "window hwnd {hwnd} is minimized and cannot be captured"
             ));
         }
-        if w.bounds_px.width == 0 || w.bounds_px.height == 0 {
-            return Err(format!("window hwnd {hwnd} has zero dimensions"));
+        // Validate raw pixel/byte bounds BEFORE any pixel buffer allocation.
+        validate_capture_bounds(&w.bounds_px)?;
+        // Simulate PrintWindow failure (e.g. protected/excluded window): MUST fail closed
+        // with zero fallback to desktop/monitor capture.
+        if hwnd == 1005 {
+            return Err(
+                "window capture failed (PrintWindow returned false; desktop fallback is disabled to prevent capturing occluding windows)"
+                    .to_string(),
+            );
         }
         let seed = (hwnd % 251) as u8;
         Ok(CapturedFrame {

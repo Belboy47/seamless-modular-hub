@@ -46,6 +46,18 @@ impl IntegrationInfo {
         self.allowed_devices.is_empty() || self.allowed_devices.iter().any(|d| d == device)
     }
 
+    /// For sensitive explicit-opt-in plugins (such as `windows_gui_read`),
+    /// BOTH the target device AND the plugin must be explicitly present in the
+    /// integration's ACL; legacy empty-list device wildcards do NOT grant access.
+    pub fn allows_device_for_plugin(&self, device: &str, plugin: Option<&str>) -> bool {
+        if let Some(p) = plugin {
+            if super::plugins::requires_explicit_opt_in(p) {
+                return self.allowed_devices.iter().any(|d| d == device);
+            }
+        }
+        self.allows_device(device)
+    }
+
     pub fn allows_plugin(&self, plugin: &str) -> bool {
         if super::plugins::requires_explicit_opt_in(plugin) {
             return self.allowed_plugins.iter().any(|p| p == plugin);
@@ -528,7 +540,7 @@ fn invoke_device_rpc(
     if !crate::valid_id(device) {
         return err_response(id, -32602, "Invalid device ID");
     }
-    if !auth.allows_device(device) {
+    if !auth.allows_device_for_plugin(device, plugin) {
         let msg = format!(
             "integration '{}' is not allowed to access device '{device}'",
             auth.name
@@ -1388,7 +1400,23 @@ mod tests {
             allowed_agents: vec![],
         };
         assert!(gui_opted_in.allows_plugin("windows_gui_read"));
+        assert!(gui_opted_in.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
+        assert!(!gui_opted_in.allows_device_for_plugin("dev-b", Some("windows_gui_read")));
         assert!(!gui_opted_in.allows_plugin("windows_gui_input"));
+
+        // Explicit plugin + empty legacy device wildcard MUST NOT grant GUI access,
+        // while preserving legacy wildcard behavior for non-GUI plugins.
+        let gui_wild_dev = IntegrationInfo {
+            name: "gui-wild-dev".into(),
+            credential_id: "bbbbbbbbbbbbbbbb".into(),
+            allowed_devices: vec![],
+            allowed_plugins: vec!["windows_gui_read".into(), "sysinfo".into()],
+            allowed_agents: vec![],
+        };
+        assert!(gui_wild_dev.allows_plugin("windows_gui_read"));
+        assert!(!gui_wild_dev.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
+        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", Some("sysinfo")));
+        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", None));
     }
 
     #[test]
@@ -1585,7 +1613,7 @@ fn materialize_plugin_image(
                 return image_tool_err(auth, device, "error", id, &e.to_string());
             }
         };
-        if !live_auth.allows_device(device) {
+        if !live_auth.allows_device_for_plugin(device, Some(plugin)) {
             return image_tool_err(
                 auth,
                 device,

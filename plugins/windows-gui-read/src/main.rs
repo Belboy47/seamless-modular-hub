@@ -342,4 +342,84 @@ mod tests {
 
         let _ = fs::remove_dir_all(&stage);
     }
+
+    #[test]
+    fn fail_closed_window_capture_and_checked_pixel_bounds() {
+        use crate::win32::{validate_capture_bounds, RectPx, MAX_CAPTURE_DIM_PX};
+
+        // Valid 8K (7680x4320) fits within pixel/byte limits.
+        let (px, bgra, rgb) = validate_capture_bounds(&RectPx {
+            x: 0,
+            y: 0,
+            width: 7680,
+            height: 4320,
+        })
+        .unwrap();
+        assert_eq!(px, 7680 * 4320);
+        assert_eq!(bgra, px * 4);
+        assert_eq!(rgb, px * 3);
+
+        // Zero, per-axis > MAX_CAPTURE_DIM_PX, and > MAX_CAPTURE_PIXELS all fail closed.
+        assert!(validate_capture_bounds(&RectPx {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 100
+        })
+        .is_err());
+        assert!(validate_capture_bounds(&RectPx {
+            x: 0,
+            y: 0,
+            width: MAX_CAPTURE_DIM_PX + 1,
+            height: 100
+        })
+        .unwrap_err()
+        .contains("exceed maximum allowed"));
+        assert!(validate_capture_bounds(&RectPx {
+            x: 0,
+            y: 0,
+            width: 8192,
+            height: 8192
+        })
+        .unwrap_err()
+        .contains("pixel count"));
+
+        let backend = mock::MockGuiBackend;
+        let stage = temp_stage_dir("fail_closed");
+
+        // Protected window (hwnd 1005): PrintWindow failure MUST fail closed with no desktop fallback
+        // and write no staged capture file.
+        let err_pw = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "window", "hwnd": 1005, "format": "png"}),
+            Some(&stage),
+        )
+        .unwrap_err();
+        assert!(err_pw.contains("PrintWindow"));
+        assert!(err_pw.contains("fallback is disabled"));
+        assert!(!stage.join("capture.png").exists());
+
+        // Hidden window (hwnd 1006): rejected cleanly.
+        let err_hid = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "window", "hwnd": 1006, "format": "png"}),
+            Some(&stage),
+        )
+        .unwrap_err();
+        assert!(err_hid.contains("hidden"));
+
+        // Extreme dimensions window (hwnd 1007, 10000x5000): rejected BEFORE pixel allocation.
+        let err_huge = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "window", "hwnd": 1007, "format": "png"}),
+            Some(&stage),
+        )
+        .unwrap_err();
+        assert!(err_huge.contains("exceed maximum allowed"));
+
+        let _ = fs::remove_dir_all(&stage);
+    }
 }
