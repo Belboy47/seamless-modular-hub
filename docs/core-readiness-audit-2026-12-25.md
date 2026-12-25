@@ -22,9 +22,9 @@ An audit of `server/src/` and `client/src/` confirmed:
      - Updated `spawn_sync()` to query `list_plugins` on device connect, cache discovered external plugins per device, and sync desired policy for built-in + external plugins.
      - Added explicit optional `plugin` scoping to client `RpcRequest` and `pair::call_device_plugin_op`, so cross-plugin op smuggling is rejected on the client as well as the hub.
      - Added generic MCP tool `call_plugin_tool(device, plugin, op, args)` with device ACL, plugin ACL, hub policy check, reserved control-op rejection (`set_plugin`, `list_plugins`, `plugin_load_errors`), and audit logging.
-3. **External Plugin Execution Timeout & Process Reaping (`client/src/plugins/external.rs`)**
-   - *Gap:* `StdioJsonRpcRuntime::call` blocked indefinitely on `read_line`/`child.wait()`, allowing a hung external plugin to freeze the client RPC/heartbeat loop.
-   - *Fix:* Added bounded execution timeout (`DEFAULT_PLUGIN_TIMEOUT = 15s`, configurable via `SMH_PLUGIN_TIMEOUT_MS`) with `child.kill()` + `child.wait()` reaping on timeout.
+3. **External Plugin End-to-End Execution Deadline, Pipe Draining & Process Reaping (`client/src/plugins/external.rs`)**
+   - *Gap:* `StdioJsonRpcRuntime::call` originally blocked indefinitely on `read_line`/`child.wait()`, and the initial timeout only covered `read_line` while `stdin.write_all` and post-reply `child.wait()` remained unbounded and piped `stderr` was undrained.
+   - *Fix:* Enforced a single end-to-end deadline (`DEFAULT_PLUGIN_TIMEOUT = 15s`, configurable via `SMH_PLUGIN_TIMEOUT_MS`) across asynchronous `stdin` writing, `stdout` reading + trailing drain, continuous `stderr` draining, and bounded `try_wait()` exit polling, with bounded `kill()` + reap cleanup (`reap_child`) on timeout or I/O error. Covered by targeted regression tests for hang-before-reply, reply-then-hang, blocked `stdin` write, and 128 KiB `stderr` flood.
 4. **Connection & Reconnect DNS Re-Resolution (`client/src/main.rs`)**
    - *Gap:* `resolve_endpoint()` ran only once at process startup, preventing recovery from transient initial DNS failures or dynamic IP changes across reconnects.
    - *Fix:* Introduced `exchange_endpoint()` to re-resolve hostnames on each reconnect attempt with bounded exponential backoff + jitter while preserving existing `exchange()` semantics.
@@ -38,7 +38,7 @@ An audit of `server/src/` and `client/src/` confirmed:
 - [x] **Connectivity & Reconnect:** TLS 1.3 + fingerprint pinning / WebPKI CA + SNI + RFC 6455 WebSocket-over-TLS (`--transport ws`), bounded exponential backoff with jitter, and per-attempt DNS re-resolution.
 - [x] **Identity & ACLs:** Channel-bound Ed25519 device auth, OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR, default-deny `allowed_agents` on all MCP agent tools and event subscriptions, delivery-time auth recheck, non-destructive OAuth ACL upserts, and cross-plugin scoping on both hub and client.
 - [x] **Message & Event Delivery / Crash Recovery:** 5-stage agent message lifecycle (`accepted` -> `delivered` -> `acknowledged` -> `in_progress` -> `completed`), duplicate idempotency, retry backoff/exhaustion, durable `mcp_event_deliveries` outbox with lock-free outbound HTTP I/O, and startup crash reconciliation across `tasks`, `mcp_events`, and `agent_messages`.
-- [x] **Plugin Lifecycle:** Manifest validation (`api_version == 1`, semver), `init`/`health`/`shutdown` hooks, panic isolation (`catch_unwind`), bounded stdio execution timeouts + process reaping, hub-side external plugin discovery/sync, and generic ACL-governed `call_plugin_tool` relay.
+- [x] **Plugin Lifecycle:** Manifest validation (`api_version == 1`, semver), `init`/`health`/`shutdown` hooks, panic isolation (`catch_unwind`), end-to-end stdio invocation deadlines (covering `stdin`, `stdout`, `stderr` draining, and child exit) with bounded process reaping, hub-side external plugin discovery/sync, and generic ACL-governed `call_plugin_tool` relay.
 - [x] **Relay-Only Boundary:** Zero LLM/model calls or autonomous semantic workflow engines inside SMH.
 
 ### Remaining Before Public Staging / GUI Phase

@@ -3,15 +3,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 1;
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(15);
+const REAP_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn plugin_timeout() -> Duration {
     env::var("SMH_PLUGIN_TIMEOUT_MS")
@@ -90,18 +92,36 @@ pub struct StdioJsonRpcRuntime {
     command: Vec<String>,
 }
 
+fn wait_child_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(WAIT_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = wait_child_until(child, Instant::now() + REAP_GRACE_PERIOD);
+}
+
 impl StdioJsonRpcRuntime {
     pub fn new(dir: PathBuf, command: Vec<String>) -> Self {
         Self { dir, command }
     }
-}
 
-impl PluginRuntime for StdioJsonRpcRuntime {
-    fn runtime_kind(&self) -> &'static str {
-        "stdio_jsonrpc"
-    }
-
-    fn call(&self, op: &str, args: &Value) -> Result<Value, String> {
+    fn call_with_timeout(
+        &self,
+        op: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout;
         let program = &self.command[0];
         let mut cmd = Command::new(program);
         for arg in &self.command[1..] {
@@ -115,45 +135,77 @@ impl PluginRuntime for StdioJsonRpcRuntime {
             .spawn()
             .map_err(|e| format!("failed to spawn plugin process ({program}): {e}"))?;
 
-        let req = json!({ "op": op, "args": args }).to_string();
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(format!("{req}\n").as_bytes())
-                .map_err(|e| format!("failed to write to plugin stdin: {e}"))?;
-            stdin.flush().ok();
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut stderr, &mut io::sink());
+            });
         }
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "plugin stdout unavailable".to_string())?;
-        let timeout = plugin_timeout();
-        let (tx, rx) = mpsc::channel();
+
+        let req_line = format!("{}\n", json!({ "op": op, "args": args }));
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        if let Some(mut stdin) = child.stdin.take() {
+            std::thread::spawn(move || {
+                let res = stdin
+                    .write_all(req_line.as_bytes())
+                    .and_then(|()| stdin.flush());
+                drop(stdin);
+                let _ = stdin_tx.send(res);
+            });
+        } else {
+            let _ = stdin_tx.send(Ok(()));
+        }
+
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                reap_child(&mut child);
+                return Err("plugin stdout unavailable".to_string());
+            }
+        };
+        let (stdout_tx, stdout_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut line = String::new();
             let mut reader = BufReader::new(stdout);
             let res = reader.read_line(&mut line).map(|_| line);
-            let _ = tx.send(res);
+            let _ = stdout_tx.send(res);
+            let _ = io::copy(&mut reader, &mut io::sink());
         });
-        let line = match rx.recv_timeout(timeout) {
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = match stdout_rx.recv_timeout(remaining) {
             Ok(Ok(l)) => l,
             Ok(Err(e)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                reap_child(&mut child);
                 return Err(format!("failed to read plugin stdout: {e}"));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                reap_child(&mut child);
                 return Err(format!(
                     "plugin process ({program}) timed out after {} ms",
                     timeout.as_millis()
                 ));
             }
         };
-        let status = child
-            .wait()
-            .map_err(|e| format!("failed to wait on plugin process: {e}"))?;
+
+        let status = match wait_child_until(&mut child, deadline) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                reap_child(&mut child);
+                return Err(format!(
+                    "plugin process ({program}) timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            Err(e) => {
+                reap_child(&mut child);
+                return Err(format!("failed to wait on plugin process: {e}"));
+            }
+        };
+
         if line.trim().is_empty() {
+            if let Ok(Err(e)) = stdin_rx.try_recv() {
+                return Err(format!("failed to write to plugin stdin: {e}"));
+            }
             return Err(format!("plugin exited ({status}) with empty response"));
         }
         let resp: Value = serde_json::from_str(line.trim())
@@ -167,6 +219,16 @@ impl PluginRuntime for StdioJsonRpcRuntime {
                 .unwrap_or("plugin execution failed");
             Err(err.to_string())
         }
+    }
+}
+
+impl PluginRuntime for StdioJsonRpcRuntime {
+    fn runtime_kind(&self) -> &'static str {
+        "stdio_jsonrpc"
+    }
+
+    fn call(&self, op: &str, args: &Value) -> Result<Value, String> {
+        self.call_with_timeout(op, args, plugin_timeout())
     }
 }
 
@@ -306,28 +368,19 @@ pub fn discover_plugins(plugin_dir: &Path) -> (Vec<Box<dyn Plugin>>, Vec<PluginL
 mod tests {
     use super::*;
 
+    fn python_cmd(script: &str) -> Vec<String> {
+        vec!["python".to_string(), "-c".to_string(), script.to_string()]
+    }
+
     #[test]
     fn times_out_and_kills_hung_stdio_plugin_process() {
-        let dir = std::env::temp_dir();
-        let cmd = if cfg!(windows) {
-            vec![
-                "python".to_string(),
-                "-c".to_string(),
-                "import time; time.sleep(5)".to_string(),
-            ]
-        } else {
-            vec!["sleep".to_string(), "5".to_string()]
-        };
-        let rt = StdioJsonRpcRuntime::new(dir, cmd);
-        let prev = env::var("SMH_PLUGIN_TIMEOUT_MS").ok();
-        env::set_var("SMH_PLUGIN_TIMEOUT_MS", "200");
-        let start = std::time::Instant::now();
-        let res = rt.call("hang", &json!({}));
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd("import time; time.sleep(10)"),
+        );
+        let start = Instant::now();
+        let res = rt.call_with_timeout("hang", &json!({}), Duration::from_millis(200));
         let elapsed = start.elapsed();
-        match prev {
-            Some(v) => env::set_var("SMH_PLUGIN_TIMEOUT_MS", v),
-            None => env::remove_var("SMH_PLUGIN_TIMEOUT_MS"),
-        }
         assert!(res.is_err(), "expected timeout error, got {res:?}");
         assert!(
             res.unwrap_err().contains("timed out"),
@@ -337,5 +390,66 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "hung plugin took too long to reap: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn times_out_and_reaps_plugin_that_replies_then_hangs() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys, time; sys.stdin.readline(); sys.stdout.write('{\"ok\":true,\"result\":{\"x\":1}}\\n'); sys.stdout.flush(); time.sleep(10)",
+            ),
+        );
+        let start = Instant::now();
+        let res = rt.call_with_timeout("reply_hang", &json!({}), Duration::from_millis(250));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        assert!(
+            res.unwrap_err().contains("timed out"),
+            "expected timeout message"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "reply-then-hang plugin froze caller: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn times_out_when_stdin_write_blocks_on_non_reading_plugin() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd("import time; time.sleep(10)"),
+        );
+        let oversized = "x".repeat(256 * 1024);
+        let start = Instant::now();
+        let res = rt.call_with_timeout(
+            "blocked_stdin",
+            &json!({ "blob": oversized }),
+            Duration::from_millis(250),
+        );
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        assert!(
+            res.unwrap_err().contains("timed out"),
+            "expected timeout message"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "blocked stdin write froze caller: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn drains_large_stderr_without_pipe_deadlock() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys; sys.stdin.readline(); sys.stderr.write('e' * 131072); sys.stderr.flush(); sys.stdout.write('{\"ok\":true,\"result\":{\"drained\":true}}\\n'); sys.stdout.flush()",
+            ),
+        );
+        let res = rt
+            .call_with_timeout("stderr_flood", &json!({}), Duration::from_secs(5))
+            .expect("stderr flood should not deadlock");
+        assert_eq!(res["drained"], true);
     }
 }
