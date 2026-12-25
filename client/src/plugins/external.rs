@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
@@ -12,6 +12,9 @@ use std::{
 
 pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 1;
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum size in bytes accepted for a single plugin stdout JSON-RPC response line (256 KiB;
+/// 4x the 64 KiB hub-client RPC frame cap to preserve compatibility while bounding memory).
+pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 256 * 1024;
 const REAP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -110,6 +113,33 @@ fn reap_child(child: &mut Child) {
     let _ = wait_child_until(child, Instant::now() + REAP_GRACE_PERIOD);
 }
 
+enum ReadLineOutcome {
+    Line(String),
+    TooLarge,
+    Io(io::Error),
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> ReadLineOutcome {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    match limited.read_until(b'\n', &mut buf) {
+        Ok(_) => {
+            if buf.len() > max_bytes {
+                drop(buf);
+                return ReadLineOutcome::TooLarge;
+            }
+            match String::from_utf8(buf) {
+                Ok(s) => ReadLineOutcome::Line(s),
+                Err(e) => ReadLineOutcome::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("plugin stdout is not valid UTF-8: {e}"),
+                )),
+            }
+        }
+        Err(e) => ReadLineOutcome::Io(e),
+    }
+}
+
 impl StdioJsonRpcRuntime {
     pub fn new(dir: PathBuf, command: Vec<String>) -> Self {
         Self { dir, command }
@@ -120,6 +150,16 @@ impl StdioJsonRpcRuntime {
         op: &str,
         args: &Value,
         timeout: Duration,
+    ) -> Result<Value, String> {
+        self.call_with_limits(op, args, timeout, MAX_PLUGIN_RESPONSE_BYTES)
+    }
+
+    fn call_with_limits(
+        &self,
+        op: &str,
+        args: &Value,
+        timeout: Duration,
+        max_response_bytes: usize,
     ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         let program = &self.command[0];
@@ -164,17 +204,25 @@ impl StdioJsonRpcRuntime {
         };
         let (stdout_tx, stdout_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut line = String::new();
             let mut reader = BufReader::new(stdout);
-            let res = reader.read_line(&mut line).map(|_| line);
-            let _ = stdout_tx.send(res);
-            let _ = io::copy(&mut reader, &mut io::sink());
+            let outcome = read_bounded_line(&mut reader, max_response_bytes);
+            let should_drain = matches!(outcome, ReadLineOutcome::Line(_));
+            let _ = stdout_tx.send(outcome);
+            if should_drain {
+                let _ = io::copy(&mut reader, &mut io::sink());
+            }
         });
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         let line = match stdout_rx.recv_timeout(remaining) {
-            Ok(Ok(l)) => l,
-            Ok(Err(e)) => {
+            Ok(ReadLineOutcome::Line(l)) => l,
+            Ok(ReadLineOutcome::TooLarge) => {
+                reap_child(&mut child);
+                return Err(format!(
+                    "plugin response exceeded maximum size of {max_response_bytes} bytes"
+                ));
+            }
+            Ok(ReadLineOutcome::Io(e)) => {
                 reap_child(&mut child);
                 return Err(format!("failed to read plugin stdout: {e}"));
             }
@@ -451,5 +499,75 @@ mod tests {
             .call_with_timeout("stderr_flood", &json!({}), Duration::from_secs(5))
             .expect("stderr flood should not deadlock");
         assert_eq!(res["drained"], true);
+    }
+
+    #[test]
+    fn returns_normal_bounded_response() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys; sys.stdin.readline(); sys.stdout.write('{\"ok\":true,\"result\":{\"msg\":\"ok\"}}\\n'); sys.stdout.flush()",
+            ),
+        );
+        let res = rt
+            .call_with_timeout("echo", &json!({}), Duration::from_secs(5))
+            .expect("normal response should succeed");
+        assert_eq!(res["msg"], "ok");
+
+        // Also accepts a valid response at EOF without trailing newline when within limit.
+        let rt_eof = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys; sys.stdin.readline(); sys.stdout.write('{\"ok\":true,\"result\":{\"eof\":true}}'); sys.stdout.flush()",
+            ),
+        );
+        let res_eof = rt_eof
+            .call_with_timeout("echo_eof", &json!({}), Duration::from_secs(5))
+            .expect("normal EOF response should succeed");
+        assert_eq!(res_eof["eof"], true);
+    }
+
+    #[test]
+    fn rejects_oversized_stdout_line_and_reaps_child() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys; sys.stdin.readline(); sys.stdout.write('{\"ok\":true,\"result\":\"' + ('a' * 300000) + '\"}\\n'); sys.stdout.flush()",
+            ),
+        );
+        let start = Instant::now();
+        let res = rt.call_with_timeout("oversized", &json!({}), Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected size-limit error, got {res:?}");
+        assert!(
+            res.unwrap_err().contains("exceeded maximum size"),
+            "expected size-limit message"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "oversized response rejection took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unterminated_oversized_stdout_stream_and_reaps_child() {
+        let rt = StdioJsonRpcRuntime::new(
+            std::env::temp_dir(),
+            python_cmd(
+                "import sys\nchunk = 'a' * 8192\nwhile True:\n    try:\n        sys.stdout.write(chunk)\n        sys.stdout.flush()\n    except BrokenPipeError:\n        break\n",
+            ),
+        );
+        let start = Instant::now();
+        let res = rt.call_with_timeout("unterminated", &json!({}), Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected size-limit error, got {res:?}");
+        assert!(
+            res.unwrap_err().contains("exceeded maximum size"),
+            "expected size-limit message"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "unterminated oversized stream should fail fast before timeout: {elapsed:?}"
+        );
     }
 }
