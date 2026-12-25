@@ -161,6 +161,7 @@ with TemporaryDirectory() as directory:
                 "list_plugins",
                 "call_plugin_tool",
                 "read_plugin_artifact",
+                "read_plugin_image",
                 "smh_get_message",
                 "smh_list_inbox",
                 "smh_ack_message",

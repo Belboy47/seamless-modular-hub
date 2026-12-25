@@ -1,0 +1,10 @@
+{
+  "id": "windows_gui_read",
+  "version": "0.1.0",
+  "api_version": 1,
+  "min_hub_version": "0.1.0",
+  "description": "Windows-first read-only GUI inspection plugin (displays, windows, bounded screen capture; default-disabled; no input mutation)",
+  "default_enabled": false,
+  "operations": ["list_displays", "list_windows", "capture_screen"],
+  "command": ["../../target/debug/smh-plugin-windows-gui-read"]
+}

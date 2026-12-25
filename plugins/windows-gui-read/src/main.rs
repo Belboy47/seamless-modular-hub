@@ -1,0 +1,345 @@
+//! SMH Windows-first read-only GUI inspection external plugin (`windows_gui_read`).
+//!
+//! Supported operations:
+//! - `list_displays`: enumerates displays with physical-pixel geometry and DPI/scale metadata.
+//! - `list_windows`: enumerates visible windows with physical-pixel bounds, DPI, and display ID.
+//! - `capture_screen`: captures an explicit display or window target as bounded PNG or JPEG
+//!   staged via `SMH_ARTIFACT_STAGING_DIR` + `smh_artifact_stage`.
+//!
+//! Mutating mouse/keyboard/clipboard operations are intentionally NOT implemented here and
+//! belong to a separate, separately consented future capability (`windows_gui_input`).
+
+mod codec;
+mod mock;
+mod win32;
+
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, BufRead, Write},
+    path::Path,
+};
+use win32::GuiBackend;
+
+/// Default maximum encoded image size (2 MiB, matching SMH's `read_plugin_image` cap).
+const DEFAULT_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+/// Hard ceiling matching SMH's `MAX_ARTIFACT_BYTES` (8 MiB).
+const HARD_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+fn handle_op(
+    backend: &dyn GuiBackend,
+    op: &str,
+    args: &Value,
+    staging_dir: Option<&Path>,
+) -> Result<Value, String> {
+    match op {
+        "init" => Ok(json!({
+            "initialized": true,
+            "backend": backend.backend_kind(),
+            "read_only": true
+        })),
+        "health" => Ok(json!({
+            "status": "healthy",
+            "detail": format!("windows_gui_read ready ({})", backend.backend_kind())
+        })),
+        "shutdown" => Ok(json!({ "shutdown": true })),
+        "list_displays" => {
+            let displays = backend.list_displays()?;
+            Ok(json!({
+                "backend": backend.backend_kind(),
+                "coordinate_space": "physical_pixels",
+                "displays": displays
+            }))
+        }
+        "list_windows" => {
+            let windows = backend.list_windows()?;
+            Ok(json!({
+                "backend": backend.backend_kind(),
+                "coordinate_space": "physical_pixels",
+                "windows": windows
+            }))
+        }
+        "capture_screen" => handle_capture(backend, args, staging_dir),
+        other => Err(format!("unsupported operation: {other}")),
+    }
+}
+
+fn handle_capture(
+    backend: &dyn GuiBackend,
+    args: &Value,
+    staging_dir: Option<&Path>,
+) -> Result<Value, String> {
+    let Some(stage_dir) = staging_dir else {
+        return Err(
+            "artifact staging directory (SMH_ARTIFACT_STAGING_DIR) is not available".into(),
+        );
+    };
+    let Some(target_type) = args.get("target_type").and_then(Value::as_str) else {
+        return Err("capture_screen requires explicit target_type ('display' or 'window')".into());
+    };
+
+    let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
+    let (ext, mime_type) = match format {
+        "png" => ("png", "image/png"),
+        "jpeg" | "jpg" => ("jpg", "image/jpeg"),
+        other => {
+            return Err(format!(
+                "unsupported format '{other}' (expected 'png' or 'jpeg')"
+            ));
+        }
+    };
+
+    let quality = match args.get("quality") {
+        None | Some(Value::Null) => 80u8,
+        Some(v) => match v.as_u64() {
+            Some(q) if (1..=100).contains(&q) => q as u8,
+            _ => return Err("quality must be an integer between 1 and 100".into()),
+        },
+    };
+
+    let max_width = match args.get("max_width") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(w) if (1..=4096).contains(&w) => Some(w as u32),
+            _ => return Err("max_width must be an integer between 1 and 4096".into()),
+        },
+    };
+    let max_height = match args.get("max_height") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(h) if (1..=4096).contains(&h) => Some(h as u32),
+            _ => return Err("max_height must be an integer between 1 and 4096".into()),
+        },
+    };
+
+    let max_bytes = match args.get("max_bytes") {
+        None | Some(Value::Null) => DEFAULT_MAX_CAPTURE_BYTES,
+        Some(v) => match v.as_u64() {
+            Some(b) if (1..=HARD_MAX_CAPTURE_BYTES as u64).contains(&b) => b as usize,
+            _ => {
+                return Err(format!(
+                    "max_bytes must be an integer between 1 and {HARD_MAX_CAPTURE_BYTES}"
+                ));
+            }
+        },
+    };
+
+    let frame = match target_type {
+        "display" => {
+            let Some(display_id) = args
+                .get("display_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("target_type 'display' requires non-empty display_id".into());
+            };
+            backend.capture_display(display_id)?
+        }
+        "window" => {
+            let Some(hwnd) = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h > 0) else {
+                return Err("target_type 'window' requires positive integer hwnd".into());
+            };
+            backend.capture_window(hwnd)?
+        }
+        other => {
+            return Err(format!(
+                "invalid target_type '{other}' (expected 'display' or 'window')"
+            ));
+        }
+    };
+
+    let scaled = frame.image.downscale_if_needed(max_width, max_height);
+    let encoded = if ext == "png" {
+        codec::encode_png(&scaled)
+    } else {
+        codec::encode_jpeg(&scaled, quality)
+    };
+
+    if encoded.len() > max_bytes {
+        return Err(format!(
+            "encoded {format} capture ({} bytes) exceeds max_bytes limit ({max_bytes}); reduce dimensions (max_width/max_height) or use format='jpeg'",
+            encoded.len()
+        ));
+    }
+
+    let filename = format!("capture.{ext}");
+    fs::write(stage_dir.join(&filename), &encoded)
+        .map_err(|e| format!("failed to write staged capture: {e}"))?;
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "target_type": target_type,
+        "display_id": frame.display_id,
+        "hwnd": frame.hwnd,
+        "coordinate_space": "physical_pixels",
+        "target_bounds_px": frame.target_bounds_px,
+        "capture_width_px": scaled.width,
+        "capture_height_px": scaled.height,
+        "dpi_x": frame.dpi_x,
+        "dpi_y": frame.dpi_y,
+        "scale_factor": frame.scale_factor,
+        "format": if ext == "png" { "png" } else { "jpeg" },
+        "encoded_bytes": encoded.len(),
+        "smh_artifact_stage": {
+            "file": filename,
+            "mime_type": mime_type
+        }
+    }))
+}
+
+fn main() {
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            json!({ "ok": false, "error": "empty plugin request" })
+        );
+        return;
+    }
+    let req: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(
+                io::stdout(),
+                "{}",
+                json!({ "ok": false, "error": format!("invalid request JSON: {e}") })
+            );
+            return;
+        }
+    };
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+    let stage_dir = env::var_os("SMH_ARTIFACT_STAGING_DIR").map(std::path::PathBuf::from);
+    let use_mock = env::var("SMH_WINDOWS_GUI_MOCK").as_deref() == Ok("1");
+    let backend: Box<dyn GuiBackend> = if use_mock {
+        Box::new(mock::MockGuiBackend)
+    } else {
+        Box::new(win32::RealWindowsBackend)
+    };
+    let resp = match handle_op(backend.as_ref(), op, &args, stage_dir.as_deref()) {
+        Ok(result) => json!({ "ok": true, "result": result }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    };
+    let _ = writeln!(io::stdout(), "{resp}");
+    let _ = io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_stage_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("smh-gui-test-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mock_lists_displays_and_windows_with_physical_geometry_and_dpi() {
+        let backend = mock::MockGuiBackend;
+        let d = handle_op(&backend, "list_displays", &json!({}), None).unwrap();
+        assert_eq!(d["coordinate_space"], "physical_pixels");
+        let displays = d["displays"].as_array().unwrap();
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0]["id"], "DISPLAY1");
+        assert_eq!(displays[0]["is_primary"], true);
+        assert_eq!(displays[1]["dpi_x"], 144);
+        assert_eq!(displays[1]["scale_factor"], 1.5);
+
+        let w = handle_op(&backend, "list_windows", &json!({}), None).unwrap();
+        let windows = w["windows"].as_array().unwrap();
+        assert!(windows.len() >= 3);
+        assert_eq!(windows[0]["hwnd"], 1001);
+        assert_eq!(windows[1]["scale_factor"], 1.5);
+    }
+
+    #[test]
+    fn mock_captures_display_and_window_as_png_and_jpeg_and_enforces_bounds() {
+        let backend = mock::MockGuiBackend;
+        let stage = temp_stage_dir("cap");
+
+        // Display PNG capture with downscale
+        let res_png = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "format": "png",
+                "max_width": 160
+            }),
+            Some(&stage),
+        )
+        .unwrap();
+        assert_eq!(res_png["capture_width_px"], 160);
+        assert_eq!(res_png["smh_artifact_stage"]["mime_type"], "image/png");
+        let png_bytes = fs::read(stage.join("capture.png")).unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Window JPEG capture
+        let res_jpg = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1002,
+                "format": "jpeg",
+                "quality": 75
+            }),
+            Some(&stage),
+        )
+        .unwrap();
+        assert_eq!(res_jpg["dpi_x"], 144);
+        assert_eq!(res_jpg["smh_artifact_stage"]["mime_type"], "image/jpeg");
+        let jpg_bytes = fs::read(stage.join("capture.jpg")).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // Oversized rejection when max_bytes is exceeded
+        let err_big = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1004,
+                "format": "png",
+                "max_bytes": 1024
+            }),
+            Some(&stage),
+        )
+        .unwrap_err();
+        assert!(err_big.contains("exceeds max_bytes"));
+
+        // Invalid target, minimized window, and unsupported format
+        assert!(handle_op(&backend, "capture_screen", &json!({}), Some(&stage)).is_err());
+        assert!(handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "display", "display_id": "NOPE"}),
+            Some(&stage),
+        )
+        .is_err());
+        assert!(handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "window", "hwnd": 1003}),
+            Some(&stage),
+        )
+        .unwrap_err()
+        .contains("minimized"));
+        assert!(handle_op(
+            &backend,
+            "capture_screen",
+            &json!({"target_type": "display", "display_id": "DISPLAY1", "format": "bmp"}),
+            Some(&stage),
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+}

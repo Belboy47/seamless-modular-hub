@@ -1986,6 +1986,7 @@ mod tests {
         }
         let auth_a = IntegrationInfo {
             name: "int-a".into(),
+            credential_id: "cred-a".into(),
             allowed_devices: vec![],
             allowed_plugins: vec![],
             allowed_agents: vec!["agent-a".into()],
@@ -2068,6 +2069,7 @@ mod tests {
         }
         let auth = IntegrationInfo {
             name: "chatgpt-oauth".into(),
+            credential_id: "cred-chatgpt".into(),
             allowed_devices: vec![],
             allowed_plugins: vec![],
             allowed_agents: vec!["chatgpt-web".into()],

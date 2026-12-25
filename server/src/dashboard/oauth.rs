@@ -875,6 +875,7 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
             super::mcp::load_acl_in_db(&db, &name)?;
         Ok(Some(IntegrationInfo {
             name,
+            credential_id: super::mcp::credential_fingerprint(&supplied),
             allowed_devices,
             allowed_plugins,
             allowed_agents,

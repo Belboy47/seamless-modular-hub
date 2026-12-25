@@ -1,0 +1,584 @@
+//! Read-only Windows GUI inspection backend (displays, windows, bounded screen capture).
+//! Compiles on Windows via Win32 user32/gdi32/shcore FFI and returns explicit unsupported
+//! errors on non-Windows hosts. Mutating input operations are intentionally absent.
+
+use crate::codec::RawRgbImage;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RectPx {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub is_primary: bool,
+    pub bounds_px: RectPx,
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub title: String,
+    pub class_name: String,
+    pub pid: u32,
+    pub display_id: Option<String>,
+    pub bounds_px: RectPx,
+    pub dpi: u32,
+    pub scale_factor: f64,
+    pub is_minimized: bool,
+    pub is_visible: bool,
+}
+
+pub struct CapturedFrame {
+    pub image: RawRgbImage,
+    pub target_bounds_px: RectPx,
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+    pub scale_factor: f64,
+    pub display_id: Option<String>,
+    pub hwnd: Option<u64>,
+}
+
+pub trait GuiBackend {
+    fn backend_kind(&self) -> &'static str;
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, String>;
+    fn capture_display(&self, display_id: &str) -> Result<CapturedFrame, String>;
+    fn capture_window(&self, hwnd: u64) -> Result<CapturedFrame, String>;
+}
+
+pub struct RealWindowsBackend;
+
+#[cfg(not(windows))]
+impl GuiBackend for RealWindowsBackend {
+    fn backend_kind(&self) -> &'static str {
+        "unsupported_non_windows"
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn capture_display(&self, _display_id: &str) -> Result<CapturedFrame, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn capture_window(&self, _hwnd: u64) -> Result<CapturedFrame, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+mod win_impl {
+    use super::*;
+    use std::ffi::{c_char, c_void};
+    use std::ptr;
+
+    type BOOL = i32;
+    type DWORD = u32;
+    type UINT = u32;
+    type LONG = i32;
+    type WORD = u16;
+    type HWND = *mut c_void;
+    type HDC = *mut c_void;
+    type HMONITOR = *mut c_void;
+    type HBITMAP = *mut c_void;
+    type HGDIOBJ = *mut c_void;
+    type HMODULE = *mut c_void;
+    type LPARAM = isize;
+
+    const MONITORINFOF_PRIMARY: DWORD = 1;
+    const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+    const SRCCOPY: DWORD = 0x00CC_0020;
+    const CAPTUREBLT: DWORD = 0x4000_0000;
+    const BI_RGB: DWORD = 0;
+    const DIB_RGB_COLORS: UINT = 0;
+    const PW_RENDERFULLCONTENT: UINT = 0x0000_0002;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT {
+        left: LONG,
+        top: LONG,
+        right: LONG,
+        bottom: LONG,
+    }
+
+    #[repr(C)]
+    struct MONITORINFOEXW {
+        cb_size: DWORD,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: DWORD,
+        sz_device: [u16; 32],
+    }
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: DWORD,
+        bi_width: LONG,
+        bi_height: LONG,
+        bi_planes: WORD,
+        bi_bit_count: WORD,
+        bi_compression: DWORD,
+        bi_size_image: DWORD,
+        bi_x_pels_per_meter: LONG,
+        bi_y_pels_per_meter: LONG,
+        bi_clr_used: DWORD,
+        bi_clr_important: DWORD,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [DWORD; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: HDC,
+            lprc_clip: *const RECT,
+            lpfn_enum: unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL,
+            dw_data: LPARAM,
+        ) -> BOOL;
+        fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut MONITORINFOEXW) -> BOOL;
+        fn MonitorFromWindow(hwnd: HWND, dw_flags: DWORD) -> HMONITOR;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
+            lparam: LPARAM,
+        ) -> BOOL;
+        fn IsWindow(hwnd: HWND) -> BOOL;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        fn IsIconic(hwnd: HWND) -> BOOL;
+        fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
+        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: UINT) -> BOOL;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn DeleteDC(hdc: HDC) -> BOOL;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+        fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+        fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+        fn BitBlt(
+            hdc: HDC,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: HDC,
+            x1: i32,
+            y1: i32,
+            rop: DWORD,
+        ) -> BOOL;
+        fn GetDIBits(
+            hdc: HDC,
+            hbm: HBITMAP,
+            start: UINT,
+            c_lines: UINT,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BITMAPINFO,
+            usage: UINT,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> HMODULE;
+        fn GetProcAddress(hmodule: HMODULE, lp_proc_name: *const c_char) -> *const c_void;
+    }
+
+    fn utf16_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn short_display_id(name: &str) -> String {
+        name.trim_start_matches(r"\\.\").to_string()
+    }
+
+    fn set_per_monitor_dpi_aware() {
+        // Best-effort Per-Monitor V2 DPI awareness so rects are physical pixels.
+        unsafe {
+            let user32 = LoadLibraryA(c"user32.dll".as_ptr());
+            if !user32.is_null() {
+                let proc = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr());
+                if !proc.is_null() {
+                    type FnSetDpi = unsafe extern "system" fn(isize) -> BOOL;
+                    let f: FnSetDpi = std::mem::transmute(proc);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                    let _ = f(-4);
+                }
+            }
+        }
+    }
+
+    fn monitor_dpi(hmon: HMONITOR) -> (u32, u32) {
+        unsafe {
+            let shcore = LoadLibraryA(c"shcore.dll".as_ptr());
+            if !shcore.is_null() {
+                let proc = GetProcAddress(shcore, c"GetDpiForMonitor".as_ptr());
+                if !proc.is_null() {
+                    type FnGetDpi =
+                        unsafe extern "system" fn(HMONITOR, i32, *mut UINT, *mut UINT) -> i32;
+                    let f: FnGetDpi = std::mem::transmute(proc);
+                    let mut dx = 96u32;
+                    let mut dy = 96u32;
+                    if f(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 && dy > 0 {
+                        return (dx, dy);
+                    }
+                }
+            }
+        }
+        (96, 96)
+    }
+
+    fn window_dpi(hwnd: HWND) -> u32 {
+        unsafe {
+            let user32 = LoadLibraryA(c"user32.dll".as_ptr());
+            if !user32.is_null() {
+                let proc = GetProcAddress(user32, c"GetDpiForWindow".as_ptr());
+                if !proc.is_null() {
+                    type FnWinDpi = unsafe extern "system" fn(HWND) -> UINT;
+                    let f: FnWinDpi = std::mem::transmute(proc);
+                    let dpi = f(hwnd);
+                    if dpi > 0 {
+                        return dpi;
+                    }
+                }
+            }
+        }
+        96
+    }
+
+    unsafe extern "system" fn enum_monitor_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(data as *mut Vec<DisplayInfo>);
+        let mut mi = MONITORINFOEXW {
+            cb_size: std::mem::size_of::<MONITORINFOEXW>() as DWORD,
+            rc_monitor: RECT::default(),
+            rc_work: RECT::default(),
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let name = utf16_to_string(&mi.sz_device);
+            let id = short_display_id(&name);
+            let width = (mi.rc_monitor.right - mi.rc_monitor.left).max(0) as u32;
+            let height = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0) as u32;
+            let (dpi_x, dpi_y) = monitor_dpi(hmon);
+            out.push(DisplayInfo {
+                id,
+                name,
+                is_primary: (mi.dw_flags & MONITORINFOF_PRIMARY) != 0,
+                bounds_px: RectPx {
+                    x: mi.rc_monitor.left,
+                    y: mi.rc_monitor.top,
+                    width,
+                    height,
+                },
+                dpi_x,
+                dpi_y,
+                scale_factor: (dpi_x as f64 / 96.0 * 100.0).round() / 100.0,
+            });
+        }
+        1
+    }
+
+    fn monitor_display_id(hmon: HMONITOR) -> Option<String> {
+        if hmon.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut mi = MONITORINFOEXW {
+                cb_size: std::mem::size_of::<MONITORINFOEXW>() as DWORD,
+                rc_monitor: RECT::default(),
+                rc_work: RECT::default(),
+                dw_flags: 0,
+                sz_device: [0u16; 32],
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let name = utf16_to_string(&mi.sz_device);
+                return Some(short_display_id(&name));
+            }
+        }
+        None
+    }
+
+    unsafe extern "system" fn enum_window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        let out = &mut *(data as *mut Vec<WindowInfo>);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        if title.trim().is_empty() {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&cls_buf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let is_minimized = IsIconic(hwnd) != 0;
+        let dpi = window_dpi(hwnd);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        out.push(WindowInfo {
+            hwnd: hwnd as usize as u64,
+            title,
+            class_name,
+            pid,
+            display_id: monitor_display_id(hmon),
+            bounds_px: RectPx {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(0) as u32,
+                height: (rect.bottom - rect.top).max(0) as u32,
+            },
+            dpi,
+            scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
+            is_minimized,
+            is_visible: true,
+        });
+        1
+    }
+
+    fn capture_rect_gdi(src_hwnd: Option<HWND>, rect: &RectPx) -> Result<RawRgbImage, String> {
+        if rect.width == 0 || rect.height == 0 {
+            return Err("capture target has zero dimensions".to_string());
+        }
+        if rect.width > 16_384 || rect.height > 16_384 {
+            return Err("capture target exceeds maximum supported dimensions".to_string());
+        }
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC(NULL) failed".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, rect.width as i32, rect.height as i32);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err("CreateCompatibleBitmap failed".to_string());
+            }
+            let old = SelectObject(mem_dc, bmp);
+
+            let ok = if let Some(hwnd) = src_hwnd {
+                if PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
+                    true
+                } else {
+                    BitBlt(
+                        mem_dc,
+                        0,
+                        0,
+                        rect.width as i32,
+                        rect.height as i32,
+                        screen_dc,
+                        rect.x,
+                        rect.y,
+                        SRCCOPY | CAPTUREBLT,
+                    ) != 0
+                }
+            } else {
+                BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    rect.width as i32,
+                    rect.height as i32,
+                    screen_dc,
+                    rect.x,
+                    rect.y,
+                    SRCCOPY | CAPTUREBLT,
+                ) != 0
+            };
+
+            let mut bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+                    bi_width: rect.width as LONG,
+                    bi_height: -(rect.height as LONG), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let pixel_count = (rect.width as usize) * (rect.height as usize);
+            let mut bgra = vec![0u8; pixel_count * 4];
+            let lines = if ok {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    rect.height,
+                    bgra.as_mut_ptr() as *mut c_void,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+
+            if !ok || lines == 0 {
+                return Err("failed to capture screen/window pixels via GDI".to_string());
+            }
+
+            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            for px in bgra.as_chunks::<4>().0 {
+                rgb.push(px[2]); // R
+                rgb.push(px[1]); // G
+                rgb.push(px[0]); // B
+            }
+            Ok(RawRgbImage {
+                width: rect.width,
+                height: rect.height,
+                rgb,
+            })
+        }
+    }
+
+    impl GuiBackend for RealWindowsBackend {
+        fn backend_kind(&self) -> &'static str {
+            "windows_win32_gdi"
+        }
+
+        fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
+            set_per_monitor_dpi_aware();
+            let mut displays = Vec::new();
+            let ok = unsafe {
+                EnumDisplayMonitors(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    enum_monitor_cb,
+                    (&mut displays as *mut Vec<DisplayInfo>) as LPARAM,
+                )
+            };
+            if ok == 0 {
+                return Err("EnumDisplayMonitors failed".to_string());
+            }
+            Ok(displays)
+        }
+
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+            set_per_monitor_dpi_aware();
+            let mut windows = Vec::new();
+            let ok = unsafe {
+                EnumWindows(
+                    enum_window_cb,
+                    (&mut windows as *mut Vec<WindowInfo>) as LPARAM,
+                )
+            };
+            if ok == 0 {
+                return Err("EnumWindows failed".to_string());
+            }
+            Ok(windows)
+        }
+
+        fn capture_display(&self, display_id: &str) -> Result<CapturedFrame, String> {
+            let displays = self.list_displays()?;
+            let Some(d) = displays.into_iter().find(|d| d.id == display_id) else {
+                return Err(format!("unknown display_id: {display_id}"));
+            };
+            let image = capture_rect_gdi(None, &d.bounds_px)?;
+            Ok(CapturedFrame {
+                image,
+                target_bounds_px: d.bounds_px,
+                dpi_x: d.dpi_x,
+                dpi_y: d.dpi_y,
+                scale_factor: d.scale_factor,
+                display_id: Some(d.id),
+                hwnd: None,
+            })
+        }
+
+        fn capture_window(&self, hwnd_val: u64) -> Result<CapturedFrame, String> {
+            set_per_monitor_dpi_aware();
+            let hwnd = hwnd_val as usize as HWND;
+            if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                return Err(format!("unknown or inaccessible window hwnd: {hwnd_val}"));
+            }
+            if unsafe { IsIconic(hwnd) != 0 } {
+                return Err(format!(
+                    "window hwnd {hwnd_val} is minimized and cannot be captured"
+                ));
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) == 0 } {
+                return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
+            }
+            let bounds_px = RectPx {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(0) as u32,
+                height: (rect.bottom - rect.top).max(0) as u32,
+            };
+            let image = capture_rect_gdi(Some(hwnd), &bounds_px)?;
+            let dpi = window_dpi(hwnd);
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            Ok(CapturedFrame {
+                image,
+                target_bounds_px: bounds_px,
+                dpi_x: dpi,
+                dpi_y: dpi,
+                scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
+                display_id: monitor_display_id(hmon),
+                hwnd: Some(hwnd_val),
+            })
+        }
+    }
+}

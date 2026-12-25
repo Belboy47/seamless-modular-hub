@@ -6,9 +6,26 @@ use sha2::{Digest, Sha256};
 use std::io;
 use subtle::ConstantTimeEq;
 
+/// Maximum raw bytes materialized into a single MCP `image` content response (2 MiB raw,
+/// ~2.67 MiB base64 JSON envelope).
+pub const MAX_MCP_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_IMAGE_CHUNKS: usize = 64;
+const ARTIFACT_CHUNK_BYTES: u64 = 32_768;
+
+pub(crate) fn credential_fingerprint(token_hash: &[u8]) -> String {
+    token_hash
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntegrationInfo {
     pub name: String,
+    /// Short non-secret fingerprint derived from the authenticated credential's SHA-256 hash.
+    /// Prevents revoked/recreated or distinct same-name credentials from sharing artifact ownership.
+    pub credential_id: String,
     pub allowed_devices: Vec<String>,
     pub allowed_plugins: Vec<String>,
     /// Explicit agent IDs this integration is authorized to act on behalf of.
@@ -17,11 +34,22 @@ pub struct IntegrationInfo {
 }
 
 impl IntegrationInfo {
+    pub fn requester_binding(&self) -> String {
+        if self.credential_id.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}:{}", self.name, self.credential_id)
+        }
+    }
+
     pub fn allows_device(&self, device: &str) -> bool {
         self.allowed_devices.is_empty() || self.allowed_devices.iter().any(|d| d == device)
     }
 
     pub fn allows_plugin(&self, plugin: &str) -> bool {
+        if super::plugins::requires_explicit_opt_in(plugin) {
+            return self.allowed_plugins.iter().any(|p| p == plugin);
+        }
         self.allowed_plugins.is_empty() || self.allowed_plugins.iter().any(|p| p == plugin)
     }
 
@@ -193,6 +221,67 @@ pub(crate) fn load_active_integration_in_db(
     let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(db, name)?;
     Ok(Some(IntegrationInfo {
         name: name.to_string(),
+        credential_id: String::new(),
+        allowed_devices,
+        allowed_plugins,
+        allowed_agents,
+    }))
+}
+
+/// Re-verifies that the exact authenticated credential (name + credential_id fingerprint)
+/// is still active and non-expired, returning its current live ACLs.
+pub(crate) fn verify_credential_live(
+    auth: &IntegrationInfo,
+) -> io::Result<Option<IntegrationInfo>> {
+    let Some(db_lock) = DB.get() else {
+        return Ok(None);
+    };
+    let db = db_lock.lock().unwrap();
+    let mut active = false;
+    {
+        let mut stmt = db
+            .prepare("SELECT token_hash FROM integrations WHERE name=?1")
+            .map_err(io::Error::other)?;
+        let rows = stmt
+            .query_map([&auth.name], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(io::Error::other)?;
+        for row in rows {
+            let stored = row.map_err(io::Error::other)?;
+            if auth.credential_id.is_empty()
+                || credential_fingerprint(&stored) == auth.credential_id
+            {
+                active = true;
+                break;
+            }
+        }
+    }
+    if !active {
+        let now = super::metrics::now_secs();
+        let mut stmt = db
+            .prepare(
+                "SELECT token_hash FROM oauth_tokens WHERE integration_name=?1 AND expires_at > ?2",
+            )
+            .map_err(io::Error::other)?;
+        let rows = stmt
+            .query_map(params![&auth.name, now], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(io::Error::other)?;
+        for row in rows {
+            let stored = row.map_err(io::Error::other)?;
+            if auth.credential_id.is_empty()
+                || credential_fingerprint(&stored) == auth.credential_id
+            {
+                active = true;
+                break;
+            }
+        }
+    }
+    if !active {
+        return Ok(None);
+    }
+    let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(&db, &auth.name)?;
+    Ok(Some(IntegrationInfo {
+        name: auth.name.clone(),
+        credential_id: auth.credential_id.clone(),
         allowed_devices,
         allowed_plugins,
         allowed_agents,
@@ -364,6 +453,7 @@ pub fn list_tokens() -> io::Result<Vec<IntegrationInfo>> {
         let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(&db, &name)?;
         out.push(IntegrationInfo {
             name,
+            credential_id: String::new(),
             allowed_devices,
             allowed_plugins,
             allowed_agents,
@@ -400,6 +490,7 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
         let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(&db, &name)?;
         Ok(Some(IntegrationInfo {
             name,
+            credential_id: credential_fingerprint(&supplied),
             allowed_devices,
             allowed_plugins,
             allowed_agents,
@@ -505,7 +596,8 @@ fn invoke_device_rpc(
             }
         }
     }
-    match super::pair::call_device_plugin_op_for(device, plugin, Some(&auth.name), op, args) {
+    let requester = auth.requester_binding();
+    match super::pair::call_device_plugin_op_for(device, plugin, Some(&requester), op, args) {
         Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
             Ok(reply) if reply.ok => {
                 super::audit::record(&auth.name, op, device, "ok", "");
@@ -740,6 +832,21 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         }
                     },
                     {
+                        "name": "read_plugin_image",
+                        "description": "Materialize a bounded staged image artifact (PNG, JPEG, or WebP; max 2 MiB raw) into an MCP image content block, enforcing per-chunk credential/ACL/policy checks, MIME/magic validation, and SHA-256 integrity.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "device": { "type": "string", "description": "Paired device ID" },
+                                "plugin": { "type": "string", "description": "Plugin ID that produced the image artifact" },
+                                "artifact_id": { "type": "string", "description": "Opaque artifact_id returned by the plugin call" }
+                            },
+                            "required": ["device", "plugin", "artifact_id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "smh_get_message",
                         "description": "Retrieve a persisted SMH agent message by its opaque message_id.",
                         "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
@@ -960,6 +1067,18 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                             "max_bytes": max_bytes
                         }),
                     )
+                }
+                "read_plugin_image" => {
+                    let Some(device) = args.get("device").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: device");
+                    };
+                    let Some(plugin) = args.get("plugin").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: plugin");
+                    };
+                    let Some(artifact_id) = args.get("artifact_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: artifact_id");
+                    };
+                    materialize_plugin_image(auth, id, device, plugin, artifact_id)
                 }
                 "smh_get_message" => {
                     let Some(mid) = args.get("message_id").and_then(Value::as_str) else {
@@ -1231,6 +1350,7 @@ mod tests {
 
         let info = IntegrationInfo {
             name: "bot".into(),
+            credential_id: "0123456789abcdef".into(),
             allowed_devices: vec!["dev-a".into()],
             allowed_plugins: vec!["sysinfo".into()],
             allowed_agents: vec!["agent-a".into()],
@@ -1239,16 +1359,482 @@ mod tests {
         assert!(!info.allows_device("dev-b"));
         assert!(info.allows_plugin("sysinfo"));
         assert!(!info.allows_plugin("files"));
+        assert!(!info.allows_plugin("windows_gui_read"));
         assert!(info.allows_agent("agent-a"));
         assert!(!info.allows_agent("agent-b"));
+        assert_eq!(info.requester_binding(), "bot:0123456789abcdef");
 
+        // Legacy wildcard (empty allowed_plugins) still allows non-GUI plugins,
+        // but MUST NOT implicitly grant explicit-opt-in GUI plugins.
         let default_deny = IntegrationInfo {
             name: "unscoped".into(),
+            credential_id: "fedcba9876543210".into(),
             allowed_devices: vec![],
             allowed_plugins: vec![],
             allowed_agents: vec![],
         };
+        assert!(default_deny.allows_plugin("sysinfo"));
+        assert!(default_deny.allows_plugin("files"));
+        assert!(!default_deny.allows_plugin("windows_gui_read"));
+        assert!(!default_deny.allows_plugin("windows_gui_input"));
         assert!(!default_deny.allows_agent("agent-a"));
         assert!(!default_deny.allows_all_agents());
+
+        let gui_opted_in = IntegrationInfo {
+            name: "gui-bot".into(),
+            credential_id: "aaaaaaaaaaaaaaaa".into(),
+            allowed_devices: vec!["dev-a".into()],
+            allowed_plugins: vec!["windows_gui_read".into()],
+            allowed_agents: vec![],
+        };
+        assert!(gui_opted_in.allows_plugin("windows_gui_read"));
+        assert!(!gui_opted_in.allows_plugin("windows_gui_input"));
     }
+
+    #[test]
+    fn image_materialization_helpers_fail_closed_on_bad_mime_magic_or_b64() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
+        let webp = b"RIFF\x10\x00\x00\x00WEBP";
+        assert!(is_allowed_image_mime("image/png"));
+        assert!(is_allowed_image_mime("image/jpeg"));
+        assert!(is_allowed_image_mime("image/webp"));
+        assert!(!is_allowed_image_mime("application/octet-stream"));
+        assert!(!is_allowed_image_mime("image/svg+xml"));
+
+        assert!(valid_image_magic("image/png", png));
+        assert!(!valid_image_magic("image/png", jpg));
+        assert!(valid_image_magic("image/jpeg", jpg));
+        assert!(!valid_image_magic("image/jpeg", png));
+        assert!(valid_image_magic("image/webp", webp));
+        assert!(!valid_image_magic(
+            "image/webp",
+            b"RIFF\x00\x00\x00\x00WAVE"
+        ));
+
+        let encoded = encode_base64(png);
+        assert_eq!(decode_base64(&encoded).unwrap(), png);
+        assert!(decode_base64("not!valid@b64").is_err());
+        assert!(decode_base64("abc").is_err());
+    }
+}
+
+fn valid_artifact_id(id: &str) -> bool {
+    id.len() == 28
+        && id.starts_with("art_")
+        && id[4..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_allowed_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+}
+
+fn valid_image_magic(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(quad[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let b = val(quad[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        if quad[2] == b'=' {
+            if !is_last || quad[3] != b'=' {
+                return Err("invalid base64 padding".to_string());
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if quad[3] == b'=' {
+            if !is_last {
+                return Err("invalid base64 padding".to_string());
+            }
+            let c = val(quad[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+        } else {
+            let c = val(quad[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+            let d = val(quad[3]).ok_or_else(|| "invalid base64 character".to_string())?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            out.push((((c & 0x03) << 6) | d) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct ArtifactChunkReply {
+    artifact_id: String,
+    plugin: String,
+    mime_type: String,
+    offset: usize,
+    chunk_bytes: usize,
+    next_offset: usize,
+    total_bytes: usize,
+    eof: bool,
+    chunk_sha256: String,
+    artifact_sha256: String,
+    data_base64: String,
+}
+
+fn image_tool_err(
+    auth: &IntegrationInfo,
+    device: &str,
+    status: &str,
+    id: Value,
+    msg: &str,
+) -> (u16, String) {
+    super::audit::record(&auth.name, "read_plugin_image", device, status, msg);
+    ok_response(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": msg }],
+            "isError": true
+        }),
+    )
+}
+
+fn materialize_plugin_image(
+    auth: &IntegrationInfo,
+    id: Value,
+    device: &str,
+    plugin: &str,
+    artifact_id: &str,
+) -> (u16, String) {
+    if !crate::valid_id(device) {
+        return err_response(id, -32602, "Invalid device ID");
+    }
+    if !super::plugins::is_valid_plugin(plugin) {
+        return err_response(id, -32602, "Invalid plugin ID");
+    }
+    if !valid_artifact_id(artifact_id) {
+        return err_response(id, -32602, "Invalid artifact_id");
+    }
+
+    let requester = auth.requester_binding();
+    let mut offset: usize = 0;
+    let mut expected_mime: Option<String> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut expected_sha: Option<String> = None;
+    let mut assembled: Vec<u8> = Vec::new();
+
+    for _ in 0..MAX_MCP_IMAGE_CHUNKS {
+        // Per-chunk live credential, ACL, and hub policy recheck (fail closed on revocation/disable).
+        let live_auth = match verify_credential_live(auth) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "denied",
+                    id,
+                    "integration credential has been revoked or expired",
+                );
+            }
+            Err(e) => {
+                return image_tool_err(auth, device, "error", id, &e.to_string());
+            }
+        };
+        if !live_auth.allows_device(device) {
+            return image_tool_err(
+                auth,
+                device,
+                "denied",
+                id,
+                &format!(
+                    "integration '{}' is not allowed to access device '{device}'",
+                    auth.name
+                ),
+            );
+        }
+        if !live_auth.allows_plugin(plugin) {
+            return image_tool_err(
+                auth,
+                device,
+                "denied",
+                id,
+                &format!(
+                    "integration '{}' is not allowed to use plugin '{plugin}'",
+                    auth.name
+                ),
+            );
+        }
+        match super::plugins::desired_enabled(device, plugin) {
+            Ok(true) => {}
+            Ok(false) => {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "denied",
+                    id,
+                    &format!("plugin '{plugin}' is disabled by hub policy for device '{device}'"),
+                );
+            }
+            Err(e) => {
+                return image_tool_err(auth, device, "error", id, &e.to_string());
+            }
+        }
+
+        let raw_reply = match super::pair::call_device_plugin_op_for(
+            device,
+            Some(plugin),
+            Some(&requester),
+            "read_artifact",
+            json!({
+                "artifact_id": artifact_id,
+                "offset": offset,
+                "max_bytes": ARTIFACT_CHUNK_BYTES
+            }),
+        ) {
+            Ok(r) => r,
+            Err(e) => return image_tool_err(auth, device, "error", id, &e),
+        };
+        let reply: DeviceRpcReply = match serde_json::from_slice(&raw_reply) {
+            Ok(r) => r,
+            Err(_) => {
+                return image_tool_err(auth, device, "error", id, "invalid response from device");
+            }
+        };
+        if !reply.ok {
+            let err_text = reply
+                .error
+                .unwrap_or_else(|| "device denied request".into());
+            return image_tool_err(auth, device, "denied", id, &err_text);
+        }
+        let chunk: ArtifactChunkReply = match reply
+            .result
+            .and_then(|v| serde_json::from_value::<ArtifactChunkReply>(v).ok())
+        {
+            Some(c) => c,
+            None => {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "error",
+                    id,
+                    "malformed artifact chunk from device",
+                );
+            }
+        };
+
+        if chunk.artifact_id != artifact_id || chunk.plugin != plugin || chunk.offset != offset {
+            return image_tool_err(
+                auth,
+                device,
+                "error",
+                id,
+                "artifact chunk metadata mismatch",
+            );
+        }
+        if !is_allowed_image_mime(&chunk.mime_type) {
+            return image_tool_err(
+                auth,
+                device,
+                "denied",
+                id,
+                &format!(
+                    "artifact MIME type '{}' is not an allowed image type (expected image/png, image/jpeg, or image/webp)",
+                    chunk.mime_type
+                ),
+            );
+        }
+        if chunk.total_bytes == 0 || chunk.total_bytes > MAX_MCP_IMAGE_BYTES {
+            return image_tool_err(
+                auth,
+                device,
+                "denied",
+                id,
+                &format!(
+                    "image artifact size {} exceeds MCP image materialization limit ({MAX_MCP_IMAGE_BYTES} bytes)",
+                    chunk.total_bytes
+                ),
+            );
+        }
+        if let Some(ref m) = expected_mime {
+            if m != &chunk.mime_type {
+                return image_tool_err(auth, device, "error", id, "inconsistent image MIME type");
+            }
+        } else {
+            expected_mime = Some(chunk.mime_type.clone());
+        }
+        if let Some(t) = expected_total {
+            if t != chunk.total_bytes {
+                return image_tool_err(auth, device, "error", id, "inconsistent artifact size");
+            }
+        } else {
+            expected_total = Some(chunk.total_bytes);
+            assembled.reserve(chunk.total_bytes.min(MAX_MCP_IMAGE_BYTES));
+        }
+        if let Some(ref s) = expected_sha {
+            if s != &chunk.artifact_sha256 {
+                return image_tool_err(auth, device, "error", id, "inconsistent artifact digest");
+            }
+        } else {
+            expected_sha = Some(chunk.artifact_sha256.clone());
+        }
+
+        let decoded = match decode_base64(&chunk.data_base64) {
+            Ok(d) => d,
+            Err(_) => {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "error",
+                    id,
+                    "invalid base64 in artifact chunk",
+                );
+            }
+        };
+        if decoded.len() != chunk.chunk_bytes
+            || chunk.next_offset != offset.saturating_add(decoded.len())
+        {
+            return image_tool_err(auth, device, "error", id, "artifact chunk length mismatch");
+        }
+        if sha256_hex(&decoded) != chunk.chunk_sha256 {
+            return image_tool_err(auth, device, "error", id, "artifact chunk digest mismatch");
+        }
+        if assembled.len().saturating_add(decoded.len()) > MAX_MCP_IMAGE_BYTES {
+            return image_tool_err(
+                auth,
+                device,
+                "denied",
+                id,
+                "materialized image exceeded maximum allowed size",
+            );
+        }
+        assembled.extend_from_slice(&decoded);
+        offset = chunk.next_offset;
+
+        if chunk.eof {
+            let total = expected_total.unwrap_or(0);
+            let mime = expected_mime.unwrap_or_default();
+            let sha = expected_sha.unwrap_or_default();
+            if assembled.len() != total {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "error",
+                    id,
+                    "reassembled image length mismatch",
+                );
+            }
+            let actual_sha = sha256_hex(&assembled);
+            if actual_sha != sha {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "error",
+                    id,
+                    "reassembled image SHA-256 digest mismatch",
+                );
+            }
+            if !valid_image_magic(&mime, &assembled) {
+                return image_tool_err(
+                    auth,
+                    device,
+                    "error",
+                    id,
+                    &format!("image magic bytes do not match declared MIME '{mime}'"),
+                );
+            }
+            let meta = json!({
+                "artifact_id": artifact_id,
+                "plugin": plugin,
+                "mime_type": mime,
+                "total_bytes": total,
+                "sha256": actual_sha
+            });
+            super::audit::record(
+                &auth.name,
+                "read_plugin_image",
+                device,
+                "ok",
+                &format!("plugin={plugin} bytes={total} mime={mime}"),
+            );
+            return ok_response(
+                id,
+                json!({
+                    "content": [
+                        {
+                            "type": "image",
+                            "data": encode_base64(&assembled),
+                            "mimeType": mime
+                        },
+                        {
+                            "type": "text",
+                            "text": meta.to_string()
+                        }
+                    ],
+                    "isError": false
+                }),
+            );
+        }
+        if decoded.is_empty() {
+            return image_tool_err(
+                auth,
+                device,
+                "error",
+                id,
+                "zero-byte non-eof artifact chunk",
+            );
+        }
+    }
+
+    image_tool_err(
+        auth,
+        device,
+        "error",
+        id,
+        "artifact exceeded maximum chunk count for MCP image materialization",
+    )
 }

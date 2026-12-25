@@ -77,6 +77,12 @@ pub fn is_valid_plugin(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Sensitive capabilities (such as GUI capture or future GUI input) are never
+/// implicitly granted by legacy wildcard ACLs or default-enabled hub policy.
+pub fn requires_explicit_opt_in(name: &str) -> bool {
+    name == "windows_gui_read" || name.starts_with("windows_gui_") || name.starts_with("gui_")
+}
+
 fn device_plugins_for(device: &str) -> Vec<String> {
     let mut list: Vec<String> = KNOWN_PLUGINS.iter().map(|s| (*s).to_string()).collect();
     if let Some(extra) = DISCOVERED.lock().unwrap().get(device) {
@@ -106,7 +112,7 @@ fn desired_enabled_in(db: &Connection, device: &str, plugin: &str) -> io::Result
         let val: i64 = row.get(0).map_err(io::Error::other)?;
         Ok(val != 0)
     } else {
-        Ok(true)
+        Ok(!requires_explicit_opt_in(plugin))
     }
 }
 

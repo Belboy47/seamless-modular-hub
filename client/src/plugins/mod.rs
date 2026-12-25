@@ -32,6 +32,10 @@ pub trait Plugin {
     fn operations(&self) -> &'static [&'static str];
     fn invoke(&self, op: &str, args: &Value) -> Result<Value, String>;
 
+    fn default_enabled(&self) -> bool {
+        true
+    }
+
     fn supports_artifact_staging(&self) -> bool {
         false
     }
@@ -187,7 +191,8 @@ impl PluginRegistry {
                 });
                 continue;
             }
-            self.register(plugin, true);
+            let local_enabled = plugin.default_enabled();
+            self.register(plugin, local_enabled);
         }
         self.load_errors.extend(errs.clone());
         errs
@@ -215,6 +220,14 @@ impl PluginRegistry {
 
     pub fn list(&self) -> Vec<PluginStatus> {
         self.plugins.iter().map(RegisteredPlugin::status).collect()
+    }
+
+    pub fn prune_expired_artifacts(&mut self) {
+        self.artifacts.prune_expired();
+    }
+
+    pub fn clear_artifacts(&mut self) {
+        self.artifacts.clear();
     }
 
     pub fn shutdown_all(&mut self) {

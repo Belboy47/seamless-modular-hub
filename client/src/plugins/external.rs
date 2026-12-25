@@ -35,12 +35,18 @@ pub struct ExternalPluginManifestFile {
     pub min_hub_version: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_enabled_true")]
+    pub default_enabled: bool,
     pub operations: Vec<String>,
     pub command: Vec<String>,
 }
 
 fn default_min_hub() -> String {
     "0.1.0".into()
+}
+
+fn default_enabled_true() -> bool {
+    true
 }
 
 pub fn valid_semver(v: &str) -> bool {
@@ -314,6 +320,7 @@ pub struct ExternalPlugin {
     name_static: &'static str,
     ops_static: &'static [&'static str],
     runtime: Box<dyn PluginRuntime>,
+    default_enabled: bool,
     healthy: bool,
     health_detail: String,
 }
@@ -328,18 +335,26 @@ impl ExternalPlugin {
         validate_manifest(&parsed)?;
 
         let runtime = Box::new(StdioJsonRpcRuntime::new(dir.to_path_buf(), parsed.command));
-        // Probe init + health during load
-        runtime.call("init", &json!({}))?;
-        let health_res = runtime.call("health", &json!({}));
-        let (healthy, health_detail) = match health_res {
-            Ok(v) => (
-                v.get("status").and_then(Value::as_str) != Some("unhealthy"),
-                v.get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ok")
-                    .to_string(),
-            ),
-            Err(e) => (false, e),
+        // Default-disabled plugins (e.g. high-sensitivity GUI capture) must not
+        // spawn child processes during discovery until explicitly opted in.
+        let (healthy, health_detail) = if parsed.default_enabled {
+            runtime.call("init", &json!({}))?;
+            let health_res = runtime.call("health", &json!({}));
+            match health_res {
+                Ok(v) => (
+                    v.get("status").and_then(Value::as_str) != Some("unhealthy"),
+                    v.get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok")
+                        .to_string(),
+                ),
+                Err(e) => (false, e),
+            }
+        } else {
+            (
+                true,
+                "disabled by default (explicit opt-in required)".to_string(),
+            )
         };
 
         let name_static: &'static str = Box::leak(parsed.id.clone().into_boxed_str());
@@ -364,6 +379,7 @@ impl ExternalPlugin {
             name_static,
             ops_static,
             runtime,
+            default_enabled: parsed.default_enabled,
             healthy,
             health_detail,
         })
@@ -396,6 +412,10 @@ impl Plugin for ExternalPlugin {
 
     fn invoke(&self, op: &str, args: &Value) -> Result<Value, String> {
         self.runtime.call(op, args)
+    }
+
+    fn default_enabled(&self) -> bool {
+        self.default_enabled
     }
 
     fn supports_artifact_staging(&self) -> bool {

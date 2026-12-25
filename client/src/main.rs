@@ -323,6 +323,7 @@ fn session_io<S: ClientStream>(
             }
             match stream.read(&mut hdr[used..]) {
                 Ok(0) => {
+                    registry.clear_artifacts();
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "hub closed connection",
@@ -335,9 +336,13 @@ fn session_io<S: ClientStream>(
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    continue
+                    registry.prune_expired_artifacts();
+                    continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    registry.clear_artifacts();
+                    return Err(e);
+                }
             }
             if used < hdr.len() {
                 continue;
@@ -490,7 +495,7 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [host:port] [device-id] [--hub-fingerprint <sha256-hex> | --ca-cert <pem>] [--sni <host>] [--allow-dir <path>] [--disable-plugin <name>] [--transport <tls|ws>]",
+            "usage: smh-client [host:port] [device-id] [--hub-fingerprint <sha256-hex> | --ca-cert <pem>] [--sni <host>] [--allow-dir <path>] [--plugin-dir <path>] [--enable-plugin <name>] [--disable-plugin <name>] [--transport <tls|ws>]",
         )
     };
     let mut args = env::args().skip(1);
@@ -514,6 +519,13 @@ fn main() -> io::Result<()> {
         Some("ws") | Some("wss") => Transport::Ws,
         _ => return Err(usage()),
     };
+    let mut enabled_plugins: Vec<String> = env::var("SMH_ENABLE_PLUGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
     let mut disabled_plugins: Vec<String> = env::var("SMH_DISABLE_PLUGINS")
         .unwrap_or_default()
         .split(',')
@@ -542,6 +554,10 @@ fn main() -> io::Result<()> {
             plugin_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--plugin-dir=") {
             plugin_dir = Some(std::path::PathBuf::from(val));
+        } else if arg == "--enable-plugin" {
+            enabled_plugins.push(args.next().ok_or_else(usage)?);
+        } else if let Some(val) = arg.strip_prefix("--enable-plugin=") {
+            enabled_plugins.push(val.to_string());
         } else if arg == "--disable-plugin" {
             disabled_plugins.push(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--disable-plugin=") {
@@ -580,6 +596,11 @@ fn main() -> io::Result<()> {
         for err in errs {
             eprintln!("PLUGIN_LOAD_ERROR {}: {}", err.path, err.error);
         }
+    }
+    for name in &enabled_plugins {
+        registry
+            .set_local_enabled(name, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     for name in &disabled_plugins {
         registry
