@@ -159,50 +159,119 @@ const MAX_STDERR_FORWARD_BYTES: usize = 1024;
 const MAX_STDERR_LINE_BYTES: usize = 512;
 const OPERATOR_BANNER_PREFIXES: &[&str] = &["[windows_gui_input] LOCAL NATIVE SESSION ACTIVE:"];
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
 fn resolve_program_path(dir: &Path, program: &str) -> PathBuf {
     let p = Path::new(program);
     if p.is_relative() && (program.contains('/') || program.contains('\\')) {
-        dir.join(p)
+        let abs_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        };
+        normalize_lexical_path(&abs_dir.join(p))
     } else {
         p.to_path_buf()
     }
 }
 
-/// Drains plugin stderr to EOF (so noisy children never deadlock on a full pipe)
-/// while forwarding only explicitly allowlisted, sanitized local operator status
-/// banners within strict byte bounds. Arbitrary plugin stderr is never echoed.
-fn drain_and_forward_operator_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) {
-    let mut head = Vec::new();
-    let _ = reader
-        .by_ref()
-        .take(MAX_STDERR_INSPECT_BYTES)
-        .read_to_end(&mut head);
-    let _ = io::copy(&mut reader, &mut io::sink());
-
-    let text = String::from_utf8_lossy(&head);
-    let mut forwarded = 0usize;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim_end_matches('\r');
-        if !OPERATOR_BANNER_PREFIXES
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
-        {
+fn emit_operator_banner_line<W: Write>(raw: &[u8], forwarded: &mut usize, out: &mut W) {
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim_end_matches('\r');
+    if !OPERATOR_BANNER_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return;
+    }
+    let mut sanitized = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_control() {
             continue;
         }
-        let sanitized: String = trimmed
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_STDERR_LINE_BYTES)
-            .collect();
-        if sanitized.is_empty() {
-            continue;
-        }
-        let line_bytes = sanitized.len() + 1;
-        if forwarded + line_bytes > MAX_STDERR_FORWARD_BYTES {
+        if sanitized.len() + ch.len_utf8() > MAX_STDERR_LINE_BYTES {
             break;
         }
-        let _ = writeln!(out, "{sanitized}");
-        forwarded += line_bytes;
+        sanitized.push(ch);
+    }
+    if sanitized.is_empty() {
+        return;
+    }
+    let line_bytes = sanitized.len() + 1;
+    if *forwarded + line_bytes > MAX_STDERR_FORWARD_BYTES {
+        return;
+    }
+    if writeln!(out, "{sanitized}").is_ok() {
+        let _ = out.flush();
+        *forwarded += line_bytes;
+    }
+}
+
+/// Streams plugin stderr while draining to EOF (so noisy children never deadlock
+/// on a full pipe), forwarding only explicitly allowlisted, sanitized local
+/// operator status banners immediately when a complete line arrives and within
+/// strict byte bounds. Arbitrary plugin stderr is never echoed.
+fn drain_and_forward_operator_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) {
+    let mut buf = [0u8; 512];
+    let mut line = Vec::with_capacity(256);
+    let mut line_truncated = false;
+    let mut inspected: usize = 0;
+    let mut forwarded: usize = 0;
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if inspected >= MAX_STDERR_INSPECT_BYTES as usize {
+            continue;
+        }
+        let take = n.min(MAX_STDERR_INSPECT_BYTES as usize - inspected);
+        inspected += take;
+        for &b in &buf[..take] {
+            if b == b'\n' {
+                emit_operator_banner_line(&line, &mut forwarded, out);
+                line.clear();
+                line_truncated = false;
+            } else if !line_truncated {
+                if line.len() < MAX_STDERR_LINE_BYTES {
+                    line.push(b);
+                } else {
+                    line_truncated = true;
+                }
+            }
+        }
+        if inspected >= MAX_STDERR_INSPECT_BYTES as usize {
+            line.clear();
+            line_truncated = false;
+        }
+    }
+
+    if !line.is_empty() {
+        emit_operator_banner_line(&line, &mut forwarded, out);
     }
 }
 
@@ -689,23 +758,196 @@ mod tests {
 
     #[test]
     fn resolves_relative_command_paths_against_manifest_dir() {
-        let dir = Path::new("/opt/smh/plugins/windows-gui-read");
+        let abs_dir = std::env::temp_dir()
+            .join("smh-resolve-test")
+            .join("plugins")
+            .join("windows-gui-read");
         assert_eq!(
-            resolve_program_path(dir, "../../target/debug/smh-plugin-windows-gui-read"),
-            dir.join("../../target/debug/smh-plugin-windows-gui-read")
+            resolve_program_path(&abs_dir, "../../target/debug/smh-plugin-windows-gui-read"),
+            normalize_lexical_path(
+                &std::env::temp_dir()
+                    .join("smh-resolve-test")
+                    .join("target")
+                    .join("debug")
+                    .join("smh-plugin-windows-gui-read")
+            )
         );
-        assert_eq!(
-            resolve_program_path(dir, r"..\..\target\debug\smh-plugin-windows-gui-input.exe"),
-            dir.join(r"..\..\target\debug\smh-plugin-windows-gui-input.exe")
+        // Relative manifest dir must resolve to an absolute normalized path (no double-relative risk).
+        let rel_dir = Path::new("plugins/windows-gui-read");
+        let resolved_rel =
+            resolve_program_path(rel_dir, "../../target/debug/smh-plugin-windows-gui-read");
+        assert!(
+            resolved_rel.is_absolute(),
+            "expected absolute path from relative manifest dir, got {resolved_rel:?}"
+        );
+        assert!(
+            !resolved_rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "expected normalized path without '..': {resolved_rel:?}"
         );
         // Bare command names stay unchanged for PATH lookup.
-        assert_eq!(resolve_program_path(dir, "python3"), PathBuf::from("python3"));
+        assert_eq!(
+            resolve_program_path(&abs_dir, "python3"),
+            PathBuf::from("python3")
+        );
         // Absolute paths stay unchanged.
         let abs = std::env::temp_dir().join("smh-plugin-bin");
         assert_eq!(
-            resolve_program_path(dir, abs.to_string_lossy().as_ref()),
+            resolve_program_path(&abs_dir, abs.to_string_lossy().as_ref()),
             abs
         );
+    }
+
+    #[test]
+    fn spawns_real_plugin_from_relative_manifest_dir_without_double_resolution() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "smh-rel-spawn-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Place fixture under ../target/<unique> so manifest_dir is genuinely relative to cwd.
+        let rel_root = PathBuf::from("../target").join(&unique);
+        let rel_manifest_dir = rel_root.join("plugins").join("sample-plugin");
+        let bin_dir = rel_root.join("bin");
+        fs::create_dir_all(&rel_manifest_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let _guard = TempDirGuard(rel_root.clone());
+
+        #[cfg(windows)]
+        let (bin_path, rel_cmd) = {
+            let p = bin_dir.join("rel_echo.cmd");
+            fs::write(
+                &p,
+                "@echo off\r\necho {\"ok\":true,\"result\":{\"spawned\":\"relative\"}}\r\n",
+            )
+            .unwrap();
+            (p, "../../bin/rel_echo.cmd".to_string())
+        };
+        #[cfg(not(windows))]
+        let (bin_path, rel_cmd) = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("rel_echo.sh");
+            fs::write(
+                &p,
+                "#!/bin/sh\necho '{\"ok\":true,\"result\":{\"spawned\":\"relative\"}}'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            (p, "../../bin/rel_echo.sh".to_string())
+        };
+        assert!(bin_path.exists());
+
+        let rt = StdioJsonRpcRuntime::new(rel_manifest_dir, vec![rel_cmd]);
+        let res = rt
+            .call_with_timeout("ping", &json!({}), Duration::from_secs(5))
+            .expect("relative manifest dir + relative command should spawn cleanly");
+        assert_eq!(res["spawned"], "relative");
+    }
+
+    #[test]
+    fn stderr_forwarding_emits_banner_before_eof() {
+        use std::sync::{Arc, Mutex};
+
+        struct ControlledReader {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+            gate: Option<mpsc::Receiver<()>>,
+        }
+        impl Read for ControlledReader {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if let Some(chunk) = self.chunks.pop_front() {
+                    let n = chunk.len().min(dst.len());
+                    dst[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.chunks.push_front(chunk[n..].to_vec());
+                    }
+                    return Ok(n);
+                }
+                if let Some(rx) = self.gate.take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(0)
+            }
+        }
+
+        struct NotifyingWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            flushed_tx: mpsc::Sender<()>,
+        }
+        impl Write for NotifyingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                let _ = self.flushed_tx.send(());
+                Ok(())
+            }
+        }
+
+        let (release_eof_tx, release_eof_rx) = mpsc::channel();
+        let (flushed_tx, flushed_rx) = mpsc::channel();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+
+        let mut chunks = std::collections::VecDeque::new();
+        chunks.push_back(b"ignored secret line before banner\n".to_vec());
+        chunks.push_back(
+            b"[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: hwnd=42 pid=77\n".to_vec(),
+        );
+        let reader = ControlledReader {
+            chunks,
+            gate: Some(release_eof_rx),
+        };
+        let mut writer = NotifyingWriter {
+            buf: Arc::clone(&captured),
+            flushed_tx,
+        };
+
+        let handle = std::thread::spawn(move || {
+            drain_and_forward_operator_stderr(reader, &mut writer);
+        });
+
+        // Must observe flushed banner BEFORE releasing EOF.
+        flushed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("operator banner should flush before subprocess EOF");
+        let early_text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(early_text.contains("[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: hwnd=42 pid=77"));
+        assert!(!early_text.contains("ignored secret line"));
+
+        let _ = release_eof_tx.send(());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stderr_forwarding_handles_oversized_and_unterminated_lines() {
+        // 100 KiB unterminated arbitrary line must drain cleanly without echoing.
+        let mut unterminated = vec![b'X'; 100 * 1024];
+        unterminated.extend_from_slice(b"sensitive_payload_tail");
+        let mut out = Vec::new();
+        drain_and_forward_operator_stderr(unterminated.as_slice(), &mut out);
+        assert!(out.is_empty());
+
+        // Oversized allowlisted banner line must be truncated to MAX_STDERR_LINE_BYTES + '\n'.
+        let mut long_banner =
+            b"[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: ".to_vec();
+        long_banner.extend(std::iter::repeat_n(b'A', 1024));
+        long_banner.push(b'\n');
+        let mut out2 = Vec::new();
+        drain_and_forward_operator_stderr(long_banner.as_slice(), &mut out2);
+        let text = String::from_utf8(out2).unwrap();
+        assert!(text.starts_with("[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: "));
+        assert_eq!(text.trim_end_matches('\n').len(), MAX_STDERR_LINE_BYTES);
     }
 
     #[test]
