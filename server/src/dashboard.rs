@@ -12,6 +12,7 @@ pub mod agents;
 pub mod api;
 pub mod audit;
 pub mod mcp;
+pub mod mcp_events;
 pub mod metrics;
 pub mod oauth;
 pub mod pair;
@@ -50,6 +51,7 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
     audit::init(&db)?;
     metrics::init(&db)?;
     mcp::init(&db)?;
+    mcp_events::init(&db)?;
     oauth::init(&db)?;
     plugins::init(&db)?;
     sessions::init(&db)?;

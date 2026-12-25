@@ -1,7 +1,8 @@
 use super::{
     adapters,
     agents::{self, SendMessageInput},
-    audit, metrics, plugins, sessions,
+    audit, mcp_events, metrics, plugins,
+    sessions::{self, CreateSessionInput, RouteSessionInput},
     tasks::{self, CreateTaskInput, SaveCheckpointInput, TransitionTaskInput},
 };
 use serde::Deserialize;
@@ -273,6 +274,21 @@ pub fn handle(r: &mut Request, is_admin_cookie: bool) -> io::Result<(u16, String
                         .unwrap_or_else(|_| "{}".into()),
                 ));
             }
+            "/api/events/subscriptions" => {
+                if !actor.is_admin() {
+                    return Ok(json_err(
+                        403,
+                        "admin access required for /api/events/subscriptions",
+                    ));
+                }
+                return Ok(match mcp_events::list_subscriptions_in_db(&db, None) {
+                    Ok(list) => (
+                        200,
+                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+                    ),
+                    Err(e) => io_err_to_http(e),
+                });
+            }
             _ => {
                 if let Some(tid) = path.strip_prefix("/api/tasks/") {
                     return Ok(match tasks::get_task_in_db(&db, tid) {
@@ -482,59 +498,50 @@ pub fn handle(r: &mut Request, is_admin_cookie: bool) -> io::Result<(u16, String
             )
         }
         "/api/sessions/create" => {
-            #[derive(Deserialize)]
-            struct Req {
-                agent_id: String,
-                adapter_kind: String,
-                smh_session_id: Option<String>,
-                external_session_id: Option<String>,
-                #[serde(default)]
-                metadata: Value,
-            }
-            let Ok(req) = serde_json::from_value::<Req>(body) else {
+            let Ok(req) = serde_json::from_value::<CreateSessionInput>(body) else {
                 return Ok(json_err(400, "invalid session create payload"));
             };
-            Ok(
-                match sessions::create_session_in_db(
-                    &db,
-                    &req.agent_id,
-                    &req.adapter_kind,
-                    req.smh_session_id.as_deref(),
-                    req.external_session_id.as_deref(),
-                    if req.metadata.is_null() {
-                        json!({})
-                    } else {
-                        req.metadata
-                    },
-                ) {
-                    Ok(s) => (201, serde_json::to_string(&s).unwrap()),
-                    Err(e) => io_err_to_http(e),
-                },
-            )
+            Ok(match sessions::create_session_in_db(&db, req) {
+                Ok(s) => (201, serde_json::to_string(&s).unwrap()),
+                Err(e) => io_err_to_http(e),
+            })
         }
         "/api/sessions/route" => {
-            #[derive(Deserialize)]
-            struct Req {
-                smh_session_id: String,
-                agent_id: String,
-                observed_external_id: Option<String>,
-                message_id: Option<String>,
-            }
-            let Ok(req) = serde_json::from_value::<Req>(body) else {
+            let Ok(req) = serde_json::from_value::<RouteSessionInput>(body) else {
                 return Ok(json_err(400, "invalid session route payload"));
             };
-            Ok(
-                match sessions::route_session_in_db(
-                    &db,
-                    &req.smh_session_id,
-                    &req.agent_id,
-                    req.observed_external_id.as_deref(),
-                    req.message_id.as_deref(),
-                ) {
-                    Ok(dec) => (200, serde_json::to_string(&dec).unwrap()),
-                    Err(e) => io_err_to_http(e),
-                },
-            )
+            Ok(match sessions::route_session_in_db(&db, req) {
+                Ok(dec) => (200, serde_json::to_string(&dec).unwrap()),
+                Err(e) => io_err_to_http(e),
+            })
+        }
+        "/api/gemini/wakeup-preview" => {
+            #[derive(Deserialize)]
+            struct Req {
+                message_id: String,
+            }
+            let Ok(req) = serde_json::from_value::<Req>(body) else {
+                return Ok(json_err(400, "missing message_id"));
+            };
+            let msg = match agents::get_message_in_db(&db, &req.message_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Ok(json_err(
+                        404,
+                        format!("unknown message_id: {}", req.message_id),
+                    ))
+                }
+                Err(e) => return Ok(io_err_to_http(e)),
+            };
+            if !actor.is_admin() && msg.from_agent != actor.name() && msg.to_agent != actor.name() {
+                return Ok(json_err(403, "unauthorized for message"));
+            }
+            let notif = adapters::build_gemini_gmail_wakeup(
+                &msg.to_agent,
+                &msg.message_id,
+                &msg.correlation_id,
+            );
+            Ok((200, serde_json::to_string(&notif).unwrap()))
         }
         "/api/sessions/wakeup" => {
             #[derive(Deserialize)]

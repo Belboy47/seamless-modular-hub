@@ -154,7 +154,16 @@ with TemporaryDirectory() as directory:
 
             tools = mcp_call(token, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             names = {t["name"] for t in tools["result"]["tools"]}
-            assert names == {"list_devices", "list_files", "device_info", "list_plugins"}, names
+            assert names == {
+                "list_devices",
+                "list_files",
+                "device_info",
+                "list_plugins",
+                "smh_get_message",
+                "smh_list_inbox",
+                "smh_ack_message",
+                "smh_complete_message",
+            }, names
 
             devs = mcp_call(token, {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",

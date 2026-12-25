@@ -453,6 +453,22 @@ fn err_response(id: Value, code: i64, message: &str) -> (u16, String) {
     )
 }
 
+fn err_response_with_data(
+    id: Value,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+) -> (u16, String) {
+    let err = match data {
+        Some(d) => json!({ "code": code, "message": message, "data": d }),
+        None => json!({ "code": code, "message": message }),
+    };
+    (
+        200,
+        json!({ "jsonrpc": "2.0", "id": id, "error": err }).to_string(),
+    )
+}
+
 pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
     let req = match serde_json::from_slice::<JsonRpcRequest>(body) {
         Ok(r) if r.jsonrpc == "2.0" => r,
@@ -465,6 +481,8 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
     match req.method.as_str() {
         "initialize" => {
             let negotiated = match req.params.get("protocolVersion").and_then(Value::as_str) {
+                Some("2026-07-28") => "2026-07-28",
+                Some("2025-11-25") => "2025-11-25",
                 Some("2025-06-18") => "2025-06-18",
                 _ => "2025-03-26",
             };
@@ -472,10 +490,42 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                 id,
                 json!({
                     "protocolVersion": negotiated,
-                    "capabilities": { "tools": {} },
+                    "capabilities": {
+                        "tools": {},
+                        "events": {},
+                        "extensions": {
+                            "io.modelcontextprotocol/events": { "listChanged": false }
+                        }
+                    },
                     "serverInfo": { "name": "smh-server", "version": "0.1.0" }
                 }),
             )
+        }
+        "server/discover" => ok_response(
+            id,
+            json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                "capabilities": {
+                    "tools": {},
+                    "events": {},
+                    "extensions": {
+                        "io.modelcontextprotocol/events": { "listChanged": false }
+                    }
+                },
+                "serverInfo": { "name": "smh-server", "version": "0.1.0" }
+            }),
+        ),
+        "events/list" => ok_response(id, super::mcp_events::handle_events_list(auth)),
+        "events/subscribe" => match super::mcp_events::handle_events_subscribe(auth, &req.params) {
+            Ok(res) => ok_response(id, res),
+            Err((code, msg, data)) => err_response_with_data(id, code, &msg, data),
+        },
+        "events/unsubscribe" => {
+            match super::mcp_events::handle_events_unsubscribe(auth, &req.params) {
+                Ok(res) => ok_response(id, res),
+                Err((code, msg, data)) => err_response_with_data(id, code, &msg, data),
+            }
         }
         "tools/list" => ok_response(
             id,
@@ -484,6 +534,7 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     {
                         "name": "list_devices",
                         "description": "List paired devices and whether each is currently online.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {},
@@ -493,6 +544,7 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     {
                         "name": "list_files",
                         "description": "List files inside the approved folder on an online paired device (files plugin).",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -506,6 +558,7 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     {
                         "name": "device_info",
                         "description": "Read basic platform metadata and client uptime from an online paired device (sysinfo plugin).",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -518,12 +571,69 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     {
                         "name": "list_plugins",
                         "description": "List plugins and their enabled state on an online paired device.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "device": { "type": "string", "description": "Paired device ID" }
                             },
                             "required": ["device"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "smh_get_message",
+                        "description": "Retrieve a persisted SMH agent message by its opaque message_id.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "message_id": { "type": "string", "description": "Opaque SMH message identifier" }
+                            },
+                            "required": ["message_id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "smh_list_inbox",
+                        "description": "List pending inbox messages for an SMH agent.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "agent_id": { "type": "string", "description": "Target SMH agent ID" },
+                                "limit": { "type": "integer", "description": "Maximum messages to return (1-50)" }
+                            },
+                            "required": ["agent_id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "smh_ack_message",
+                        "description": "Acknowledge receipt of an SMH message by its opaque message_id.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "message_id": { "type": "string", "description": "Opaque SMH message identifier" },
+                                "agent_id": { "type": "string", "description": "Recipient SMH agent ID" }
+                            },
+                            "required": ["message_id", "agent_id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "smh_complete_message",
+                        "description": "Submit a correlated result and mark an SMH message completed.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "message_id": { "type": "string", "description": "Opaque SMH message identifier" },
+                                "agent_id": { "type": "string", "description": "Recipient SMH agent ID" },
+                                "result": { "type": "object", "description": "Structured correlated result payload" }
+                            },
+                            "required": ["message_id", "agent_id", "result"],
                             "additionalProperties": false
                         }
                     }
@@ -602,6 +712,164 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         return err_response(id, -32602, "Missing required argument: device");
                     };
                     invoke_device_rpc(auth, id, device, None, "list_plugins", json!({}))
+                }
+                "smh_get_message" => {
+                    let Some(mid) = args.get("message_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: message_id");
+                    };
+                    let Some(db_lock) = DB.get() else {
+                        return err_response(id, -32603, "Database unavailable");
+                    };
+                    let res = {
+                        let db = db_lock.lock().unwrap();
+                        super::agents::get_message_in_db(&db, mid)
+                    };
+                    match res {
+                        Ok(Some(msg)) => {
+                            super::audit::record(&auth.name, "smh_get_message", mid, "ok", "");
+                            ok_response(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&msg).unwrap_or_else(|_| "{}".into()) }],
+                                    "isError": false
+                                }),
+                            )
+                        }
+                        Ok(None) => ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("unknown message_id: {mid}") }],
+                                "isError": true
+                            }),
+                        ),
+                        Err(e) => ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": e.to_string() }],
+                                "isError": true
+                            }),
+                        ),
+                    }
+                }
+                "smh_list_inbox" => {
+                    let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: agent_id");
+                    };
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 50) as usize;
+                    let Some(db_lock) = DB.get() else {
+                        return err_response(id, -32603, "Database unavailable");
+                    };
+                    let res = {
+                        let db = db_lock.lock().unwrap();
+                        super::agents::poll_inbox_in_db(&db, aid, limit)
+                    };
+                    match res {
+                        Ok(msgs) => {
+                            super::audit::record(
+                                &auth.name,
+                                "smh_list_inbox",
+                                aid,
+                                "ok",
+                                &format!("count={}", msgs.len()),
+                            );
+                            ok_response(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into()) }],
+                                    "isError": false
+                                }),
+                            )
+                        }
+                        Err(e) => ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": e.to_string() }],
+                                "isError": true
+                            }),
+                        ),
+                    }
+                }
+                "smh_ack_message" => {
+                    let Some(mid) = args.get("message_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: message_id");
+                    };
+                    let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: agent_id");
+                    };
+                    let Some(db_lock) = DB.get() else {
+                        return err_response(id, -32603, "Database unavailable");
+                    };
+                    let res = {
+                        let db = db_lock.lock().unwrap();
+                        super::agents::ack_message_in_db(&db, mid, aid)
+                    };
+                    match res {
+                        Ok(msg) => {
+                            super::audit::record(&auth.name, "smh_ack_message", mid, "ok", aid);
+                            ok_response(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&msg).unwrap_or_else(|_| "{}".into()) }],
+                                    "isError": false
+                                }),
+                            )
+                        }
+                        Err(e) => ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": e.to_string() }],
+                                "isError": true
+                            }),
+                        ),
+                    }
+                }
+                "smh_complete_message" => {
+                    let Some(mid) = args.get("message_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: message_id");
+                    };
+                    let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: agent_id");
+                    };
+                    let result = args.get("result").cloned().unwrap_or_else(|| json!({}));
+                    let Some(db_lock) = DB.get() else {
+                        return err_response(id, -32603, "Database unavailable");
+                    };
+                    let res = {
+                        let db = db_lock.lock().unwrap();
+                        // Allow direct ack -> in_progress -> completed or delivered -> completed via MCP
+                        let _ = super::agents::ack_message_in_db(&db, mid, aid);
+                        let _ = super::agents::start_message_in_db(&db, mid, aid);
+                        super::agents::complete_message_in_db(&db, mid, aid, result)
+                    };
+                    match res {
+                        Ok(msg) => {
+                            super::audit::record(
+                                &auth.name,
+                                "smh_complete_message",
+                                mid,
+                                "ok",
+                                aid,
+                            );
+                            ok_response(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&msg).unwrap_or_else(|_| "{}".into()) }],
+                                    "isError": false
+                                }),
+                            )
+                        }
+                        Err(e) => ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": e.to_string() }],
+                                "isError": true
+                            }),
+                        ),
+                    }
                 }
                 _ => err_response(id, -32602, "Unknown tool"),
             }

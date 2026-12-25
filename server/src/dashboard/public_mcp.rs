@@ -255,7 +255,7 @@ impl PublicServer {
                 .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 .with_header(
                     "Access-Control-Allow-Headers",
-                    "Authorization, Content-Type, Accept, MCP-Session-Id, MCP-Protocol-Version",
+                    "Authorization, Content-Type, Accept, MCP-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-MCP-Subscription-Id",
                 )
                 .with_header("Access-Control-Expose-Headers", "MCP-Session-Id"));
         }
@@ -402,15 +402,12 @@ impl PublicServer {
                             .into(),
                     ));
                 };
-                let is_init = serde_json::from_slice::<serde_json::Value>(&body)
+                let rpc_method = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
-                    .and_then(|v| {
-                        v.get("method")
-                            .and_then(|m| m.as_str())
-                            .map(|m| m == "initialize")
-                    })
-                    .unwrap_or(false);
-                if !is_init {
+                    .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string));
+                let is_init = matches!(rpc_method.as_deref(), Some("initialize"));
+                let is_discover = matches!(rpc_method.as_deref(), Some("server/discover"));
+                if !is_init && !is_discover {
                     if let Some(sid) = header(r, "MCP-Session-Id") {
                         if !self.validate_session(sid, &auth.name) {
                             return Ok(HttpReply::json(

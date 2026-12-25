@@ -268,7 +268,7 @@ def main():
                 },
                 use_admin=True,
             )
-            assert st == 200 and json.loads(b)["status"] == "triggered"
+            assert st == 200 and json.loads(b)["status"] == "simulated", b
             st, _, b = req(
                 "POST",
                 "/api/messages/send",

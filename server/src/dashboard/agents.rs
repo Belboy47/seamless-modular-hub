@@ -1,8 +1,8 @@
 use super::{
-    adapters::{resolve_adapter, AdapterCapabilities, SessionRouteOutcome},
-    audit,
+    adapters::{resolve_adapter, AdapterCapabilities, ContinuationEvidence, SessionRouteOutcome},
+    audit, mcp_events,
     metrics::{self, now_ms, now_secs},
-    sessions,
+    sessions::{self, RouteSessionInput},
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -395,7 +395,14 @@ pub struct SendMessageInput {
     pub message_id: Option<String>,
     pub correlation_id: Option<String>,
     pub session_id: Option<String>,
-    pub observed_external_session_id: Option<String>,
+    #[serde(default)]
+    pub mcp_transport_session_id: Option<String>,
+    #[serde(default)]
+    pub event_subscription_id: Option<String>,
+    #[serde(default, alias = "observed_external_session_id")]
+    pub observed_provider_thread_id: Option<String>,
+    #[serde(default)]
+    pub evidence: Option<ContinuationEvidence>,
     pub task_id: Option<String>,
     pub from_agent: String,
     pub to_agent: String,
@@ -480,15 +487,21 @@ pub fn send_message_in_db(db: &Connection, input: SendMessageInput) -> io::Resul
     if let Some(ref sid) = input.session_id {
         let dec = sessions::route_session_in_db(
             db,
-            sid,
-            &input.to_agent,
-            input.observed_external_session_id.as_deref(),
-            Some(&message_id),
+            RouteSessionInput {
+                smh_session_id: sid.clone(),
+                agent_id: input.to_agent.clone(),
+                mcp_transport_session_id: input.mcp_transport_session_id.clone(),
+                event_subscription_id: input.event_subscription_id.clone(),
+                observed_provider_thread_id: input.observed_provider_thread_id.clone(),
+                evidence: input.evidence.clone(),
+                message_id: Some(message_id.clone()),
+            },
         )?;
         if dec.message_preserved {
             initial_state = "unsupported_continuation".into();
             initial_error = Some(match &dec.outcome {
                 SessionRouteOutcome::UnsupportedContinuation { reason, .. } => reason.clone(),
+                SessionRouteOutcome::UnverifiedContinuation { reason, .. } => reason.clone(),
                 SessionRouteOutcome::Unavailable { reason } => reason.clone(),
                 SessionRouteOutcome::BindingMismatch { reason, .. } => reason.clone(),
                 SessionRouteOutcome::Continued { .. } => String::new(),
@@ -540,6 +553,22 @@ pub fn send_message_in_db(db: &Connection, input: SendMessageInput) -> io::Resul
     );
     let message = get_message_in_db(db, &message_id)?
         .ok_or_else(|| io::Error::other("failed to read accepted message"))?;
+    if initial_state == "accepted" {
+        let _ = mcp_events::dispatch_event_in_db(
+            db,
+            "agent.message.received",
+            Some(&input.to_agent),
+            &format!("evt_{message_id}"),
+            serde_json::json!({
+                "message_id": message.message_id,
+                "correlation_id": message.correlation_id,
+                "from_agent": message.from_agent,
+                "to_agent": message.to_agent,
+                "kind": message.kind
+            }),
+            mcp_events::allow_loopback_webhooks(),
+        );
+    }
     Ok(SendOutcome {
         duplicate: false,
         message,
@@ -862,6 +891,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         audit::init(&db).unwrap();
         metrics::init(&db).unwrap();
+        mcp_events::init(&db).unwrap();
         sessions::init(&db).unwrap();
         init(&db).unwrap();
 
@@ -899,7 +929,10 @@ mod tests {
                 message_id: Some("msg-idemp-1".into()),
                 correlation_id: Some("corr-1".into()),
                 session_id: None,
-                observed_external_session_id: None,
+                mcp_transport_session_id: None,
+                event_subscription_id: None,
+                observed_provider_thread_id: None,
+                evidence: None,
                 task_id: None,
                 from_agent: "planner".into(),
                 to_agent: "worker".into(),
@@ -921,7 +954,10 @@ mod tests {
                 message_id: Some("msg-idemp-1".into()),
                 correlation_id: None,
                 session_id: None,
-                observed_external_session_id: None,
+                mcp_transport_session_id: None,
+                event_subscription_id: None,
+                observed_provider_thread_id: None,
+                evidence: None,
                 task_id: None,
                 from_agent: "planner".into(),
                 to_agent: "worker".into(),
@@ -958,7 +994,10 @@ mod tests {
                 message_id: Some("msg-retry-1".into()),
                 correlation_id: None,
                 session_id: None,
-                observed_external_session_id: None,
+                mcp_transport_session_id: None,
+                event_subscription_id: None,
+                observed_provider_thread_id: None,
+                evidence: None,
                 task_id: None,
                 from_agent: "planner".into(),
                 to_agent: "worker".into(),
