@@ -256,12 +256,13 @@ pub fn active(name: &str) -> bool {
 }
 
 pub fn call_device_op(name: &str, op: &str, args: serde_json::Value) -> Result<Vec<u8>, String> {
-    call_device_plugin_op(name, None, op, args)
+    call_device_plugin_op_for(name, None, None, op, args)
 }
 
-pub fn call_device_plugin_op(
+pub fn call_device_plugin_op_for(
     name: &str,
     plugin: Option<&str>,
+    requester: Option<&str>,
     op: &str,
     args: serde_json::Value,
 ) -> Result<Vec<u8>, String> {
@@ -273,6 +274,9 @@ pub fn call_device_plugin_op(
     });
     if let Some(p) = plugin {
         body["plugin"] = serde_json::Value::String(p.to_string());
+    }
+    if let Some(req) = requester {
+        body["requester"] = serde_json::Value::String(req.to_string());
     }
     let req_json = serde_json::to_vec(&body).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();

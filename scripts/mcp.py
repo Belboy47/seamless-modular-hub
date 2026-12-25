@@ -160,6 +160,7 @@ with TemporaryDirectory() as directory:
                 "device_info",
                 "list_plugins",
                 "call_plugin_tool",
+                "read_plugin_artifact",
                 "smh_get_message",
                 "smh_list_inbox",
                 "smh_ack_message",

@@ -505,7 +505,7 @@ fn invoke_device_rpc(
             }
         }
     }
-    match super::pair::call_device_plugin_op(device, plugin, op, args) {
+    match super::pair::call_device_plugin_op_for(device, plugin, Some(&auth.name), op, args) {
         Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
             Ok(reply) if reply.ok => {
                 super::audit::record(&auth.name, op, device, "ok", "");
@@ -723,6 +723,23 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         }
                     },
                     {
+                        "name": "read_plugin_artifact",
+                        "description": "Read a bounded base64 chunk (max 32 KiB raw per call) of a temporary binary artifact staged by an earlier plugin call on an online paired device, bound to the requesting integration, device, and plugin.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "device": { "type": "string", "description": "Paired device ID" },
+                                "plugin": { "type": "string", "description": "Plugin ID that produced the artifact" },
+                                "artifact_id": { "type": "string", "description": "Opaque artifact_id returned by the plugin call" },
+                                "offset": { "type": "integer", "description": "Zero-based byte offset to read from (default 0)" },
+                                "max_bytes": { "type": "integer", "description": "Maximum raw bytes to return in this chunk (1-32768, default 32768)" }
+                            },
+                            "required": ["device", "plugin", "artifact_id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "smh_get_message",
                         "description": "Retrieve a persisted SMH agent message by its opaque message_id.",
                         "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
@@ -872,7 +889,10 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         || !op
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                        || matches!(op, "set_plugin" | "list_plugins" | "plugin_load_errors")
+                        || matches!(
+                            op,
+                            "set_plugin" | "list_plugins" | "plugin_load_errors" | "read_artifact"
+                        )
                     {
                         return err_response(id, -32602, "Invalid or reserved plugin operation");
                     }
@@ -881,6 +901,65 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         return err_response(id, -32602, "Argument 'args' must be a JSON object");
                     }
                     invoke_device_rpc(auth, id, device, Some(plugin), op, op_args)
+                }
+                "read_plugin_artifact" => {
+                    let Some(device) = args.get("device").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: device");
+                    };
+                    let Some(plugin) = args.get("plugin").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: plugin");
+                    };
+                    let Some(artifact_id) = args.get("artifact_id").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: artifact_id");
+                    };
+                    if !super::plugins::is_valid_plugin(plugin) {
+                        return err_response(id, -32602, "Invalid plugin ID");
+                    }
+                    let valid_art = artifact_id.len() == 28
+                        && artifact_id.starts_with("art_")
+                        && artifact_id[4..]
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                    if !valid_art {
+                        return err_response(id, -32602, "Invalid artifact_id");
+                    }
+                    let offset = match args.get("offset") {
+                        None | Some(Value::Null) => 0u64,
+                        Some(v) => match v.as_u64() {
+                            Some(n) => n,
+                            None => {
+                                return err_response(
+                                    id,
+                                    -32602,
+                                    "Argument 'offset' must be a non-negative integer",
+                                )
+                            }
+                        },
+                    };
+                    let max_bytes =
+                        match args.get("max_bytes") {
+                            None | Some(Value::Null) => 32_768u64,
+                            Some(v) => match v.as_u64() {
+                                Some(n) if (1..=32_768).contains(&n) => n,
+                                _ => return err_response(
+                                    id,
+                                    -32602,
+                                    "Argument 'max_bytes' must be an integer between 1 and 32768",
+                                ),
+                            },
+                        };
+                    invoke_device_rpc(
+                        auth,
+                        id,
+                        device,
+                        Some(plugin),
+                        "read_artifact",
+                        json!({
+                            "artifact_id": artifact_id,
+                            "offset": offset,
+                            "max_bytes": max_bytes
+                        }),
+                    )
                 }
                 "smh_get_message" => {
                     let Some(mid) = args.get("message_id").and_then(Value::as_str) else {

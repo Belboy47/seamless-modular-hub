@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+pub mod artifacts;
 pub mod external;
 pub mod files;
 pub mod sysinfo;
@@ -30,6 +31,19 @@ pub trait Plugin {
     fn name(&self) -> &'static str;
     fn operations(&self) -> &'static [&'static str];
     fn invoke(&self, op: &str, args: &Value) -> Result<Value, String>;
+
+    fn supports_artifact_staging(&self) -> bool {
+        false
+    }
+
+    fn invoke_with_staging(
+        &self,
+        op: &str,
+        args: &Value,
+        _staging_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        self.invoke(op, args)
+    }
 
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
@@ -113,6 +127,7 @@ impl RegisteredPlugin {
 pub struct PluginRegistry {
     plugins: Vec<RegisteredPlugin>,
     load_errors: Vec<external::PluginLoadError>,
+    artifacts: artifacts::ArtifactStore,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +136,8 @@ struct RpcRequest {
     op: String,
     #[serde(default)]
     plugin: Option<String>,
+    #[serde(default)]
+    requester: Option<String>,
     #[serde(default)]
     args: Value,
     #[serde(default)]
@@ -142,6 +159,7 @@ impl PluginRegistry {
         Self {
             plugins: Vec::new(),
             load_errors: Vec::new(),
+            artifacts: artifacts::ArtifactStore::new(),
         }
     }
 
@@ -200,6 +218,7 @@ impl PluginRegistry {
     }
 
     pub fn shutdown_all(&mut self) {
+        self.artifacts.clear();
         for entry in &mut self.plugins {
             entry.plugin.shutdown();
         }
@@ -251,7 +270,10 @@ impl PluginRegistry {
                     None => Err("missing required boolean: enabled".to_string()),
                 }
             }
-            op => self.dispatch(req.plugin.as_deref(), op, &args),
+            "read_artifact" => {
+                self.handle_read_artifact(req.plugin.as_deref(), req.requester.as_deref(), &args)
+            }
+            op => self.dispatch(req.plugin.as_deref(), req.requester.as_deref(), op, &args),
         };
         let resp = match outcome {
             Ok(result) => RpcResponse {
@@ -270,71 +292,150 @@ impl PluginRegistry {
         serde_json::to_vec(&resp).unwrap()
     }
 
+    fn handle_read_artifact(
+        &mut self,
+        plugin_filter: Option<&str>,
+        requester: Option<&str>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let Some(target) = plugin_filter else {
+            return Err("read_artifact requires target plugin".to_string());
+        };
+        let Some(owner) = requester.filter(|s| !s.trim().is_empty()) else {
+            return Err("read_artifact requires an authenticated requester".to_string());
+        };
+        let Some(entry) = self.plugins.iter().find(|e| e.plugin.name() == target) else {
+            return Err(format!("unknown plugin: {target}"));
+        };
+        if !entry.local_enabled {
+            return Err(format!(
+                "plugin '{}' is disabled locally on this device",
+                entry.plugin.name()
+            ));
+        }
+        if !entry.hub_enabled {
+            return Err(format!(
+                "plugin '{}' is disabled by hub policy",
+                entry.plugin.name()
+            ));
+        }
+        let Some(artifact_id) = args.get("artifact_id").and_then(Value::as_str) else {
+            return Err("missing required string: artifact_id".to_string());
+        };
+        let offset = match args.get("offset") {
+            None | Some(Value::Null) => 0usize,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "offset must be a non-negative integer".to_string())?,
+        };
+        let max_bytes = match args.get("max_bytes") {
+            None | Some(Value::Null) => artifacts::DEFAULT_ARTIFACT_CHUNK_BYTES,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "max_bytes must be a positive integer".to_string())?,
+        };
+        let chunk = self
+            .artifacts
+            .read_chunk(artifact_id, target, owner, offset, max_bytes)?;
+        serde_json::to_value(chunk).map_err(|_| "failed to serialize artifact chunk".to_string())
+    }
+
+    fn finalize_staged_artifact(
+        &mut self,
+        plugin_name: &str,
+        requester: Option<&str>,
+        staging_dir: Option<&Path>,
+        mut result: Value,
+    ) -> Result<Value, String> {
+        let Some(obj) = result.as_object_mut() else {
+            return Ok(result);
+        };
+        let Some(stage_val) = obj.remove("smh_artifact_stage") else {
+            return Ok(result);
+        };
+        let Some(stage_dir) = staging_dir else {
+            return Err("artifact staging is not enabled for this plugin".to_string());
+        };
+        let Some(owner) = requester.filter(|s| !s.trim().is_empty()) else {
+            return Err("artifact staging requires an authenticated requester".to_string());
+        };
+        let Some(file) = stage_val.get("file").and_then(Value::as_str) else {
+            return Err("smh_artifact_stage requires string field 'file'".to_string());
+        };
+        let mime_type = stage_val
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        let bytes = artifacts::read_staged_file(stage_dir, file)?;
+        let desc = self.artifacts.put(plugin_name, owner, mime_type, bytes)?;
+        let desc_val = serde_json::to_value(desc)
+            .map_err(|_| "failed to serialize artifact descriptor".to_string())?;
+        obj.insert("artifact".to_string(), desc_val);
+        Ok(result)
+    }
+
     fn dispatch(
         &mut self,
         plugin_filter: Option<&str>,
+        requester: Option<&str>,
         op: &str,
         args: &Value,
     ) -> Result<Value, String> {
-        if let Some(target) = plugin_filter {
-            let Some(entry) = self.plugins.iter_mut().find(|e| e.plugin.name() == target) else {
+        let idx = if let Some(target) = plugin_filter {
+            let Some(pos) = self.plugins.iter().position(|e| e.plugin.name() == target) else {
                 return Err(format!("unknown plugin: {target}"));
             };
-            if !entry.plugin.operations().contains(&op) {
+            if !self.plugins[pos].plugin.operations().contains(&op) {
                 return Err(format!(
                     "plugin '{target}' does not support operation '{op}'"
                 ));
             }
-            if !entry.local_enabled {
-                return Err(format!(
-                    "plugin '{}' is disabled locally on this device",
-                    entry.plugin.name()
-                ));
-            }
-            if !entry.hub_enabled {
-                return Err(format!(
-                    "plugin '{}' is disabled by hub policy",
-                    entry.plugin.name()
-                ));
-            }
-            let res = catch_unwind(AssertUnwindSafe(|| entry.plugin.invoke(op, args)));
-            return match res {
-                Ok(inner) => inner,
-                Err(_) => {
-                    let msg = format!("plugin '{}' panicked during '{}'", entry.plugin.name(), op);
-                    entry.isolated_error = Some(msg.clone());
-                    Err(msg)
-                }
+            pos
+        } else {
+            let Some(pos) = self
+                .plugins
+                .iter()
+                .position(|e| e.plugin.operations().contains(&op))
+            else {
+                return Err("unsupported operation".to_string());
             };
+            pos
+        };
+        let plugin_name = self.plugins[idx].plugin.name();
+        if !self.plugins[idx].local_enabled {
+            return Err(format!(
+                "plugin '{plugin_name}' is disabled locally on this device"
+            ));
         }
-        for entry in &mut self.plugins {
-            if entry.plugin.operations().contains(&op) {
-                if !entry.local_enabled {
-                    return Err(format!(
-                        "plugin '{}' is disabled locally on this device",
-                        entry.plugin.name()
-                    ));
-                }
-                if !entry.hub_enabled {
-                    return Err(format!(
-                        "plugin '{}' is disabled by hub policy",
-                        entry.plugin.name()
-                    ));
-                }
-                // Error isolation: a panicking plugin cannot crash the client daemon.
-                let res = catch_unwind(AssertUnwindSafe(|| entry.plugin.invoke(op, args)));
-                return match res {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        let msg =
-                            format!("plugin '{}' panicked during '{}'", entry.plugin.name(), op);
-                        entry.isolated_error = Some(msg.clone());
-                        Err(msg)
-                    }
-                };
+        if !self.plugins[idx].hub_enabled {
+            return Err(format!("plugin '{plugin_name}' is disabled by hub policy"));
+        }
+        let staging_guard = if self.plugins[idx].plugin.supports_artifact_staging() {
+            Some(
+                artifacts::StagingDirGuard::create()
+                    .map_err(|e| format!("failed to create artifact staging dir: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let staging_path = staging_guard.as_ref().map(|g| g.path());
+        // Error isolation: a panicking plugin cannot crash the client daemon.
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.plugins[idx]
+                .plugin
+                .invoke_with_staging(op, args, staging_path)
+        }));
+        let inner = match res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                let msg = format!("plugin '{plugin_name}' panicked during '{op}'");
+                self.plugins[idx].isolated_error = Some(msg.clone());
+                return Err(msg);
             }
-        }
-        Err("unsupported operation".to_string())
+        };
+        self.finalize_staged_artifact(plugin_name, requester, staging_path, inner)
     }
 }
 
@@ -492,5 +593,122 @@ mod tests {
             .unwrap()
             .contains("does not support operation"));
         reg.shutdown_all();
+    }
+
+    struct StagingMockPlugin;
+    impl Plugin for StagingMockPlugin {
+        fn name(&self) -> &'static str {
+            "mock_capture"
+        }
+        fn operations(&self) -> &'static [&'static str] {
+            &["capture"]
+        }
+        fn invoke(&self, _op: &str, _args: &Value) -> Result<Value, String> {
+            Err("requires staging".into())
+        }
+        fn supports_artifact_staging(&self) -> bool {
+            true
+        }
+        fn invoke_with_staging(
+            &self,
+            _op: &str,
+            args: &Value,
+            staging_dir: Option<&Path>,
+        ) -> Result<Value, String> {
+            let dir = staging_dir.ok_or_else(|| "missing staging dir".to_string())?;
+            let size = args.get("size").and_then(Value::as_u64).unwrap_or(16) as usize;
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            fs::write(dir.join("frame.png"), &payload).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "width": 1920,
+                "smh_artifact_stage": {
+                    "file": "frame.png",
+                    "mime_type": "image/png"
+                }
+            }))
+        }
+    }
+
+    #[test]
+    fn registry_stages_and_enforces_artifact_owner_plugin_and_policy() {
+        let mut reg = PluginRegistry::new();
+        reg.register(Box::new(StagingMockPlugin), true);
+        reg.register(Box::new(sysinfo::SysinfoPlugin::new()), true);
+
+        // Anonymous staging (missing requester) must be rejected.
+        let anon_req = serde_json::to_vec(&json!({
+            "id": 40,
+            "plugin": "mock_capture",
+            "op": "capture",
+            "args": {"size": 64}
+        }))
+        .unwrap();
+        let anon_resp: Value = serde_json::from_slice(&reg.handle_request(&anon_req)).unwrap();
+        assert_eq!(anon_resp["ok"], false);
+
+        // Authenticated staging succeeds and replaces smh_artifact_stage with artifact descriptor.
+        let stage_req = serde_json::to_vec(&json!({
+            "id": 41,
+            "plugin": "mock_capture",
+            "requester": "integration_a",
+            "op": "capture",
+            "args": {"size": 64}
+        }))
+        .unwrap();
+        let stage_resp: Value = serde_json::from_slice(&reg.handle_request(&stage_req)).unwrap();
+        assert_eq!(stage_resp["ok"], true, "resp={stage_resp}");
+        assert!(stage_resp["result"].get("smh_artifact_stage").is_none());
+        assert_eq!(stage_resp["result"]["width"], 1920);
+        let art_id = stage_resp["result"]["artifact"]["artifact_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Owner + matching plugin can read chunk.
+        let ok_read = serde_json::to_vec(&json!({
+            "id": 42,
+            "plugin": "mock_capture",
+            "requester": "integration_a",
+            "op": "read_artifact",
+            "args": {"artifact_id": art_id, "offset": 0, "max_bytes": 64}
+        }))
+        .unwrap();
+        let ok_resp: Value = serde_json::from_slice(&reg.handle_request(&ok_read)).unwrap();
+        assert_eq!(ok_resp["ok"], true, "resp={ok_resp}");
+        assert_eq!(ok_resp["result"]["chunk_bytes"], 64);
+        assert_eq!(ok_resp["result"]["eof"], true);
+
+        // Different requester is denied even with the exact artifact_id.
+        let other_owner = serde_json::to_vec(&json!({
+            "id": 43,
+            "plugin": "mock_capture",
+            "requester": "integration_b",
+            "op": "read_artifact",
+            "args": {"artifact_id": art_id, "offset": 0, "max_bytes": 64}
+        }))
+        .unwrap();
+        let other_resp: Value = serde_json::from_slice(&reg.handle_request(&other_owner)).unwrap();
+        assert_eq!(other_resp["ok"], false);
+
+        // Wrong plugin is denied even for the owning requester.
+        let wrong_plugin = serde_json::to_vec(&json!({
+            "id": 44,
+            "plugin": "sysinfo",
+            "requester": "integration_a",
+            "op": "read_artifact",
+            "args": {"artifact_id": art_id, "offset": 0, "max_bytes": 64}
+        }))
+        .unwrap();
+        let wrong_resp: Value = serde_json::from_slice(&reg.handle_request(&wrong_plugin)).unwrap();
+        assert_eq!(wrong_resp["ok"], false);
+
+        // Disabling plugin by hub policy blocks subsequent artifact reads.
+        reg.set_hub_enabled("mock_capture", false).unwrap();
+        let disabled_resp: Value = serde_json::from_slice(&reg.handle_request(&ok_read)).unwrap();
+        assert_eq!(disabled_resp["ok"], false);
+        assert!(disabled_resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("disabled by hub policy"));
     }
 }

@@ -88,6 +88,14 @@ pub fn validate_manifest(m: &ExternalPluginManifestFile) -> Result<(), String> {
 pub trait PluginRuntime: Send {
     fn runtime_kind(&self) -> &'static str;
     fn call(&self, op: &str, args: &Value) -> Result<Value, String>;
+    fn call_with_staging(
+        &self,
+        op: &str,
+        args: &Value,
+        _staging_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        self.call(op, args)
+    }
 }
 
 pub struct StdioJsonRpcRuntime {
@@ -151,7 +159,7 @@ impl StdioJsonRpcRuntime {
         args: &Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        self.call_with_limits(op, args, timeout, MAX_PLUGIN_RESPONSE_BYTES)
+        self.call_with_limits(op, args, timeout, MAX_PLUGIN_RESPONSE_BYTES, None)
     }
 
     fn call_with_limits(
@@ -160,12 +168,18 @@ impl StdioJsonRpcRuntime {
         args: &Value,
         timeout: Duration,
         max_response_bytes: usize,
+        staging_dir: Option<&Path>,
     ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         let program = &self.command[0];
         let mut cmd = Command::new(program);
         for arg in &self.command[1..] {
             cmd.arg(arg);
+        }
+        if let Some(dir) = staging_dir {
+            cmd.env("SMH_ARTIFACT_STAGING_DIR", dir);
+        } else {
+            cmd.env_remove("SMH_ARTIFACT_STAGING_DIR");
         }
         let mut child = cmd
             .current_dir(&self.dir)
@@ -278,6 +292,21 @@ impl PluginRuntime for StdioJsonRpcRuntime {
     fn call(&self, op: &str, args: &Value) -> Result<Value, String> {
         self.call_with_timeout(op, args, plugin_timeout())
     }
+
+    fn call_with_staging(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        self.call_with_limits(
+            op,
+            args,
+            plugin_timeout(),
+            MAX_PLUGIN_RESPONSE_BYTES,
+            staging_dir,
+        )
+    }
 }
 
 pub struct ExternalPlugin {
@@ -367,6 +396,19 @@ impl Plugin for ExternalPlugin {
 
     fn invoke(&self, op: &str, args: &Value) -> Result<Value, String> {
         self.runtime.call(op, args)
+    }
+
+    fn supports_artifact_staging(&self) -> bool {
+        true
+    }
+
+    fn invoke_with_staging(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        self.runtime.call_with_staging(op, args, staging_dir)
     }
 }
 
