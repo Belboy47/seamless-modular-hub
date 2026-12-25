@@ -48,6 +48,8 @@ class WebhookReceiver:
         self.secret_b64 = secret_b64
         self.verifications = []
         self.events = []
+        self.event_status = 200
+        self.event_delay = 0.0
         receiver = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -69,11 +71,15 @@ class WebhookReceiver:
                     self.end_headers()
                     self.wfile.write(resp)
                 else:
+                    if receiver.event_delay > 0:
+                        time.sleep(receiver.event_delay)
                     receiver.events.append((hdrs, payload))
-                    self.send_response(200)
-                    self.send_header("Content-Length", "2")
+                    code = receiver.event_status
+                    body = b"ok" if 200 <= code < 300 else b"err"
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    self.wfile.write(b"ok")
+                    self.wfile.write(body)
 
         self.httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -83,6 +89,15 @@ class WebhookReceiver:
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+def wait_for(predicate, timeout=5.0, desc="condition"):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {desc}")
 
 
 def http_req(port, method, path, body=None, headers=None):
@@ -112,6 +127,7 @@ def run_hub(tmpdir, mode_args, allow_loopback=True):
     env = os.environ.copy()
     env["SMH_ADMIN_USER"] = "admin"
     env["SMH_ADMIN_PASSWORD"] = "test-password-123456"
+    env["SMH_WEBHOOK_RETRY_BASE_MS"] = "100"
     if allow_loopback:
         env["SMH_ALLOW_LOOPBACK_WEBHOOKS"] = "1"
     else:
@@ -155,12 +171,12 @@ def admin_login():
     return {"Cookie": cookie}
 
 
-def create_integration_token(admin_hdrs, name):
+def create_integration_token(admin_hdrs, name, agents=""):
     st, _, body = http_req(
         DASH_PORT,
         "POST",
         "/tokens/create",
-        f"name={name}&devices=*&plugins=*",
+        f"name={name}&devices=*&plugins=*&agents={agents}",
         {**admin_hdrs, "Content-Type": "application/x-www-form-urlencoded"},
     )
     assert st == 200, (st, body)
@@ -200,7 +216,7 @@ def run_suite(label, mode_args):
             # 1. Verify SSRF blocks loopback HTTP when SMH_ALLOW_LOOPBACK_WEBHOOKS is NOT set
             with run_hub(tmpdir, mode_args, allow_loopback=False):
                 admin_hdrs = admin_login()
-                tok = create_integration_token(admin_hdrs, "chatgpt-ssrf-test")
+                tok = create_integration_token(admin_hdrs, "chatgpt-ssrf-test", agents="chatgpt-web")
                 _, sub_err = mcp_call(
                     tok,
                     "events/subscribe",
@@ -215,7 +231,9 @@ def run_suite(label, mode_args):
             # 2. Full MCP Events + Session Semantics + Gemini Web Tasks E2E
             with run_hub(tmpdir, mode_args, allow_loopback=True):
                 admin_hdrs = admin_login()
-                tok = create_integration_token(admin_hdrs, "chatgpt-events-test")
+                tok = create_integration_token(
+                    admin_hdrs, "chatgpt-events-test", agents="chatgpt-web,gemini-web-1"
+                )
 
                 # 2a. Capability advertisement on initialize & server/discover
                 rh, init_res = mcp_call(tok, "initialize", {"protocolVersion": "2025-06-18"}, rpc_id=1)
@@ -227,7 +245,18 @@ def run_suite(label, mode_args):
                 assert "2026-07-28" in disc_res["result"]["supportedVersions"], disc_res
                 assert "events" in disc_res["result"]["capabilities"], disc_res
 
-                # 2b. events/list & tools/list annotations
+                # 2b. events/list cursor pagination & tools/list annotations
+                _, ev_p1 = mcp_call(tok, "events/list", {"limit": 1}, rpc_id=30, session_id=mcp_sid)
+                assert len(ev_p1["result"]["events"]) == 1 and "nextCursor" in ev_p1["result"], ev_p1
+                _, ev_p2 = mcp_call(
+                    tok,
+                    "events/list",
+                    {"limit": 1, "cursor": ev_p1["result"]["nextCursor"]},
+                    rpc_id=31,
+                    session_id=mcp_sid,
+                )
+                assert len(ev_p2["result"]["events"]) == 1 and "nextCursor" not in ev_p2["result"], ev_p2
+
                 _, ev_list = mcp_call(tok, "events/list", {}, rpc_id=3, session_id=mcp_sid)
                 ev_names = [e["name"] for e in ev_list["result"]["events"]]
                 assert "agent.message.received" in ev_names and "task.state.changed" in ev_names
@@ -297,9 +326,12 @@ def run_suite(label, mode_args):
                     admin_hdrs,
                 )
                 assert st == 200, (st, b)
+                wait_for(lambda: len(receiver.events) >= 1, desc="initial webhook delivery")
                 assert len(receiver.events) == 1
                 ev_hdrs, ev_body = receiver.events[0]
                 assert ev_hdrs["x-mcp-subscription-id"] == sub_id
+                # SEP-3415: per-delivery webhook-id MUST NOT equal eventId
+                assert ev_hdrs["webhook-id"] != ev_body["eventId"]
                 assert ev_body["name"] == "agent.message.received"
                 assert ev_body["data"]["message_id"] == "msg-chatgpt-evt-1"
                 # Payload must NOT leak sensitive task body into webhook triage event
@@ -443,6 +475,184 @@ def run_suite(label, mode_args):
                 done_msg = json.loads(done_res["result"]["content"][0]["text"])
                 assert done_msg["state"] == "completed"
                 assert done_msg["result"]["summary"] == "authorized work done"
+
+                # 3. Negative Authorization: Two independent integrations & two distinct agents
+                for aid in ("agent-alpha", "agent-beta"):
+                    st, _, b = http_req(
+                        DASH_PORT,
+                        "POST",
+                        "/api/agents/register",
+                        {"agent_id": aid, "display_name": aid, "adapter_kind": "mock", "status": "online"},
+                        admin_hdrs,
+                    )
+                    assert st == 201, (st, b)
+                tok_alpha = create_integration_token(admin_hdrs, "int-alpha", agents="agent-alpha")
+                tok_beta = create_integration_token(admin_hdrs, "int-beta", agents="agent-beta")
+
+                st, _, b = http_req(
+                    DASH_PORT,
+                    "POST",
+                    "/api/messages/send",
+                    {
+                        "message_id": "msg-beta-secret-1",
+                        "correlation_id": "corr-beta-1",
+                        "from_agent": "planner-1",
+                        "to_agent": "agent-beta",
+                        "payload": {"secret": "ONLY_FOR_BETA"},
+                    },
+                    admin_hdrs,
+                )
+                assert st == 200, (st, b)
+
+                # int-alpha MUST be denied on all 4 tools & events/subscribe for agent-beta
+                for tool_name, tool_args in [
+                    ("smh_list_inbox", {"agent_id": "agent-beta"}),
+                    ("smh_get_message", {"message_id": "msg-beta-secret-1"}),
+                    ("smh_ack_message", {"message_id": "msg-beta-secret-1", "agent_id": "agent-beta"}),
+                    (
+                        "smh_complete_message",
+                        {
+                            "message_id": "msg-beta-secret-1",
+                            "agent_id": "agent-beta",
+                            "result": {"spoof": True},
+                        },
+                    ),
+                ]:
+                    _, deny_res = mcp_call(
+                        tok_alpha,
+                        "tools/call",
+                        {"name": tool_name, "arguments": tool_args},
+                        rpc_id=50,
+                    )
+                    assert deny_res["result"]["isError"] is True, (tool_name, deny_res)
+                    assert "ONLY_FOR_BETA" not in json.dumps(deny_res)
+
+                _, sub_deny = mcp_call(
+                    tok_alpha,
+                    "events/subscribe",
+                    {
+                        "name": "agent.message.received",
+                        "arguments": {"agent_id": "agent-beta"},
+                        "delivery": {"mode": "webhook", "url": cb_url, "secret": whsec},
+                    },
+                    rpc_id=51,
+                )
+                assert "error" in sub_deny and sub_deny["error"]["code"] == -32024, sub_deny
+
+                # int-beta subscribes to agent-beta, then admin narrows int-beta ACL -> delivery blocked!
+                _, sub_beta = mcp_call(
+                    tok_beta,
+                    "events/subscribe",
+                    {
+                        "name": "agent.message.received",
+                        "arguments": {"agent_id": "agent-beta"},
+                        "delivery": {"mode": "webhook", "url": cb_url, "secret": whsec},
+                    },
+                    rpc_id=52,
+                )
+                assert sub_beta["result"]["id"].startswith("sub_")
+                before_events = len(receiver.events)
+                st, _, _ = http_req(
+                    DASH_PORT,
+                    "POST",
+                    "/tokens/acl",
+                    "name=int-beta&devices=*&plugins=*&agents=",
+                    {**admin_hdrs, "Content-Type": "application/x-www-form-urlencoded"},
+                )
+                assert st == 303, st
+                st, _, b = http_req(
+                    DASH_PORT,
+                    "POST",
+                    "/api/messages/send",
+                    {
+                        "message_id": "msg-beta-after-revoke",
+                        "correlation_id": "corr-beta-2",
+                        "from_agent": "planner-1",
+                        "to_agent": "agent-beta",
+                        "payload": {"secret": "AFTER_REVOKE"},
+                    },
+                    admin_hdrs,
+                )
+                assert st == 200, (st, b)
+
+                def revoked_delivery_recorded():
+                    s, _, raw = http_req(DASH_PORT, "GET", "/api/events/deliveries", headers=admin_hdrs)
+                    if s != 200:
+                        return False
+                    ds = json.loads(raw)
+                    return any(
+                        d["event_id"] == "evt_msg-beta-after-revoke" and d["status"] == "unauthorized"
+                        for d in ds
+                    )
+
+                wait_for(revoked_delivery_recorded, desc="delivery-time ACL revocation")
+                assert len(receiver.events) == before_events
+
+                # 4. Crash Recovery & Durable Retry Across Hub Restart
+                st, _, b = http_req(
+                    DASH_PORT,
+                    "POST",
+                    "/api/agents/register",
+                    {"agent_id": "agent-rec", "display_name": "agent-rec", "adapter_kind": "mock", "status": "online"},
+                    admin_hdrs,
+                )
+                assert st == 201, (st, b)
+                tok_rec = create_integration_token(admin_hdrs, "int-rec", agents="agent-rec")
+                _, sub_rec = mcp_call(
+                    tok_rec,
+                    "events/subscribe",
+                    {
+                        "name": "agent.message.received",
+                        "arguments": {"agent_id": "agent-rec"},
+                        "delivery": {"mode": "webhook", "url": cb_url, "secret": whsec},
+                    },
+                    rpc_id=60,
+                )
+                assert sub_rec["result"]["id"].startswith("sub_")
+
+                # Force 503 on receiver so delivery is durably persisted & scheduled for retry
+                receiver.event_status = 503
+                rec_before = len(receiver.events)
+                st, _, b = http_req(
+                    DASH_PORT,
+                    "POST",
+                    "/api/messages/send",
+                    {
+                        "message_id": "msg-crash-rec-1",
+                        "correlation_id": "corr-crash-1",
+                        "from_agent": "planner-1",
+                        "to_agent": "agent-rec",
+                        "payload": {"step": "survive-restart"},
+                    },
+                    admin_hdrs,
+                )
+                assert st == 200, (st, b)
+                wait_for(lambda: len(receiver.events) > rec_before, desc="initial 503 attempt before crash")
+                first_wid = receiver.events[rec_before][0]["webhook-id"]
+
+            # Hub #1 terminated! Now flip receiver to 200 OK and restart Hub #2 on same SQLite DB
+            receiver.event_status = 200
+            with run_hub(tmpdir, mode_args, allow_loopback=True):
+                admin_hdrs2 = admin_login()
+
+                def recovered_delivered():
+                    s, _, raw = http_req(DASH_PORT, "GET", "/api/events/deliveries", headers=admin_hdrs2)
+                    if s != 200:
+                        return False
+                    ds = json.loads(raw)
+                    return any(
+                        d["event_id"] == "evt_msg-crash-rec-1" and d["status"] == "delivered"
+                        for d in ds
+                    )
+
+                wait_for(recovered_delivered, timeout=8.0, desc="crash-recovered delivery after restart")
+                # Confirm retry after restart preserved the exact same webhook-id!
+                matching_wids = [
+                    h["webhook-id"]
+                    for h, p in receiver.events[rec_before:]
+                    if p.get("eventId") == "evt_msg-crash-rec-1"
+                ]
+                assert len(matching_wids) >= 2 and all(w == first_wid for w in matching_wids), matching_wids
 
         print(f"CROSS_PROVIDER_EVENTS_E2E_PASS {label}")
     finally:

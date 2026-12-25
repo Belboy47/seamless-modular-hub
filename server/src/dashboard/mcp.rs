@@ -11,6 +11,9 @@ pub struct IntegrationInfo {
     pub name: String,
     pub allowed_devices: Vec<String>,
     pub allowed_plugins: Vec<String>,
+    /// Explicit agent IDs this integration is authorized to act on behalf of.
+    /// Empty means NO agents are allowed (default-deny). `"*"` explicitly grants all agents.
+    pub allowed_agents: Vec<String>,
 }
 
 impl IntegrationInfo {
@@ -20,6 +23,18 @@ impl IntegrationInfo {
 
     pub fn allows_plugin(&self, plugin: &str) -> bool {
         self.allowed_plugins.is_empty() || self.allowed_plugins.iter().any(|p| p == plugin)
+    }
+
+    /// Default-deny agent authorization: an integration must be explicitly granted
+    /// either the specific `agent_id` or an explicit `"*"` wildcard.
+    pub fn allows_agent(&self, agent_id: &str) -> bool {
+        self.allowed_agents
+            .iter()
+            .any(|a| a == "*" || a == agent_id)
+    }
+
+    pub fn allows_all_agents(&self) -> bool {
+        self.allowed_agents.iter().any(|a| a == "*")
     }
 
     pub fn devices_csv(&self) -> String {
@@ -36,6 +51,10 @@ impl IntegrationInfo {
         } else {
             self.allowed_plugins.join(",")
         }
+    }
+
+    pub fn agents_csv(&self) -> String {
+        self.allowed_agents.join(",")
     }
 }
 
@@ -78,42 +97,113 @@ pub fn parse_plugin_acl(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+pub fn parse_agent_acl(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    if trimmed == "*" {
+        return Some(vec!["*".into()]);
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item == "*" {
+            return Some(vec!["*".into()]);
+        }
+        if !super::agents::valid_agent_id(item) {
+            return None;
+        }
+        if !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+        if out.len() > 64 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 pub fn init(db: &Connection) -> io::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS integrations(name TEXT PRIMARY KEY NOT NULL, token_hash BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS integration_acls(
              name TEXT PRIMARY KEY NOT NULL,
              allowed_devices TEXT NOT NULL DEFAULT '',
-             allowed_plugins TEXT NOT NULL DEFAULT ''
+             allowed_plugins TEXT NOT NULL DEFAULT '',
+             allowed_agents TEXT NOT NULL DEFAULT ''
          )",
     )
-    .map_err(io::Error::other)
+    .map_err(io::Error::other)?;
+    let _ = db.execute(
+        "ALTER TABLE integration_acls ADD COLUMN allowed_agents TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    Ok(())
 }
 
 pub(crate) fn load_acl_in_db(
     db: &Connection,
     name: &str,
-) -> io::Result<(Vec<String>, Vec<String>)> {
+) -> io::Result<(Vec<String>, Vec<String>, Vec<String>)> {
     let mut stmt = db
-        .prepare("SELECT allowed_devices, allowed_plugins FROM integration_acls WHERE name=?1")
+        .prepare(
+            "SELECT allowed_devices, allowed_plugins, allowed_agents FROM integration_acls WHERE name=?1",
+        )
         .map_err(io::Error::other)?;
     let mut rows = stmt.query([name]).map_err(io::Error::other)?;
     if let Some(row) = rows.next().map_err(io::Error::other)? {
         let devs: String = row.get(0).map_err(io::Error::other)?;
         let plugs: String = row.get(1).map_err(io::Error::other)?;
+        let agents: String = row.get(2).map_err(io::Error::other)?;
         Ok((
             parse_device_acl(&devs).unwrap_or_default(),
             parse_plugin_acl(&plugs).unwrap_or_default(),
+            parse_agent_acl(&agents).unwrap_or_default(),
         ))
     } else {
-        Ok((Vec::new(), Vec::new()))
+        Ok((Vec::new(), Vec::new(), Vec::new()))
     }
+}
+
+/// Checks whether `name` still has an active static or non-expired OAuth credential in `db`,
+/// and returns its live `IntegrationInfo` (including current ACLs). Used for delivery-time rechecks.
+pub(crate) fn load_active_integration_in_db(
+    db: &Connection,
+    name: &str,
+) -> io::Result<Option<IntegrationInfo>> {
+    let static_count: usize = db
+        .query_row(
+            "SELECT count(*) FROM integrations WHERE name=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .map_err(io::Error::other)?;
+    let now = super::metrics::now_secs();
+    let oauth_count: usize = db
+        .query_row(
+            "SELECT count(*) FROM oauth_tokens WHERE integration_name=?1 AND expires_at > ?2",
+            params![name, now],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if static_count == 0 && oauth_count == 0 {
+        return Ok(None);
+    }
+    let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(db, name)?;
+    Ok(Some(IntegrationInfo {
+        name: name.to_string(),
+        allowed_devices,
+        allowed_plugins,
+        allowed_agents,
+    }))
 }
 
 pub fn create_token(
     name: &str,
     devices_raw: &str,
     plugins_raw: &str,
+    agents_raw: &str,
 ) -> io::Result<Option<String>> {
     if !crate::valid_id(name) {
         return Ok(None);
@@ -124,6 +214,9 @@ pub fn create_token(
     let Some(plugs) = parse_plugin_acl(plugins_raw) else {
         return Ok(None);
     };
+    let Some(agents) = parse_agent_acl(agents_raw) else {
+        return Ok(None);
+    };
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|_| io::Error::other("random source unavailable"))?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -131,6 +224,7 @@ pub fn create_token(
     let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let devs_csv = devs.join(",");
     let plugs_csv = plugs.join(",");
+    let agents_csv = agents.join(",");
     {
         let db = DB.get().unwrap().lock().unwrap();
         let count: usize = db
@@ -145,21 +239,31 @@ pub fn create_token(
         )
         .map_err(io::Error::other)?;
         db.execute(
-            "INSERT OR REPLACE INTO integration_acls(name, allowed_devices, allowed_plugins) VALUES (?1, ?2, ?3)",
-            params![name, devs_csv, plugs_csv],
+            "INSERT OR REPLACE INTO integration_acls(name, allowed_devices, allowed_plugins, allowed_agents) VALUES (?1, ?2, ?3, ?4)",
+            params![name, devs_csv, plugs_csv, agents_csv],
         )
         .map_err(io::Error::other)?;
     }
     let scope = format!(
-        "devices={} plugins={}",
+        "devices={} plugins={} agents={}",
         if devs.is_empty() { "*" } else { &devs_csv },
-        if plugs.is_empty() { "*" } else { &plugs_csv }
+        if plugs.is_empty() { "*" } else { &plugs_csv },
+        if agents.is_empty() {
+            "none"
+        } else {
+            &agents_csv
+        }
     );
     super::audit::record("admin", "token_create", name, "ok", &scope);
     Ok(Some(token))
 }
 
-pub fn update_acl(name: &str, devices_raw: &str, plugins_raw: &str) -> io::Result<Option<bool>> {
+pub fn update_acl(
+    name: &str,
+    devices_raw: &str,
+    plugins_raw: &str,
+    agents_raw: Option<&str>,
+) -> io::Result<Option<bool>> {
     if !crate::valid_id(name) {
         return Ok(None);
     }
@@ -169,9 +273,16 @@ pub fn update_acl(name: &str, devices_raw: &str, plugins_raw: &str) -> io::Resul
     let Some(plugs) = parse_plugin_acl(plugins_raw) else {
         return Ok(None);
     };
+    let parsed_agents = match agents_raw {
+        Some(raw) => match parse_agent_acl(raw) {
+            Some(a) => Some(a),
+            None => return Ok(None),
+        },
+        None => None,
+    };
     let devs_csv = devs.join(",");
     let plugs_csv = plugs.join(",");
-    let exists = {
+    let (exists, final_agents_csv) = {
         let db = DB.get().unwrap().lock().unwrap();
         let static_count: usize = db
             .query_row(
@@ -188,21 +299,30 @@ pub fn update_acl(name: &str, devices_raw: &str, plugins_raw: &str) -> io::Resul
             )
             .map_err(io::Error::other)?;
         if static_count == 0 && oauth_count == 0 {
-            false
+            (false, String::new())
         } else {
+            let agents_csv = match parsed_agents {
+                Some(a) => a.join(","),
+                None => load_acl_in_db(&db, name)?.2.join(","),
+            };
             db.execute(
-                "INSERT OR REPLACE INTO integration_acls(name, allowed_devices, allowed_plugins) VALUES (?1, ?2, ?3)",
-                params![name, devs_csv, plugs_csv],
+                "INSERT OR REPLACE INTO integration_acls(name, allowed_devices, allowed_plugins, allowed_agents) VALUES (?1, ?2, ?3, ?4)",
+                params![name, devs_csv, plugs_csv, agents_csv],
             )
             .map_err(io::Error::other)?;
-            true
+            (true, agents_csv)
         }
     };
     if exists {
         let scope = format!(
-            "devices={} plugins={}",
+            "devices={} plugins={} agents={}",
             if devs.is_empty() { "*" } else { &devs_csv },
-            if plugs.is_empty() { "*" } else { &plugs_csv }
+            if plugs.is_empty() { "*" } else { &plugs_csv },
+            if final_agents_csv.is_empty() {
+                "none"
+            } else {
+                &final_agents_csv
+            }
         );
         super::audit::record("admin", "token_acl_update", name, "ok", &scope);
     }
@@ -241,11 +361,12 @@ pub fn list_tokens() -> io::Result<Vec<IntegrationInfo>> {
     }
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let (allowed_devices, allowed_plugins) = load_acl_in_db(&db, &name)?;
+        let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(&db, &name)?;
         out.push(IntegrationInfo {
             name,
             allowed_devices,
             allowed_plugins,
+            allowed_agents,
         });
     }
     Ok(out)
@@ -276,11 +397,12 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
         }
     }
     if let Some(name) = matched_name {
-        let (allowed_devices, allowed_plugins) = load_acl_in_db(&db, &name)?;
+        let (allowed_devices, allowed_plugins, allowed_agents) = load_acl_in_db(&db, &name)?;
         Ok(Some(IntegrationInfo {
             name,
             allowed_devices,
             allowed_plugins,
+            allowed_agents,
         }))
     } else {
         Ok(None)
@@ -516,7 +638,10 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                 "serverInfo": { "name": "smh-server", "version": "0.1.0" }
             }),
         ),
-        "events/list" => ok_response(id, super::mcp_events::handle_events_list(auth)),
+        "events/list" => match super::mcp_events::handle_events_list(auth, &req.params) {
+            Ok(res) => ok_response(id, res),
+            Err((code, msg, data)) => err_response_with_data(id, code, &msg, data),
+        },
         "events/subscribe" => match super::mcp_events::handle_events_subscribe(auth, &req.params) {
             Ok(res) => ok_response(id, res),
             Err((code, msg, data)) => err_response_with_data(id, code, &msg, data),
@@ -726,6 +851,27 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     };
                     match res {
                         Ok(Some(msg)) => {
+                            if !auth.allows_agent(&msg.to_agent)
+                                && !auth.allows_agent(&msg.from_agent)
+                            {
+                                super::audit::record(
+                                    &auth.name,
+                                    "smh_get_message",
+                                    mid,
+                                    "denied",
+                                    &format!(
+                                        "agent ACL (to={} from={})",
+                                        msg.to_agent, msg.from_agent
+                                    ),
+                                );
+                                return ok_response(
+                                    id,
+                                    json!({
+                                        "content": [{ "type": "text", "text": format!("integration '{}' is not authorized to access message '{mid}'", auth.name) }],
+                                        "isError": true
+                                    }),
+                                );
+                            }
                             super::audit::record(&auth.name, "smh_get_message", mid, "ok", "");
                             ok_response(
                                 id,
@@ -755,6 +901,22 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
                         return err_response(id, -32602, "Missing required argument: agent_id");
                     };
+                    if !auth.allows_agent(aid) {
+                        super::audit::record(
+                            &auth.name,
+                            "smh_list_inbox",
+                            aid,
+                            "denied",
+                            "agent ACL",
+                        );
+                        return ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("integration '{}' is not authorized to access inbox for agent '{aid}'", auth.name) }],
+                                "isError": true
+                            }),
+                        );
+                    }
                     let limit = args
                         .get("limit")
                         .and_then(Value::as_u64)
@@ -800,6 +962,22 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
                         return err_response(id, -32602, "Missing required argument: agent_id");
                     };
+                    if !auth.allows_agent(aid) {
+                        super::audit::record(
+                            &auth.name,
+                            "smh_ack_message",
+                            mid,
+                            "denied",
+                            &format!("agent ACL ({aid})"),
+                        );
+                        return ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("integration '{}' is not authorized to act as agent '{aid}'", auth.name) }],
+                                "isError": true
+                            }),
+                        );
+                    }
                     let Some(db_lock) = DB.get() else {
                         return err_response(id, -32603, "Database unavailable");
                     };
@@ -834,6 +1012,22 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                     let Some(aid) = args.get("agent_id").and_then(Value::as_str) else {
                         return err_response(id, -32602, "Missing required argument: agent_id");
                     };
+                    if !auth.allows_agent(aid) {
+                        super::audit::record(
+                            &auth.name,
+                            "smh_complete_message",
+                            mid,
+                            "denied",
+                            &format!("agent ACL ({aid})"),
+                        );
+                        return ok_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("integration '{}' is not authorized to act as agent '{aid}'", auth.name) }],
+                                "isError": true
+                            }),
+                        );
+                    }
                     let result = args.get("result").cloned().unwrap_or_else(|| json!({}));
                     let Some(db_lock) = DB.get() else {
                         return err_response(id, -32603, "Database unavailable");
@@ -900,14 +1094,34 @@ mod tests {
         );
         assert_eq!(parse_plugin_acl("unknown_plugin"), None);
 
+        assert_eq!(parse_agent_acl(""), Some(vec![]));
+        assert_eq!(parse_agent_acl("*"), Some(vec!["*".to_string()]));
+        assert_eq!(
+            parse_agent_acl("agent-a, agent-b, agent-a"),
+            Some(vec!["agent-a".to_string(), "agent-b".to_string()])
+        );
+        assert_eq!(parse_agent_acl("bad/agent"), None);
+
         let info = IntegrationInfo {
             name: "bot".into(),
             allowed_devices: vec!["dev-a".into()],
             allowed_plugins: vec!["sysinfo".into()],
+            allowed_agents: vec!["agent-a".into()],
         };
         assert!(info.allows_device("dev-a"));
         assert!(!info.allows_device("dev-b"));
         assert!(info.allows_plugin("sysinfo"));
         assert!(!info.allows_plugin("files"));
+        assert!(info.allows_agent("agent-a"));
+        assert!(!info.allows_agent("agent-b"));
+
+        let default_deny = IntegrationInfo {
+            name: "unscoped".into(),
+            allowed_devices: vec![],
+            allowed_plugins: vec![],
+            allowed_agents: vec![],
+        };
+        assert!(!default_deny.allows_agent("agent-a"));
+        assert!(!default_deny.allows_all_agents());
     }
 }

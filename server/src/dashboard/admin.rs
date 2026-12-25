@@ -226,7 +226,8 @@ impl Admin {
             };
             let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
             let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
-            let Some(token) = super::mcp::create_token(name, devices, plugins)? else {
+            let agents = fields.get("agents").map(|v| v.as_ref()).unwrap_or("");
+            let Some(token) = super::mcp::create_token(name, devices, plugins, agents)? else {
                 return Ok(empty(400));
             };
             let template = include_str!("login.html")
@@ -249,11 +250,14 @@ impl Admin {
             };
             let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
             let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
-            return Ok(match super::mcp::update_acl(name, devices, plugins)? {
-                Some(true) => empty(303),
-                Some(false) => empty(404),
-                None => empty(400),
-            });
+            let agents = fields.get("agents").map(|v| v.as_ref());
+            return Ok(
+                match super::mcp::update_acl(name, devices, plugins, agents)? {
+                    Some(true) => empty(303),
+                    Some(false) => empty(404),
+                    None => empty(400),
+                },
+            );
         }
         if r.url() == "/tokens/revoke" {
             let Some(name) = fields.get("name") else {

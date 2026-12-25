@@ -554,10 +554,11 @@ pub fn send_message_in_db(db: &Connection, input: SendMessageInput) -> io::Resul
     let message = get_message_in_db(db, &message_id)?
         .ok_or_else(|| io::Error::other("failed to read accepted message"))?;
     if initial_state == "accepted" {
-        let _ = mcp_events::dispatch_event_in_db(
+        let _ = mcp_events::enqueue_event_in_db(
             db,
             "agent.message.received",
             Some(&input.to_agent),
+            input.session_id.as_deref(),
             &format!("evt_{message_id}"),
             serde_json::json!({
                 "message_id": message.message_id,
@@ -566,8 +567,8 @@ pub fn send_message_in_db(db: &Connection, input: SendMessageInput) -> io::Resul
                 "to_agent": message.to_agent,
                 "kind": message.kind
             }),
-            mcp_events::allow_loopback_webhooks(),
         );
+        mcp_events::notify_dispatcher();
     }
     Ok(SendOutcome {
         duplicate: false,

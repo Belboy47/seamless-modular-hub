@@ -289,6 +289,25 @@ pub fn handle(r: &mut Request, is_admin_cookie: bool) -> io::Result<(u16, String
                     Err(e) => io_err_to_http(e),
                 });
             }
+            "/api/events/deliveries" => {
+                if !actor.is_admin() {
+                    return Ok(json_err(
+                        403,
+                        "admin access required for /api/events/deliveries",
+                    ));
+                }
+                let limit = query_param(query, "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(50)
+                    .clamp(1, 200);
+                return Ok(match mcp_events::list_deliveries_in_db(&db, limit) {
+                    Ok(list) => (
+                        200,
+                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+                    ),
+                    Err(e) => io_err_to_http(e),
+                });
+            }
             _ => {
                 if let Some(tid) = path.strip_prefix("/api/tasks/") {
                     return Ok(match tasks::get_task_in_db(&db, tid) {

@@ -46,3 +46,14 @@ Note: IBM's REST-based *Agent Communication Protocol* (BeeAI) merged into Linux 
 | **MCP Server + Events** (`mcp.rs`, `mcp_events.rs`) | Explicitly complementary (MCP = tools/events; A2A = agent delegation) | Explicitly complementary (ACP passes `mcpServers[]` to spawned agents) | Keep MCP Streamable HTTP + SEP-3415 Events as SMH's primary tool and event ingress/egress surface. |
 
 **What remains uniquely SMH (not replaced by A2A, ACP, or MCP):** cross-provider bridging (ChatGPT Web MCP Events <-> Gemini Web Tasks <-> local nodes), centralized action-time authorization/ACLs, durable webhook subscription ownership, and hub-level checkpoint reconciliation after crashes.
+
+---
+
+## 6. Verified OpenAI MCP Events Profile vs. Final SEP-3415 Hardening Delta
+
+| Dimension | OpenAI MCP Events Guide (Oct 2, 2026) | SEP-3415 Final (Nov 19, 2026, `io.modelcontextprotocol/events`) | SMH Hardened Behavior |
+| --- | --- | --- | --- |
+| **Error codes** | `-32011..-32015` (e.g., `-32015` `CallbackEndpointError` with `data.reason`) | `-32023` (`NotFound`), `-32024` (`Forbidden`), `-32025` (`ResourceExhausted`), `-32026` (`Unsupported`), `-32027` (`CallbackEndpointError`), `-32020` (`HeaderMismatch`), `-32602` (`InvalidParams`) | Defaults to SEP-3415 (`-32023..-32027`); set `SMH_MCP_EVENTS_PROFILE=openai` for `-32011..-32015` compatibility. |
+| **`webhook-id`** | Uses `event.eventId` | Unique per `(subscription, event)` delivery; MUST NOT be derived from `eventId`; retries MUST keep identical `webhook-id` while recomputing fresh `webhook-timestamp` and `webhook-signature` | Persists unique `msg_<hex>` `delivery_id` per subscription delivery before I/O; reuses identical `webhook-id` across retries with fresh timestamp/HMAC. |
+| **Cursor semantics** | `cursor` / `nextCursor` on `events/list`; `events/subscribe` takes `cursor` and returns `{ id, refreshBefore, cursor, truncated }` | Same pagination & opaque monotonic cursor; `truncated: true` signals skipped history | Implements `cursor`/`nextCursor` pagination on `events/list` and sets `truncated: true` on `events/subscribe` when a supplied cursor is not in retained history. |
+| **Subscription expiration** | `ttlMs` request -> ISO-8601 UTC `refreshBefore`; client renews via `events/subscribe` before `refreshBefore` | Server MUST grant `<= requested ttlMs`; returns `refreshBefore: null` only if `ttlMs: null` was requested and persisted across restarts | Clamps granted TTL to `<= requested ttlMs`; returns `null` only on explicit `ttlMs: null`; deactivates expired subscriptions on enqueue and delivery. |

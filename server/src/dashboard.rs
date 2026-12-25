@@ -69,6 +69,18 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
             &format!("interrupted_tasks={}", recovered.join(",")),
         );
     }
+    let recovered_deliveries = mcp_events::reconcile_on_startup(&db)?;
+    if recovered_deliveries > 0 {
+        metrics::log_event(
+            "warn",
+            "mcp_event_startup_reconcile",
+            None,
+            None,
+            None,
+            None,
+            &format!("requeued_deliveries={recovered_deliveries}"),
+        );
+    }
     {
         let mut q = db
             .prepare("SELECT name FROM devices")
@@ -87,6 +99,7 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
     }
     DB.set(Mutex::new(db))
         .map_err(|_| io::Error::other("already running"))?;
+    mcp_events::start_dispatcher()?;
     let public_bound = if let Some(listen_addr) = public_opts.listen {
         let (public_origin, expected_host) = match public_opts.public_origin.as_deref() {
             Some(raw) => public_mcp::parse_origin_host(raw)?,
@@ -136,8 +149,9 @@ fn page() -> String {
         let name = &info.name;
         let devs = info.devices_csv();
         let plugs = info.plugins_csv();
+        let agents = info.agents_csv();
         token_rows.push_str(&format!(
-            "<tr><td>{name}</td><td><form method=\"post\" action=\"/tokens/acl\" style=\"display:flex;gap:6px;align-items:center\"><input type=\"hidden\" name=\"name\" value=\"{name}\"><input name=\"devices\" value=\"{devs}\" title=\"Allowed devices (* for all)\" style=\"width:130px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><input name=\"plugins\" value=\"{plugs}\" title=\"Allowed plugins (* for all)\" style=\"width:110px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><button>Save ACL</button></form></td><td><form method=\"post\" action=\"/tokens/revoke\"><button name=\"name\" value=\"{name}\">Revoke</button></form></td></tr>"
+            "<tr><td>{name}</td><td><form method=\"post\" action=\"/tokens/acl\" style=\"display:flex;gap:6px;align-items:center\"><input type=\"hidden\" name=\"name\" value=\"{name}\"><input name=\"devices\" value=\"{devs}\" title=\"Allowed devices (* for all)\" style=\"width:110px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><input name=\"plugins\" value=\"{plugs}\" title=\"Allowed plugins (* for all)\" style=\"width:95px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><input name=\"agents\" value=\"{agents}\" title=\"Allowed agents (empty=none, *=all)\" style=\"width:110px;padding:4px 6px;border:1px solid #ccd6e6;border-radius:6px\"><button>Save ACL</button></form></td><td><form method=\"post\" action=\"/tokens/revoke\"><button name=\"name\" value=\"{name}\">Revoke</button></form></td></tr>"
         ));
     }
     if token_rows.is_empty() {

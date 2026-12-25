@@ -850,11 +850,13 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
         }
     }
     if let Some(name) = matched_name {
-        let (allowed_devices, allowed_plugins) = super::mcp::load_acl_in_db(&db, &name)?;
+        let (allowed_devices, allowed_plugins, allowed_agents) =
+            super::mcp::load_acl_in_db(&db, &name)?;
         Ok(Some(IntegrationInfo {
             name,
             allowed_devices,
             allowed_plugins,
+            allowed_agents,
         }))
     } else {
         Ok(None)
