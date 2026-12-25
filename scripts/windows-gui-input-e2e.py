@@ -350,6 +350,7 @@ def run_checks():
                     ("mouse_move", {"target": {"hwnd": 1008, "expected_pid": 4949}, "x": 5, "y": 5}, "elevated"),
                     ("mouse_move", {"target": TARGET_1001, "x": 999, "y": 5}, "outside target window bounds"),
                     ("mouse_scroll", {"target": TARGET_1001, "x": 5, "y": 5, "delta_y": 5000}, "scroll delta"),
+                    ("mouse_scroll", {"target": TARGET_1001, "x": 5, "y": 5, "delta_y": -9223372036854775808}, "scroll delta"),
                     ("key_press", {"target": TARGET_1001, "key": "delete", "modifiers": ["ctrl", "alt"]}, "ctrl+alt+delete"),
                     ("key_press", {"target": TARGET_1001, "key": "l", "modifiers": ["win"]}, "win"),
                     ("type_text", {"target": TARGET_1001, "text": "x" * 300}, "exceeds maximum"),
@@ -398,6 +399,71 @@ def run_checks():
                 )
                 assert r_fail["result"]["isError"] is True, r_fail
                 assert "released_holds=2" in r_fail["result"]["content"][0]["text"], r_fail
+
+            # Phase 5: Missing/malformed native session controls fail closed (never fail open).
+            with client(
+                root / "keys",
+                port,
+                fp,
+                plugins_dir,
+                extra_args=["--enable-plugin", "windows_gui_input"],
+                extra_env={
+                    "SMH_GUI_INPUT_CONSENT": "1",
+                    "SMH_GUI_INPUT_ALLOW_NATIVE": "1",
+                    "SMH_GUI_INPUT_EXPIRES_AT": "not-a-timestamp",
+                },
+            ) as (_, expect):
+                expect("ONLINE office")
+                r_bad_cfg = call_input(
+                    tok_input2,
+                    "mouse_move",
+                    {"target": TARGET_1001, "x": 5, "y": 5},
+                    req_id=41,
+                )
+                assert r_bad_cfg["result"]["isError"] is True, r_bad_cfg
+                assert "invalid local operator session configuration" in r_bad_cfg["result"]["content"][0]["text"].lower(), r_bad_cfg
+
+            # Phase 6: Occluding hit target / moved cursor fail closed before pointer click & scroll.
+            with client(
+                root / "keys",
+                port,
+                fp,
+                plugins_dir,
+                extra_args=["--enable-plugin", "windows_gui_input"],
+                extra_env={
+                    "SMH_GUI_INPUT_CONSENT": "1",
+                    "SMH_MOCK_INPUT_OCCLUDED_BY": "9999,8888",
+                },
+            ) as (_, expect):
+                expect("ONLINE office")
+                for op_name, op_args in [
+                    ("mouse_click", {"target": TARGET_1001, "x": 20, "y": 20}),
+                    ("mouse_scroll", {"target": TARGET_1001, "x": 20, "y": 20, "delta_y": -120}),
+                ]:
+                    r_occ = call_input(tok_input2, op_name, op_args, req_id=42)
+                    assert r_occ["result"]["isError"] is True, (op_name, r_occ)
+                    assert "occluded" in r_occ["result"]["content"][0]["text"].lower(), (op_name, r_occ)
+
+            with client(
+                root / "keys",
+                port,
+                fp,
+                plugins_dir,
+                extra_args=["--enable-plugin", "windows_gui_input"],
+                extra_env={
+                    "SMH_GUI_INPUT_CONSENT": "1",
+                    "SMH_MOCK_INPUT_CURSOR_OVERRIDE": "250,250",
+                },
+            ) as (_, expect):
+                expect("ONLINE office")
+                r_cur = call_input(
+                    tok_input2,
+                    "mouse_click",
+                    {"target": TARGET_1001, "x": 20, "y": 20},
+                    req_id=43,
+                )
+                assert r_cur["result"]["isError"] is True, r_cur
+                assert "actual cursor position" in r_cur["result"]["content"][0]["text"].lower(), r_cur
 
     print("windows-gui-input-e2e: ALL PASS")
 

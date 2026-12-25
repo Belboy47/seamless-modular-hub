@@ -10,10 +10,10 @@ mod win32;
 
 use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
 use policy::{
-    check_blocked_shortcut, parse_key, resolve_target_point, validate_unicode_text,
-    LocalOperatorSession, ModifierKey, MouseButton, TargetWindowSpec, MAX_CLICKS, MAX_DELAY_MS,
-    MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_OP_DURATION_MS,
-    MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
+    check_blocked_shortcut, parse_key, resolve_target_point, validate_scroll_deltas,
+    validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton, TargetWindowSpec,
+    MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS,
+    MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -50,7 +50,8 @@ fn recheck_live(
 ) -> Result<VerifiedTarget, String> {
     check_deadline(started)?;
     let session = session_loader();
-    session.check_authorized_for_target(target)?;
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(target, require_native_session)?;
     backend.verify_session_and_target(target)
 }
 
@@ -69,15 +70,22 @@ fn handle_op(
         "shutdown" => Ok(json!({ "shutdown": true })),
         "session_status" => {
             let session = session_loader();
+            let native_check = session.validate_native_session_controls();
             Ok(json!({
                 "backend": backend.backend_kind(),
                 "native_gated": backend.is_native_gated(),
+                "native_execution_allowed": session.native_execution_allowed,
+                "native_session_valid": native_check.is_ok(),
+                "native_session_error": native_check.err(),
                 "consent_granted": session.consent_granted,
                 "stop_engaged": session.stop_engaged,
                 "stop_file_configured": session.stop_file_path.is_some(),
+                "stop_file_usable": session.stop_file_usable,
                 "expires_at": session.expires_at,
+                "remaining_secs": session.remaining_secs(),
                 "allowed_hwnd": session.allowed_hwnd,
                 "allowed_pid": session.allowed_pid,
+                "config_errors": session.config_errors,
                 "bounds": {
                     "max_text_chars": MAX_TEXT_CHARS,
                     "max_key_repeat": MAX_KEY_REPEAT,
@@ -87,7 +95,8 @@ fn handle_op(
                     "max_op_duration_ms": MAX_OP_DURATION_MS,
                     "max_scroll_delta": MAX_SCROLL_DELTA,
                     "max_events_per_op": MAX_EVENTS_PER_OP,
-                    "max_modifiers": MAX_MODIFIERS
+                    "max_modifiers": MAX_MODIFIERS,
+                    "max_native_session_secs": MAX_NATIVE_SESSION_SECS
                 }
             }))
         }
@@ -171,6 +180,7 @@ fn handle_mouse_click(
         events += 1;
         for _ in 0..clicks {
             recheck_live(session_loader, backend, &target, started)?;
+            backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
             backend.send_mouse_button(button, true)?;
             holds.push(ActiveHold::MouseButton(button));
             events += 1;
@@ -178,6 +188,7 @@ fn handle_mouse_click(
                 thread::sleep(Duration::from_millis(hold_ms));
             }
             recheck_live(session_loader, backend, &target, started)?;
+            backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
             backend.send_mouse_button(button, false)?;
             holds.remove_last(ActiveHold::MouseButton(button));
             events += 1;
@@ -210,19 +221,15 @@ fn handle_mouse_scroll(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let target = parse_target(args)?;
-    let delta_x = args.get("delta_x").and_then(Value::as_i64).unwrap_or(0);
-    let delta_y = args.get("delta_y").and_then(Value::as_i64).unwrap_or(0);
-    if delta_x == 0 && delta_y == 0 {
-        return Err("mouse_scroll requires non-zero delta_x or delta_y".to_string());
-    }
-    if delta_x.abs() > MAX_SCROLL_DELTA as i64 || delta_y.abs() > MAX_SCROLL_DELTA as i64 {
-        return Err(format!("scroll delta must be within +/-{MAX_SCROLL_DELTA}"));
-    }
+    let delta_x_raw = args.get("delta_x").and_then(Value::as_i64).unwrap_or(0);
+    let delta_y_raw = args.get("delta_y").and_then(Value::as_i64).unwrap_or(0);
+    let (delta_x, delta_y) = validate_scroll_deltas(delta_x_raw, delta_y_raw)?;
     let verified = recheck_live(session_loader, backend, &target, started)?;
     let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
     backend.send_mouse_move(abs_x, abs_y)?;
     recheck_live(session_loader, backend, &target, started)?;
-    backend.send_mouse_scroll(delta_x as i32, delta_y as i32)?;
+    backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
+    backend.send_mouse_scroll(delta_x, delta_y)?;
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "mouse_scroll",
@@ -426,6 +433,24 @@ fn main() {
     let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
     let use_mock = env::var("SMH_WINDOWS_GUI_INPUT_MOCK").as_deref() == Ok("1");
     let session_init = LocalOperatorSession::from_env();
+    if !use_mock
+        && session_init.native_execution_allowed
+        && session_init.validate_native_session_controls().is_ok()
+        && matches!(
+            op,
+            "mouse_move" | "mouse_click" | "mouse_scroll" | "key_press" | "type_text"
+        )
+    {
+        // Obvious local operator terminal indication (never logs typed text or args).
+        let _ = writeln!(
+            io::stderr(),
+            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: op={op} pinned_hwnd={} pinned_pid={} remaining_secs={} stop_file={} (create stop file to halt immediately)",
+            session_init.allowed_hwnd.unwrap_or(0),
+            session_init.allowed_pid.unwrap_or(0),
+            session_init.remaining_secs().unwrap_or(0),
+            session_init.stop_file_path.as_deref().unwrap_or("<unset>"),
+        );
+    }
     let mut backend: Box<dyn InputBackend> = if use_mock {
         Box::new(mock::MockInputBackend::from_env())
     } else {
@@ -451,10 +476,13 @@ mod tests {
             consent_granted: true,
             stop_engaged: false,
             stop_file_path: None,
+            stop_file_usable: false,
             expires_at: None,
             allowed_hwnd: None,
             allowed_pid: None,
             native_execution_allowed: false,
+            config_errors: Vec::new(),
+            now_secs: 1_700_000_000,
         }
     }
 
@@ -733,7 +761,316 @@ mod tests {
     fn native_win32_backend_is_gated_by_default() {
         let mut native = win32::RealWindowsInputBackend::new(false);
         assert!(native.is_native_gated());
+        assert!(!native.is_mock());
         assert!(native.send_mouse_move(10, 10).is_err());
         assert!(native.send_key(0x41, true).is_err());
+    }
+
+    #[test]
+    fn rejects_extreme_scroll_deltas_including_i64_min_without_overflow() {
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = consented_session;
+        for extreme in [i64::MIN, i64::MAX, i32::MIN as i64, i32::MAX as i64] {
+            let err_x = handle_op(
+                &mut backend,
+                &sess,
+                "mouse_scroll",
+                &json!({ "target": target_1001(), "x": 10, "y": 10, "delta_x": extreme }),
+            )
+            .unwrap_err();
+            assert!(
+                err_x.contains("scroll delta"),
+                "extreme={extreme} err={err_x}"
+            );
+
+            let err_y = handle_op(
+                &mut backend,
+                &sess,
+                "mouse_scroll",
+                &json!({ "target": target_1001(), "x": 10, "y": 10, "delta_y": extreme }),
+            )
+            .unwrap_err();
+            assert!(
+                err_y.contains("scroll delta"),
+                "extreme={extreme} err={err_y}"
+            );
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_missing_malformed_expired_or_inaccessible_native_session_controls() {
+        let tmp_dir = std::env::temp_dir();
+        let stop_path = tmp_dir.join(format!("smh-unit-stop-{}.flag", std::process::id()));
+        let _ = std::fs::remove_file(&stop_path);
+        let stop_str = stop_path.to_string_lossy().to_string();
+        let now = 1_700_000_000u64;
+        let valid_exp = (now + 300).to_string();
+        let target: TargetWindowSpec = serde_json::from_value(target_1001()).unwrap();
+
+        // 1. Valid native session passes
+        let valid = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&valid_exp),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(valid.validate_native_session_controls().is_ok());
+        assert!(valid.check_authorized_for_target(&target, true).is_ok());
+
+        // 2. Malformed values fail closed even when require_native_session == false
+        for (label, s) in [
+            (
+                "malformed_expires",
+                LocalOperatorSession::from_raw(
+                    Some("1"),
+                    None,
+                    Some(&stop_str),
+                    Some("not-a-number"),
+                    Some("1001"),
+                    Some("4242"),
+                    Some("0"),
+                    now,
+                ),
+            ),
+            (
+                "zero_hwnd",
+                LocalOperatorSession::from_raw(
+                    Some("1"),
+                    None,
+                    Some(&stop_str),
+                    Some(&valid_exp),
+                    Some("0"),
+                    Some("4242"),
+                    Some("0"),
+                    now,
+                ),
+            ),
+            (
+                "malformed_pid",
+                LocalOperatorSession::from_raw(
+                    Some("1"),
+                    None,
+                    Some(&stop_str),
+                    Some(&valid_exp),
+                    Some("1001"),
+                    Some("abc"),
+                    Some("0"),
+                    now,
+                ),
+            ),
+            (
+                "malformed_consent",
+                LocalOperatorSession::from_raw(
+                    Some("yes"),
+                    None,
+                    Some(&stop_str),
+                    Some(&valid_exp),
+                    Some("1001"),
+                    Some("4242"),
+                    Some("0"),
+                    now,
+                ),
+            ),
+            (
+                "stop_file_is_dir",
+                LocalOperatorSession::from_raw(
+                    Some("1"),
+                    None,
+                    Some(&tmp_dir.to_string_lossy()),
+                    Some(&valid_exp),
+                    Some("1001"),
+                    Some("4242"),
+                    Some("1"),
+                    now,
+                ),
+            ),
+            (
+                "stop_file_missing_parent",
+                LocalOperatorSession::from_raw(
+                    Some("1"),
+                    None,
+                    Some("/nonexistent-smh-dir-xyz-999/stop.flag"),
+                    Some(&valid_exp),
+                    Some("1001"),
+                    Some("4242"),
+                    Some("1"),
+                    now,
+                ),
+            ),
+        ] {
+            let err = s.check_authorized_for_target(&target, false).unwrap_err();
+            assert!(
+                err.contains("invalid local operator session configuration"),
+                "{label}: {err}"
+            );
+        }
+
+        // 3. Missing required native controls (missing pin, missing expiry, too-far expiry, missing stop file)
+        let missing_pid = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&valid_exp),
+            Some("1001"),
+            None,
+            Some("1"),
+            now,
+        );
+        assert!(missing_pid
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("BOTH nonzero"));
+
+        let missing_expiry = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(missing_expiry
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("SMH_GUI_INPUT_EXPIRES_AT"));
+
+        let too_far = (now + MAX_NATIVE_SESSION_SECS + 60).to_string();
+        let excessive_expiry = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&too_far),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(excessive_expiry
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("maximum native session horizon"));
+
+        let missing_stop = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            None,
+            Some(&valid_exp),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(missing_stop
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("SMH_GUI_INPUT_STOP_FILE"));
+
+        // 4. Expired session and active stop file both deny immediately
+        let expired = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&now.to_string()),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(expired
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("expired"));
+
+        std::fs::write(&stop_path, b"stop").unwrap();
+        let stopped = LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&valid_exp),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        let _ = std::fs::remove_file(&stop_path);
+        assert!(stopped
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("stopped"));
+    }
+
+    #[test]
+    fn fails_closed_on_occluding_hit_target_moved_cursor_and_changed_geometry() {
+        let sess = consented_session;
+
+        // 1. Occluding window from another HWND/PID under cursor -> denied for click & scroll
+        let mut occluded = MockInputBackend::new(false, None);
+        occluded.occluding_hit_target = Some((9999, 8888));
+        assert!(handle_op(
+            &mut occluded,
+            &sess,
+            "mouse_click",
+            &json!({ "target": target_1001(), "x": 20, "y": 20 }),
+        )
+        .unwrap_err()
+        .contains("occluded"));
+        assert!(handle_op(
+            &mut occluded,
+            &sess,
+            "mouse_scroll",
+            &json!({ "target": target_1001(), "x": 20, "y": 20, "delta_y": 120 }),
+        )
+        .unwrap_err()
+        .contains("occluded"));
+
+        // 2. Permitted child HWND belonging to the same pinned PID -> allowed!
+        let mut child_ok = MockInputBackend::new(false, None);
+        child_ok.occluding_hit_target = Some((10011, 4242));
+        child_ok.permitted_child_hwnd = Some(10011);
+        assert!(handle_op(
+            &mut child_ok,
+            &sess,
+            "mouse_click",
+            &json!({ "target": target_1001(), "x": 20, "y": 20 }),
+        )
+        .is_ok());
+
+        // 3. Cursor moved elsewhere right before click/scroll -> denied
+        let mut moved_cursor = MockInputBackend::new(false, None);
+        moved_cursor.override_cursor_pos = Some((250, 250));
+        assert!(handle_op(
+            &mut moved_cursor,
+            &sess,
+            "mouse_click",
+            &json!({ "target": target_1001(), "x": 20, "y": 20 }),
+        )
+        .unwrap_err()
+        .contains("actual cursor position"));
+        assert!(handle_op(
+            &mut moved_cursor,
+            &sess,
+            "mouse_scroll",
+            &json!({ "target": target_1001(), "x": 20, "y": 20, "delta_y": -120 }),
+        )
+        .unwrap_err()
+        .contains("actual cursor position"));
+
+        // 4. Target window geometry shifts after mouse_move before click/scroll -> denied
+        let mut shifted = MockInputBackend::new(false, None);
+        shifted.shift_bounds_after_move = Some((30, 0));
+        assert!(handle_op(
+            &mut shifted,
+            &sess,
+            "mouse_click",
+            &json!({ "target": { "hwnd": 1001, "expected_pid": 4242 }, "x": 20, "y": 20 }),
+        )
+        .unwrap_err()
+        .contains("geometry changed"));
     }
 }

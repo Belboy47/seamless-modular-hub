@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard per-operation bounds (non-overridable by remote callers).
@@ -18,6 +20,8 @@ pub const MAX_OP_DURATION_MS: u64 = 5_000;
 pub const MAX_SCROLL_DELTA: i32 = 1_200;
 pub const MAX_EVENTS_PER_OP: usize = 512;
 pub const MAX_MODIFIERS: usize = 3;
+/// Maximum allowed future expiry window (seconds) for an operator-supervised native session.
+pub const MAX_NATIVE_SESSION_SECS: u64 = 1_800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RectPx {
@@ -337,52 +341,223 @@ pub fn resolve_target_point(
     Ok((abs_x, abs_y, rel_x, rel_y))
 }
 
+/// Validates signed scroll deltas using safe range checks (never `.abs()`, avoiding `i64::MIN` overflow).
+pub fn validate_scroll_deltas(delta_x: i64, delta_y: i64) -> Result<(i32, i32), String> {
+    if delta_x == 0 && delta_y == 0 {
+        return Err("mouse_scroll requires non-zero delta_x or delta_y".to_string());
+    }
+    let min_delta = -(MAX_SCROLL_DELTA as i64);
+    let max_delta = MAX_SCROLL_DELTA as i64;
+    if !(min_delta..=max_delta).contains(&delta_x) || !(min_delta..=max_delta).contains(&delta_y) {
+        return Err(format!("scroll delta must be within +/-{MAX_SCROLL_DELTA}"));
+    }
+    Ok((delta_x as i32, delta_y as i32))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalOperatorSession {
     pub consent_granted: bool,
     pub stop_engaged: bool,
     pub stop_file_path: Option<String>,
+    pub stop_file_usable: bool,
     pub expires_at: Option<u64>,
     pub allowed_hwnd: Option<u64>,
     pub allowed_pid: Option<u32>,
     pub native_execution_allowed: bool,
+    pub config_errors: Vec<String>,
+    pub now_secs: u64,
+}
+
+fn parse_bool_env(name: &str, raw: Option<&str>, errors: &mut Vec<String>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(_) => {
+            errors.push(format!("malformed {name} (expected '0' or '1')"));
+            false
+        }
+    }
+}
+
+fn parse_nonzero_u64_env(name: &str, raw: Option<&str>, errors: &mut Vec<String>) -> Option<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                errors.push(format!(
+                    "malformed or zero {name} (expected positive integer)"
+                ));
+                None
+            }
+        },
+    }
+}
+
+fn parse_nonzero_u32_env(name: &str, raw: Option<&str>, errors: &mut Vec<String>) -> Option<u32> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                errors.push(format!(
+                    "malformed or zero {name} (expected positive integer)"
+                ));
+                None
+            }
+        },
+    }
+}
+
+fn inspect_stop_file(path_opt: Option<&str>, errors: &mut Vec<String>) -> (bool, bool) {
+    let Some(raw) = path_opt else {
+        return (false, false);
+    };
+    let p = Path::new(raw);
+    if p.file_name().is_none() {
+        errors
+            .push("SMH_GUI_INPUT_STOP_FILE must point to a file path, not a directory".to_string());
+        return (true, false);
+    }
+    match fs::metadata(p) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                errors.push(
+                    "SMH_GUI_INPUT_STOP_FILE points to a directory, not a stop file".to_string(),
+                );
+                (true, false)
+            } else {
+                // Stop file exists -> emergency stop engaged.
+                (true, true)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+            match parent {
+                Some(dir) => match fs::metadata(dir) {
+                    Ok(meta) if meta.is_dir() => match fs::read_dir(dir) {
+                        Ok(_) => (false, true),
+                        Err(re) => {
+                            errors.push(format!(
+                                "SMH_GUI_INPUT_STOP_FILE parent directory is inaccessible: {re}"
+                            ));
+                            (false, false)
+                        }
+                    },
+                    Ok(_) => {
+                        errors.push(
+                            "SMH_GUI_INPUT_STOP_FILE parent path is not a directory".to_string(),
+                        );
+                        (false, false)
+                    }
+                    Err(me) => {
+                        errors.push(format!(
+                            "SMH_GUI_INPUT_STOP_FILE parent directory is missing or inaccessible: {me}"
+                        ));
+                        (false, false)
+                    }
+                },
+                None => {
+                    errors.push(
+                        "SMH_GUI_INPUT_STOP_FILE must include an existing parent directory"
+                            .to_string(),
+                    );
+                    (false, false)
+                }
+            }
+        }
+        Err(e) => {
+            errors.push(format!("SMH_GUI_INPUT_STOP_FILE is inaccessible: {e}"));
+            (true, false)
+        }
+    }
 }
 
 impl LocalOperatorSession {
     /// Reads operator-controlled local environment and stop-switch file.
     /// Remote agents cannot set or override these controls via plugin RPC.
+    /// Any malformed or inaccessible configured control fails closed.
     pub fn from_env() -> Self {
-        let consent_granted = env::var("SMH_GUI_INPUT_CONSENT").as_deref() == Ok("1");
-        let stop_env = env::var("SMH_GUI_INPUT_STOP").as_deref() == Ok("1");
-        let stop_file_path = env::var("SMH_GUI_INPUT_STOP_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let stop_file_present = stop_file_path
-            .as_ref()
-            .map(|p| PathBuf::from(p).exists())
-            .unwrap_or(false);
-        let expires_at = env::var("SMH_GUI_INPUT_EXPIRES_AT")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        let allowed_hwnd = env::var("SMH_GUI_INPUT_ALLOWED_HWND")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        let allowed_pid = env::var("SMH_GUI_INPUT_ALLOWED_PID")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok());
-        let native_execution_allowed = env::var("SMH_GUI_INPUT_ALLOW_NATIVE").as_deref() == Ok("1");
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::from_raw(
+            env::var("SMH_GUI_INPUT_CONSENT").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_STOP").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_STOP_FILE").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_EXPIRES_AT").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_ALLOWED_PID").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_ALLOW_NATIVE").ok().as_deref(),
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw(
+        consent_raw: Option<&str>,
+        stop_raw: Option<&str>,
+        stop_file_raw: Option<&str>,
+        expires_raw: Option<&str>,
+        allowed_hwnd_raw: Option<&str>,
+        allowed_pid_raw: Option<&str>,
+        allow_native_raw: Option<&str>,
+        now_secs: u64,
+    ) -> Self {
+        let mut config_errors = Vec::new();
+        let consent_granted =
+            parse_bool_env("SMH_GUI_INPUT_CONSENT", consent_raw, &mut config_errors);
+        let stop_env = parse_bool_env("SMH_GUI_INPUT_STOP", stop_raw, &mut config_errors);
+        let stop_file_path = stop_file_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let (stop_file_present, stop_file_usable) =
+            inspect_stop_file(stop_file_path.as_deref(), &mut config_errors);
+        let expires_at =
+            parse_nonzero_u64_env("SMH_GUI_INPUT_EXPIRES_AT", expires_raw, &mut config_errors);
+        let allowed_hwnd = parse_nonzero_u64_env(
+            "SMH_GUI_INPUT_ALLOWED_HWND",
+            allowed_hwnd_raw,
+            &mut config_errors,
+        );
+        let allowed_pid = parse_nonzero_u32_env(
+            "SMH_GUI_INPUT_ALLOWED_PID",
+            allowed_pid_raw,
+            &mut config_errors,
+        );
+        let native_execution_allowed = parse_bool_env(
+            "SMH_GUI_INPUT_ALLOW_NATIVE",
+            allow_native_raw,
+            &mut config_errors,
+        );
         Self {
             consent_granted,
             stop_engaged: stop_env || stop_file_present,
             stop_file_path,
+            stop_file_usable,
             expires_at,
             allowed_hwnd,
             allowed_pid,
             native_execution_allowed,
+            config_errors,
+            now_secs,
         }
     }
 
-    pub fn check_authorized_for_target(&self, target: &TargetWindowSpec) -> Result<(), String> {
+    pub fn remaining_secs(&self) -> Option<u64> {
+        self.expires_at.map(|exp| exp.saturating_sub(self.now_secs))
+    }
+
+    /// Validates native session readiness (without checking a specific RPC target).
+    pub fn validate_native_session_controls(&self) -> Result<(), String> {
+        if !self.config_errors.is_empty() {
+            return Err(format!(
+                "invalid local operator session configuration (failing closed): {}",
+                self.config_errors.join("; ")
+            ));
+        }
         if self.stop_engaged {
             return Err("input session stopped by local operator emergency stop".to_string());
         }
@@ -392,12 +567,57 @@ impl LocalOperatorSession {
                     .to_string(),
             );
         }
-        if let Some(exp) = self.expires_at {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if now >= exp {
+        if self.allowed_hwnd.is_none() || self.allowed_pid.is_none() {
+            return Err(
+                "native input requires BOTH nonzero SMH_GUI_INPUT_ALLOWED_HWND and SMH_GUI_INPUT_ALLOWED_PID"
+                    .to_string(),
+            );
+        }
+        let exp = self.expires_at.ok_or_else(|| {
+            "native input requires a finite future SMH_GUI_INPUT_EXPIRES_AT (unix epoch seconds)"
+                .to_string()
+        })?;
+        if self.now_secs >= exp {
+            return Err("local operator input session has expired".to_string());
+        }
+        if exp.saturating_sub(self.now_secs) > MAX_NATIVE_SESSION_SECS {
+            return Err(format!(
+                "SMH_GUI_INPUT_EXPIRES_AT exceeds maximum native session horizon ({MAX_NATIVE_SESSION_SECS} s)"
+            ));
+        }
+        if self.stop_file_path.is_none() || !self.stop_file_usable {
+            return Err(
+                "native input requires a usable local SMH_GUI_INPUT_STOP_FILE path (existing accessible parent directory)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn check_authorized_for_target(
+        &self,
+        target: &TargetWindowSpec,
+        require_native_session: bool,
+    ) -> Result<(), String> {
+        if !self.config_errors.is_empty() {
+            return Err(format!(
+                "invalid local operator session configuration (failing closed): {}",
+                self.config_errors.join("; ")
+            ));
+        }
+        if self.stop_engaged {
+            return Err("input session stopped by local operator emergency stop".to_string());
+        }
+        if !self.consent_granted {
+            return Err(
+                "local operator consent is not active (set SMH_GUI_INPUT_CONSENT=1 on local device)"
+                    .to_string(),
+            );
+        }
+        if require_native_session {
+            self.validate_native_session_controls()?;
+        } else if let Some(exp) = self.expires_at {
+            if self.now_secs >= exp {
                 return Err("local operator input session has expired".to_string());
             }
         }

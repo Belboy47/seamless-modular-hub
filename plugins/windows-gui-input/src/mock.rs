@@ -35,6 +35,25 @@ pub struct MockInputBackend {
     pub fail_after_events: Option<usize>,
     pub events: Vec<MockEvent>,
     pub injected_down_events: usize,
+    pub cursor_pos: Option<(i32, i32)>,
+    pub override_cursor_pos: Option<(i32, i32)>,
+    pub occluding_hit_target: Option<(u64, u32)>,
+    pub permitted_child_hwnd: Option<u64>,
+    pub shift_bounds_after_move: Option<(i32, i32)>,
+}
+
+fn parse_pair_i32(raw: &str) -> Option<(i32, i32)> {
+    let mut parts = raw.split(',');
+    let a = parts.next()?.trim().parse::<i32>().ok()?;
+    let b = parts.next()?.trim().parse::<i32>().ok()?;
+    Some((a, b))
+}
+
+fn parse_hwnd_pid(raw: &str) -> Option<(u64, u32)> {
+    let mut parts = raw.split(',');
+    let a = parts.next()?.trim().parse::<u64>().ok()?;
+    let b = parts.next()?.trim().parse::<u32>().ok()?;
+    Some((a, b))
 }
 
 impl MockInputBackend {
@@ -43,7 +62,20 @@ impl MockInputBackend {
         let fail_after_events = env::var("SMH_MOCK_INPUT_FAIL_AFTER_EVENTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
-        Self::new(locked_desktop, fail_after_events)
+        let mut backend = Self::new(locked_desktop, fail_after_events);
+        backend.override_cursor_pos = env::var("SMH_MOCK_INPUT_CURSOR_OVERRIDE")
+            .ok()
+            .and_then(|v| parse_pair_i32(&v));
+        backend.occluding_hit_target = env::var("SMH_MOCK_INPUT_OCCLUDED_BY")
+            .ok()
+            .and_then(|v| parse_hwnd_pid(&v));
+        backend.permitted_child_hwnd = env::var("SMH_MOCK_INPUT_PERMITTED_CHILD_HWND")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        backend.shift_bounds_after_move = env::var("SMH_MOCK_INPUT_SHIFT_BOUNDS_AFTER_MOVE")
+            .ok()
+            .and_then(|v| parse_pair_i32(&v));
+        backend
     }
 
     pub fn new(locked_desktop: bool, fail_after_events: Option<usize>) -> Self {
@@ -139,6 +171,11 @@ impl MockInputBackend {
             fail_after_events,
             events: Vec::new(),
             injected_down_events: 0,
+            cursor_pos: None,
+            override_cursor_pos: None,
+            occluding_hit_target: None,
+            permitted_child_hwnd: None,
+            shift_bounds_after_move: None,
         }
     }
 
@@ -162,6 +199,10 @@ impl MockInputBackend {
 impl InputBackend for MockInputBackend {
     fn backend_kind(&self) -> &'static str {
         "mock_synthetic"
+    }
+
+    fn is_mock(&self) -> bool {
+        true
     }
 
     fn is_native_gated(&self) -> bool {
@@ -255,9 +296,62 @@ impl InputBackend for MockInputBackend {
         })
     }
 
+    fn verify_pointer_recipient(
+        &self,
+        target: &TargetWindowSpec,
+        expected_abs_x: i32,
+        expected_abs_y: i32,
+        expected_bounds: &RectPx,
+    ) -> Result<(), String> {
+        let fresh = self.verify_session_and_target(target)?;
+        if fresh.bounds_px != *expected_bounds {
+            return Err(format!(
+                "target window hwnd {} geometry changed before pointer dispatch (failing closed)",
+                target.hwnd
+            ));
+        }
+        let (cx, cy) = self
+            .override_cursor_pos
+            .or(self.cursor_pos)
+            .ok_or_else(|| "actual cursor position is unknown (failing closed)".to_string())?;
+        if cx.abs_diff(expected_abs_x) > 1 || cy.abs_diff(expected_abs_y) > 1 {
+            return Err(format!(
+                "actual cursor position ({cx}, {cy}) does not match expected target point ({expected_abs_x}, {expected_abs_y})"
+            ));
+        }
+        crate::policy::resolve_target_point(&fresh.bounds_px, "screen_physical", cx, cy).map_err(
+            |_| {
+                "actual cursor position is outside fresh target window bounds (failing closed)"
+                    .to_string()
+            },
+        )?;
+        if let Some((hit_hwnd, hit_pid)) = self.occluding_hit_target {
+            let belongs = (hit_hwnd == target.hwnd || self.permitted_child_hwnd == Some(hit_hwnd))
+                && hit_pid == target.expected_pid;
+            if !belongs {
+                return Err(format!(
+                    "pointer hit target (hwnd={hit_hwnd}, pid={hit_pid}) does not belong to pinned window hwnd {} or a permitted child (occluded or redirected)",
+                    target.hwnd
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn send_mouse_move(&mut self, abs_x: i32, abs_y: i32) -> Result<(), String> {
         self.check_fault(false)?;
+        self.cursor_pos = Some((abs_x, abs_y));
         self.events.push(MockEvent::MouseMove(abs_x, abs_y));
+        if let Some((dx, dy)) = self.shift_bounds_after_move.take() {
+            if let Some(w) = self
+                .windows
+                .iter_mut()
+                .find(|w| w.is_foreground && !w.is_elevated)
+            {
+                w.bounds_px.x = w.bounds_px.x.saturating_add(dx);
+                w.bounds_px.y = w.bounds_px.y.saturating_add(dy);
+            }
+        }
         Ok(())
     }
 

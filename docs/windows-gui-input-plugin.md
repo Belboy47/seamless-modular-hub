@@ -9,21 +9,24 @@ It is strictly separated from `windows_gui_read`: enabling or granting `windows_
 Remote agents cannot silently enable `windows_gui_input` or expand its scope. Every mutating operation requires all four independent gates to be explicitly satisfied, and authorization is rechecked on every operation (and mid-operation before each injected step):
 
 1. **Local device opt-in (client CLI):** `plugin.json` ships with `"default_enabled": false`. The local operator must explicitly launch `smh-client` with `--enable-plugin windows_gui_input`.
-2. **Local operator session consent & visible stop control (host environment):**
+2. **Local operator session consent & visible stop control (host environment, fail-closed):**
+   - Any malformed, zero, expired, or inaccessible configured control (`SMH_GUI_INPUT_CONSENT`, `SMH_GUI_INPUT_STOP`, `SMH_GUI_INPUT_STOP_FILE`, `SMH_GUI_INPUT_EXPIRES_AT`, `SMH_GUI_INPUT_ALLOWED_HWND`, `SMH_GUI_INPUT_ALLOWED_PID`, `SMH_GUI_INPUT_ALLOW_NATIVE`) fails closed immediately rather than being ignored.
    - `SMH_GUI_INPUT_CONSENT=1` must be set locally by the operator to authorize an active input session.
    - `SMH_GUI_INPUT_STOP=1` immediately halts all mutating operations.
-   - `SMH_GUI_INPUT_STOP_FILE=<path>`: if set and the file exists on disk, every operation (and every mid-operation step) fails closed immediately. Creating or touching the stop file provides a local kill switch without restarting `smh-client`.
-   - `SMH_GUI_INPUT_EXPIRES_AT=<unix_epoch_seconds>`: optional hard session expiration timestamp checked before each operation and mid-operation step.
-   - `SMH_GUI_INPUT_ALLOWED_HWND=<hwnd>` and `SMH_GUI_INPUT_ALLOWED_PID=<pid>`: optional local pinning so only a single operator-chosen window handle and/or process ID can receive input.
+   - `SMH_GUI_INPUT_STOP_FILE=<path>`: must point to a file inside an existing, accessible parent directory (not a directory itself). If the file exists on disk, every operation (and every mid-operation step) fails closed immediately without restarting `smh-client`.
+   - `SMH_GUI_INPUT_EXPIRES_AT=<unix_epoch_seconds>`: finite future session expiration timestamp checked before each operation and mid-operation step.
+   - `SMH_GUI_INPUT_ALLOWED_HWND=<hwnd>` and `SMH_GUI_INPUT_ALLOWED_PID=<pid>`: local window/process pinning.
+   - **Mandatory native session controls:** For native execution (`SMH_GUI_INPUT_ALLOW_NATIVE=1` or real Windows backend), ALL of the following are strictly required: `SMH_GUI_INPUT_CONSENT=1`, **BOTH** nonzero `SMH_GUI_INPUT_ALLOWED_HWND` and nonzero `SMH_GUI_INPUT_ALLOWED_PID`, a short finite future `SMH_GUI_INPUT_EXPIRES_AT` (at most `1800` seconds / 30 minutes ahead), and a usable `SMH_GUI_INPUT_STOP_FILE` path. Active native operations emit a visible non-sensitive session banner to local `stderr` (`[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: ...`) showing the pinned target, remaining TTL, and stop-file path. Remote callers cannot enable, modify, or extend any of these controls.
 3. **Hub plugin policy:** `server/src/dashboard/plugins.rs::requires_explicit_opt_in` matches all `windows_gui_*` plugins. Hub policy defaults to **disabled** (`false`) and must be explicitly toggled on via `/plugins/toggle`.
 4. **Explicit integration ACL (no wildcard bypass):** The calling integration must explicitly list **both** the target `device_id` (in `allowed_devices`) **and** `windows_gui_input` (in `allowed_plugins`). Legacy empty `allowed_devices` or `allowed_plugins` wildcards are rejected for `windows_gui_*` plugins.
 
 ## Native Win32 `SendInput` Target-Fencing Limitation (Gated Off by Default)
 
-Win32 `SendInput` injects events into the shared interactive desktop input queue rather than into a kernel-isolated per-window channel. Even though the plugin verifies foreground identity (`GetForegroundWindow == hwnd`, `GetWindowThreadProcessId == expected_pid`, visibility, non-minimized, enabled, non-elevated/UIPI, and optional title/class/bounds) before every operation and before every multi-step event, a microsecond focus race (e.g., an OS toast, UAC prompt, or another app stealing focus between `GetForegroundWindow` and `SendInput`) cannot be eliminated purely in user-mode Win32.
+Win32 `SendInput` injects events into the shared interactive desktop input queue rather than into a kernel-isolated per-window channel. Even though the plugin verifies foreground identity (`GetForegroundWindow == hwnd`, `GetWindowThreadProcessId == expected_pid`, visibility, non-minimized, enabled, non-elevated/UIPI, optional title/class/bounds) AND—immediately before every pointer click/scroll step—verifies fresh window geometry, actual cursor position (`GetCursorPos`), and hit target (`WindowFromPoint` / `GetAncestor(GA_ROOT)` + PID belonging to the pinned window or a permitted child), a microsecond focus or z-order race between verification and kernel dispatch cannot be eliminated purely in user-mode Win32.
 
-Because strict kernel-level target confinement cannot be guaranteed with `SendInput`:
-- **Actual native `SendInput` execution is gated OFF by default.** Calling mutating operations against the native Windows backend returns an explicit `native input execution is gated off by default` error unless the local operator also sets `SMH_GUI_INPUT_ALLOW_NATIVE=1`.
+Because atomic kernel-level target confinement cannot be guaranteed with `SendInput`:
+- **Actual native `SendInput` execution remains gated OFF by default.** Calling mutating operations against the native Windows backend returns an explicit `native Win32 SendInput execution is gated off by default` error unless the local operator explicitly sets `SMH_GUI_INPUT_ALLOW_NATIVE=1` along with all mandatory native session controls.
+- Intended first live use is strictly restricted to an operator-supervised, isolated, non-elevated benign window.
 - Synthetic testing uses `SMH_WINDOWS_GUI_INPUT_MOCK=1`, which never calls Win32 `SendInput`.
 - The plugin never attempts to bypass UIPI, secure/locked desktops (`OpenInputDesktop` fails closed), elevated windows (`TokenElevation` fails closed), or OS session protections.
 

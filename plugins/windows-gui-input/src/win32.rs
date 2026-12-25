@@ -29,6 +29,10 @@ impl InputBackend for RealWindowsInputBackend {
         "unsupported_non_windows"
     }
 
+    fn is_mock(&self) -> bool {
+        false
+    }
+
     fn is_native_gated(&self) -> bool {
         !self.native_execution_allowed
     }
@@ -37,6 +41,16 @@ impl InputBackend for RealWindowsInputBackend {
         &self,
         _target: &TargetWindowSpec,
     ) -> Result<VerifiedTarget, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn verify_pointer_recipient(
+        &self,
+        _target: &TargetWindowSpec,
+        _expected_abs_x: i32,
+        _expected_abs_y: i32,
+        _expected_bounds: &RectPx,
+    ) -> Result<(), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 
@@ -107,8 +121,16 @@ mod win_impl {
     const SM_YVIRTUALSCREEN: i32 = 77;
     const SM_CXVIRTUALSCREEN: i32 = 78;
     const SM_CYVIRTUALSCREEN: i32 = 79;
+    const GA_ROOT: UINT = 2;
 
     const NATIVE_GATE_MSG: &str = "native Win32 SendInput execution is gated off by default (Win32 SendInput targets the shared desktop input queue and cannot prevent microsecond focus-change races; set SMH_GUI_INPUT_ALLOW_NATIVE=1 locally only for operator-supervised benign-window staging)";
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct POINT {
+        x: LONG,
+        y: LONG,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -182,6 +204,9 @@ mod win_impl {
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn WindowFromPoint(point: POINT) -> HWND;
+        fn GetAncestor(hwnd: HWND, ga_flags: UINT) -> HWND;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SendInput(c_inputs: UINT, p_inputs: *const INPUT, cb_size: i32) -> UINT;
     }
@@ -295,6 +320,10 @@ mod win_impl {
     impl InputBackend for RealWindowsInputBackend {
         fn backend_kind(&self) -> &'static str {
             "windows_win32_sendinput"
+        }
+
+        fn is_mock(&self) -> bool {
+            false
         }
 
         fn is_native_gated(&self) -> bool {
@@ -433,6 +462,71 @@ mod win_impl {
                     bounds_px,
                 })
             }
+        }
+
+        fn verify_pointer_recipient(
+            &self,
+            target: &TargetWindowSpec,
+            expected_abs_x: i32,
+            expected_abs_y: i32,
+            expected_bounds: &RectPx,
+        ) -> Result<(), String> {
+            let fresh = self.verify_session_and_target(target)?;
+            if fresh.bounds_px != *expected_bounds {
+                return Err(format!(
+                    "target window hwnd {} geometry changed before pointer dispatch (failing closed)",
+                    target.hwnd
+                ));
+            }
+            unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt) == 0 {
+                    return Err(
+                        "GetCursorPos failed before pointer dispatch (failing closed)".to_string(),
+                    );
+                }
+                if pt.x.abs_diff(expected_abs_x) > 1 || pt.y.abs_diff(expected_abs_y) > 1 {
+                    return Err(format!(
+                        "actual cursor position ({}, {}) does not match expected target point ({expected_abs_x}, {expected_abs_y})",
+                        pt.x, pt.y
+                    ));
+                }
+                crate::policy::resolve_target_point(
+                    &fresh.bounds_px,
+                    "screen_physical",
+                    pt.x,
+                    pt.y,
+                )
+                .map_err(|_| {
+                    "actual cursor position is outside fresh target window bounds (failing closed)"
+                        .to_string()
+                })?;
+
+                let hit = WindowFromPoint(pt);
+                if hit.is_null() {
+                    return Err(
+                        "WindowFromPoint returned null at cursor position (failing closed)"
+                            .to_string(),
+                    );
+                }
+                let mut hit_pid: DWORD = 0;
+                GetWindowThreadProcessId(hit, &mut hit_pid);
+                if hit_pid == 0 || hit_pid != target.expected_pid {
+                    return Err(format!(
+                        "pointer hit target belongs to unexpected pid {hit_pid} (expected {}; occluded or redirected)",
+                        target.expected_pid
+                    ));
+                }
+                let target_hwnd = target.hwnd as usize as HWND;
+                let root = GetAncestor(hit, GA_ROOT);
+                if hit != target_hwnd && root != target_hwnd {
+                    return Err(format!(
+                        "pointer hit target does not belong to pinned window hwnd {} or a permitted child (occluded or redirected)",
+                        target.hwnd
+                    ));
+                }
+            }
+            Ok(())
         }
 
         fn send_mouse_move(&mut self, abs_x: i32, abs_y: i32) -> Result<(), String> {

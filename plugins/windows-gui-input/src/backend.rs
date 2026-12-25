@@ -65,11 +65,22 @@ impl HoldTracker {
 
 pub trait InputBackend {
     fn backend_kind(&self) -> &'static str;
+    fn is_mock(&self) -> bool;
     fn is_native_gated(&self) -> bool;
     fn verify_session_and_target(
         &self,
         target: &TargetWindowSpec,
     ) -> Result<VerifiedTarget, String>;
+    /// Immediately before pointer click/scroll dispatch, verifies fresh target geometry,
+    /// actual cursor position, and that the hit window under the cursor belongs to the
+    /// pinned target window (or a permitted child of the same process).
+    fn verify_pointer_recipient(
+        &self,
+        target: &TargetWindowSpec,
+        expected_abs_x: i32,
+        expected_abs_y: i32,
+        expected_bounds: &RectPx,
+    ) -> Result<(), String>;
     fn send_mouse_move(&mut self, abs_x: i32, abs_y: i32) -> Result<(), String>;
     fn send_mouse_button(&mut self, button: MouseButton, down: bool) -> Result<(), String>;
     fn send_mouse_scroll(&mut self, delta_x: i32, delta_y: i32) -> Result<(), String>;
