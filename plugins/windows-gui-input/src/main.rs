@@ -1,0 +1,739 @@
+//! SMH external stdio JSON-RPC plugin: `windows_gui_input`
+//!
+//! Default-disabled, operator-consented interactive mouse/keyboard input plugin.
+//! Strictly separated from `windows_gui_read`. Never logs typed text.
+
+mod backend;
+mod mock;
+mod policy;
+mod win32;
+
+use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
+use policy::{
+    check_blocked_shortcut, parse_key, resolve_target_point, validate_unicode_text,
+    LocalOperatorSession, ModifierKey, MouseButton, TargetWindowSpec, MAX_CLICKS, MAX_DELAY_MS,
+    MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_OP_DURATION_MS,
+    MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
+};
+use serde_json::{json, Value};
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn parse_target(args: &Value) -> Result<TargetWindowSpec, String> {
+    let target_val = args
+        .get("target")
+        .ok_or_else(|| "missing required 'target' object (hwnd + expected_pid)".to_string())?;
+    let spec: TargetWindowSpec = serde_json::from_value(target_val.clone())
+        .map_err(|e| format!("invalid 'target' object: {e}"))?;
+    if spec.hwnd == 0 || spec.expected_pid == 0 {
+        return Err("target.hwnd and target.expected_pid must be non-zero".to_string());
+    }
+    Ok(spec)
+}
+
+fn check_deadline(started: Instant) -> Result<(), String> {
+    if started.elapsed() > Duration::from_millis(MAX_OP_DURATION_MS) {
+        return Err(format!(
+            "input operation exceeded maximum duration ({MAX_OP_DURATION_MS} ms)"
+        ));
+    }
+    Ok(())
+}
+
+fn recheck_live(
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    backend: &dyn InputBackend,
+    target: &TargetWindowSpec,
+    started: Instant,
+) -> Result<VerifiedTarget, String> {
+    check_deadline(started)?;
+    let session = session_loader();
+    session.check_authorized_for_target(target)?;
+    backend.verify_session_and_target(target)
+}
+
+fn handle_op(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    op: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match op {
+        "init" => Ok(json!({ "initialized": true, "backend": backend.backend_kind() })),
+        "health" => Ok(json!({
+            "status": "healthy",
+            "detail": format!("windows_gui_input ready (backend={}, native_gated={})", backend.backend_kind(), backend.is_native_gated())
+        })),
+        "shutdown" => Ok(json!({ "shutdown": true })),
+        "session_status" => {
+            let session = session_loader();
+            Ok(json!({
+                "backend": backend.backend_kind(),
+                "native_gated": backend.is_native_gated(),
+                "consent_granted": session.consent_granted,
+                "stop_engaged": session.stop_engaged,
+                "stop_file_configured": session.stop_file_path.is_some(),
+                "expires_at": session.expires_at,
+                "allowed_hwnd": session.allowed_hwnd,
+                "allowed_pid": session.allowed_pid,
+                "bounds": {
+                    "max_text_chars": MAX_TEXT_CHARS,
+                    "max_key_repeat": MAX_KEY_REPEAT,
+                    "max_clicks": MAX_CLICKS,
+                    "max_hold_ms": MAX_HOLD_MS,
+                    "max_delay_ms": MAX_DELAY_MS,
+                    "max_op_duration_ms": MAX_OP_DURATION_MS,
+                    "max_scroll_delta": MAX_SCROLL_DELTA,
+                    "max_events_per_op": MAX_EVENTS_PER_OP,
+                    "max_modifiers": MAX_MODIFIERS
+                }
+            }))
+        }
+        "mouse_move" => handle_mouse_move(backend, session_loader, args),
+        "mouse_click" => handle_mouse_click(backend, session_loader, args),
+        "mouse_scroll" => handle_mouse_scroll(backend, session_loader, args),
+        "key_press" => handle_key_press(backend, session_loader, args),
+        "type_text" => handle_type_text(backend, session_loader, args),
+        other => Err(format!("unsupported operation: {other}")),
+    }
+}
+
+fn parse_point_args(
+    args: &Value,
+    verified: &VerifiedTarget,
+) -> Result<(i32, i32, i32, i32), String> {
+    let mode = args
+        .get("coordinate_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("window_relative");
+    let x = args
+        .get("x")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid integer 'x'".to_string())?;
+    let y = args
+        .get("y")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid integer 'y'".to_string())?;
+    resolve_target_point(&verified.bounds_px, mode, x, y)
+}
+
+fn handle_mouse_move(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_target(args)?;
+    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+    backend.send_mouse_move(abs_x, abs_y)?;
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "mouse_move",
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "coordinate_space": "physical_pixels",
+        "screen_px": { "x": abs_x, "y": abs_y },
+        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "events_dispatched": 1
+    }))
+}
+
+fn handle_mouse_click(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_target(args)?;
+    let button = MouseButton::parse(args.get("button").and_then(Value::as_str).unwrap_or("left"))?;
+    let clicks_raw = args.get("clicks").and_then(Value::as_u64).unwrap_or(1);
+    if clicks_raw == 0 || clicks_raw > MAX_CLICKS as u64 {
+        return Err(format!("clicks must be between 1 and {MAX_CLICKS}"));
+    }
+    let clicks = clicks_raw as u32;
+    let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
+    if hold_ms > MAX_HOLD_MS {
+        return Err(format!("hold_ms must be <= {MAX_HOLD_MS}"));
+    }
+
+    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+
+    let mut holds = HoldTracker::new();
+    let mut events = 0usize;
+    let run_res: Result<(), String> = (|| {
+        backend.send_mouse_move(abs_x, abs_y)?;
+        events += 1;
+        for _ in 0..clicks {
+            recheck_live(session_loader, backend, &target, started)?;
+            backend.send_mouse_button(button, true)?;
+            holds.push(ActiveHold::MouseButton(button));
+            events += 1;
+            if hold_ms > 0 {
+                thread::sleep(Duration::from_millis(hold_ms));
+            }
+            recheck_live(session_loader, backend, &target, started)?;
+            backend.send_mouse_button(button, false)?;
+            holds.remove_last(ActiveHold::MouseButton(button));
+            events += 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = run_res {
+        let released = holds.release_all(backend);
+        return Err(format!("{err} (released_holds={released})"));
+    }
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "mouse_click",
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "coordinate_space": "physical_pixels",
+        "screen_px": { "x": abs_x, "y": abs_y },
+        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "clicks": clicks,
+        "events_dispatched": events
+    }))
+}
+
+fn handle_mouse_scroll(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_target(args)?;
+    let delta_x = args.get("delta_x").and_then(Value::as_i64).unwrap_or(0);
+    let delta_y = args.get("delta_y").and_then(Value::as_i64).unwrap_or(0);
+    if delta_x == 0 && delta_y == 0 {
+        return Err("mouse_scroll requires non-zero delta_x or delta_y".to_string());
+    }
+    if delta_x.abs() > MAX_SCROLL_DELTA as i64 || delta_y.abs() > MAX_SCROLL_DELTA as i64 {
+        return Err(format!("scroll delta must be within +/-{MAX_SCROLL_DELTA}"));
+    }
+    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+    backend.send_mouse_move(abs_x, abs_y)?;
+    recheck_live(session_loader, backend, &target, started)?;
+    backend.send_mouse_scroll(delta_x as i32, delta_y as i32)?;
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "mouse_scroll",
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "coordinate_space": "physical_pixels",
+        "screen_px": { "x": abs_x, "y": abs_y },
+        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "delta_x": delta_x,
+        "delta_y": delta_y,
+        "events_dispatched": 2
+    }))
+}
+
+fn handle_key_press(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_target(args)?;
+    let key_raw = args
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string 'key'".to_string())?;
+    let key = parse_key(key_raw)?;
+
+    let mut modifiers = Vec::new();
+    if let Some(mod_arr) = args.get("modifiers") {
+        let Some(items) = mod_arr.as_array() else {
+            return Err("modifiers must be an array of strings".to_string());
+        };
+        if items.len() > MAX_MODIFIERS {
+            return Err(format!("at most {MAX_MODIFIERS} modifiers are allowed"));
+        }
+        for item in items {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "modifier entries must be strings".to_string())?;
+            let m = ModifierKey::parse(s)?;
+            if !modifiers.contains(&m) {
+                modifiers.push(m);
+            }
+        }
+    }
+    check_blocked_shortcut(key, &modifiers)?;
+
+    let repeat_raw = args.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+    if repeat_raw == 0 || repeat_raw > MAX_KEY_REPEAT as u64 {
+        return Err(format!("repeat must be between 1 and {MAX_KEY_REPEAT}"));
+    }
+    let repeat = repeat_raw as u32;
+    let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
+    if hold_ms > MAX_HOLD_MS {
+        return Err(format!("hold_ms must be <= {MAX_HOLD_MS}"));
+    }
+    let estimated_events = (modifiers.len() * 2) + (repeat as usize * 2);
+    if estimated_events > MAX_EVENTS_PER_OP {
+        return Err(format!(
+            "key_press exceeds maximum event budget ({MAX_EVENTS_PER_OP})"
+        ));
+    }
+
+    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let mut holds = HoldTracker::new();
+    let mut events = 0usize;
+
+    let run_res: Result<(), String> = (|| {
+        for &m in &modifiers {
+            recheck_live(session_loader, backend, &target, started)?;
+            let vk = m.vk_code();
+            backend.send_key(vk, true)?;
+            holds.push(ActiveHold::VirtualKey(vk));
+            events += 1;
+        }
+        for _ in 0..repeat {
+            recheck_live(session_loader, backend, &target, started)?;
+            backend.send_key(key.vk, true)?;
+            holds.push(ActiveHold::VirtualKey(key.vk));
+            events += 1;
+            if hold_ms > 0 {
+                thread::sleep(Duration::from_millis(hold_ms));
+            }
+            recheck_live(session_loader, backend, &target, started)?;
+            backend.send_key(key.vk, false)?;
+            holds.remove_last(ActiveHold::VirtualKey(key.vk));
+            events += 1;
+        }
+        for &m in modifiers.iter().rev() {
+            let vk = m.vk_code();
+            backend.send_key(vk, false)?;
+            holds.remove_last(ActiveHold::VirtualKey(vk));
+            events += 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = run_res {
+        let released = holds.release_all(backend);
+        return Err(format!("{err} (released_holds={released})"));
+    }
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "key_press",
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "key_category": key.canonical,
+        "modifier_count": modifiers.len(),
+        "repeat": repeat,
+        "events_dispatched": events
+    }))
+}
+
+fn handle_type_text(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_target(args)?;
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string 'text'".to_string())?;
+    let chars = validate_unicode_text(text)?;
+    let delay_ms = args.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+    if delay_ms > MAX_DELAY_MS {
+        return Err(format!("delay_ms must be <= {MAX_DELAY_MS}"));
+    }
+    let estimated_duration_ms = delay_ms.saturating_mul(chars.len() as u64);
+    if estimated_duration_ms > MAX_OP_DURATION_MS {
+        return Err(format!(
+            "type_text estimated duration ({estimated_duration_ms} ms) exceeds maximum ({MAX_OP_DURATION_MS} ms)"
+        ));
+    }
+    if chars.len().saturating_mul(2) > MAX_EVENTS_PER_OP {
+        return Err(format!(
+            "type_text exceeds maximum event budget ({MAX_EVENTS_PER_OP})"
+        ));
+    }
+
+    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let mut holds = HoldTracker::new();
+    let mut events = 0usize;
+
+    let run_res: Result<(), String> = (|| {
+        for &ch in &chars {
+            recheck_live(session_loader, backend, &target, started)?;
+            backend.send_unicode_char(ch, true)?;
+            holds.push(ActiveHold::UnicodeChar(ch));
+            events += 1;
+            backend.send_unicode_char(ch, false)?;
+            holds.remove_last(ActiveHold::UnicodeChar(ch));
+            events += 1;
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = run_res {
+        let released = holds.release_all(backend);
+        return Err(format!("{err} (released_holds={released})"));
+    }
+
+    // Never return or log the typed text itself; only return counts and target metadata.
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "type_text",
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "chars_typed": chars.len(),
+        "events_dispatched": events
+    }))
+}
+
+fn main() {
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            json!({ "ok": false, "error": "empty plugin request" })
+        );
+        return;
+    }
+    let req: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(
+                io::stdout(),
+                "{}",
+                json!({ "ok": false, "error": format!("invalid request JSON: {e}") })
+            );
+            return;
+        }
+    };
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+    let use_mock = env::var("SMH_WINDOWS_GUI_INPUT_MOCK").as_deref() == Ok("1");
+    let session_init = LocalOperatorSession::from_env();
+    let mut backend: Box<dyn InputBackend> = if use_mock {
+        Box::new(mock::MockInputBackend::from_env())
+    } else {
+        Box::new(win32::RealWindowsInputBackend::new(
+            session_init.native_execution_allowed,
+        ))
+    };
+    let resp = match handle_op(backend.as_mut(), &LocalOperatorSession::from_env, op, &args) {
+        Ok(result) => json!({ "ok": true, "result": result }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    };
+    let _ = writeln!(io::stdout(), "{resp}");
+    let _ = io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{MockEvent, MockInputBackend};
+
+    fn consented_session() -> LocalOperatorSession {
+        LocalOperatorSession {
+            consent_granted: true,
+            stop_engaged: false,
+            stop_file_path: None,
+            expires_at: None,
+            allowed_hwnd: None,
+            allowed_pid: None,
+            native_execution_allowed: false,
+        }
+    }
+
+    fn target_1001() -> Value {
+        json!({
+            "hwnd": 1001,
+            "expected_pid": 4242,
+            "expected_title": "SMH Synthetic Main Window",
+            "expected_class": "SmhMockWindow",
+            "expected_bounds_px": { "x": 100, "y": 120, "width": 320, "height": 240 }
+        })
+    }
+
+    #[test]
+    fn executes_bounded_mouse_scroll_key_and_unicode_primitives_without_logging_text() {
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = consented_session;
+
+        // mouse_move (window_relative)
+        let r_move = handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": target_1001(), "x": 10, "y": 20 }),
+        )
+        .unwrap();
+        assert_eq!(r_move["screen_px"]["x"], 110);
+        assert_eq!(r_move["screen_px"]["y"], 140);
+
+        // mouse_click (screen_physical inside bounds)
+        let r_click = handle_op(
+            &mut backend,
+            &sess,
+            "mouse_click",
+            &json!({
+                "target": target_1001(),
+                "coordinate_mode": "screen_physical",
+                "x": 150,
+                "y": 180,
+                "button": "left",
+                "clicks": 2
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_click["clicks"], 2);
+        assert_eq!(r_click["events_dispatched"], 5);
+
+        // mouse_scroll
+        let r_scroll = handle_op(
+            &mut backend,
+            &sess,
+            "mouse_scroll",
+            &json!({ "target": target_1001(), "x": 10, "y": 10, "delta_y": -120 }),
+        )
+        .unwrap();
+        assert_eq!(r_scroll["delta_y"], -120);
+
+        // key_press with modifiers
+        let r_key = handle_op(
+            &mut backend,
+            &sess,
+            "key_press",
+            &json!({ "target": target_1001(), "key": "a", "modifiers": ["ctrl"], "repeat": 2 }),
+        )
+        .unwrap();
+        assert_eq!(r_key["events_dispatched"], 6);
+
+        // type_text with Unicode; response MUST NOT contain raw text!
+        let secret = "SuperSecret_日本語_123";
+        let r_text = handle_op(
+            &mut backend,
+            &sess,
+            "type_text",
+            &json!({ "target": target_1001(), "text": secret }),
+        )
+        .unwrap();
+        assert_eq!(r_text["chars_typed"], secret.chars().count());
+        assert!(!r_text.to_string().contains("SuperSecret"));
+    }
+
+    #[test]
+    fn enforces_consent_stop_target_fencing_bounds_and_blocked_shortcuts() {
+        let mut backend = MockInputBackend::new(false, None);
+
+        // Missing consent -> denied
+        let no_consent = || LocalOperatorSession {
+            consent_granted: false,
+            ..consented_session()
+        };
+        assert!(handle_op(
+            &mut backend,
+            &no_consent,
+            "mouse_move",
+            &json!({ "target": target_1001(), "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("consent"));
+
+        // Stop switch engaged -> denied
+        let stopped = || LocalOperatorSession {
+            stop_engaged: true,
+            ..consented_session()
+        };
+        assert!(handle_op(
+            &mut backend,
+            &stopped,
+            "mouse_move",
+            &json!({ "target": target_1001(), "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("stopped"));
+
+        // Background, minimized, hidden, elevated, stale bounds, and locked desktop -> all denied
+        let sess = consented_session;
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": { "hwnd": 1002, "expected_pid": 4343 }, "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("foreground"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": { "hwnd": 1003, "expected_pid": 4444 }, "x": 0, "y": 0 }),
+        )
+        .unwrap_err()
+        .contains("minimized"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": { "hwnd": 1006, "expected_pid": 4747 }, "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("hidden"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": { "hwnd": 1008, "expected_pid": 4949 }, "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("elevated"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({
+                "target": {
+                    "hwnd": 1001,
+                    "expected_pid": 4242,
+                    "expected_bounds_px": { "x": 999, "y": 120, "width": 320, "height": 240 }
+                },
+                "x": 5,
+                "y": 5
+            }),
+        )
+        .unwrap_err()
+        .contains("bounds changed"));
+
+        let mut locked = MockInputBackend::new(true, None);
+        assert!(handle_op(
+            &mut locked,
+            &sess,
+            "mouse_move",
+            &json!({ "target": target_1001(), "x": 5, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("secure desktop"));
+
+        // Out-of-bounds coordinates, excessive text, scroll, repeat, duration, blocked shortcuts
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_move",
+            &json!({ "target": target_1001(), "x": 500, "y": 5 }),
+        )
+        .unwrap_err()
+        .contains("outside target window bounds"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "type_text",
+            &json!({ "target": target_1001(), "text": "a".repeat(MAX_TEXT_CHARS + 1) }),
+        )
+        .unwrap_err()
+        .contains("exceeds maximum"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "mouse_scroll",
+            &json!({ "target": target_1001(), "x": 5, "y": 5, "delta_y": 5000 }),
+        )
+        .unwrap_err()
+        .contains("scroll delta"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "key_press",
+            &json!({ "target": target_1001(), "key": "delete", "modifiers": ["ctrl", "alt"] }),
+        )
+        .unwrap_err()
+        .contains("Ctrl+Alt+Delete"));
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "key_press",
+            &json!({ "target": target_1001(), "key": "l", "modifiers": ["win"] }),
+        )
+        .unwrap_err()
+        .contains("Win"));
+    }
+
+    #[test]
+    fn releases_held_keys_and_buttons_in_reverse_order_on_mid_operation_failure() {
+        let sess = consented_session;
+
+        // Fail after 2 down events during Ctrl+Shift+A: Ctrl down (1), Shift down (2), A down (FAIL!)
+        // Must emit Shift up then Ctrl up!
+        let mut backend_keys = MockInputBackend::new(false, Some(2));
+        let err = handle_op(
+            &mut backend_keys,
+            &sess,
+            "key_press",
+            &json!({ "target": target_1001(), "key": "a", "modifiers": ["ctrl", "shift"] }),
+        )
+        .unwrap_err();
+        assert!(err.contains("released_holds=2"), "err={err}");
+        assert_eq!(
+            backend_keys.events,
+            vec![
+                MockEvent::Key {
+                    vk: 0x11,
+                    down: true
+                }, // Ctrl down
+                MockEvent::Key {
+                    vk: 0x10,
+                    down: true
+                }, // Shift down
+                MockEvent::Key {
+                    vk: 0x10,
+                    down: false
+                }, // Shift up (released!)
+                MockEvent::Key {
+                    vk: 0x11,
+                    down: false
+                }, // Ctrl up (released!)
+            ]
+        );
+
+        // Fail during mouse_click after move (1) + left down (2) -> second click fails or release runs:
+        // Simulate fail after 2 events (move=1, left_down=2 -> fail on next down during double-click,
+        // or test HoldTracker directly with active button).
+        let mut backend_btn = MockInputBackend::new(false, None);
+        let mut tracker = HoldTracker::new();
+        backend_btn
+            .send_mouse_button(MouseButton::Left, true)
+            .unwrap();
+        tracker.push(ActiveHold::MouseButton(MouseButton::Left));
+        assert_eq!(tracker.held_count(), 1);
+        assert_eq!(tracker.release_all(&mut backend_btn), 1);
+        assert_eq!(tracker.held_count(), 0);
+        assert_eq!(
+            backend_btn.events.last(),
+            Some(&MockEvent::MouseButton {
+                button: MouseButton::Left,
+                down: false
+            })
+        );
+    }
+
+    #[test]
+    fn native_win32_backend_is_gated_by_default() {
+        let mut native = win32::RealWindowsInputBackend::new(false);
+        assert!(native.is_native_gated());
+        assert!(native.send_mouse_move(10, 10).is_err());
+        assert!(native.send_key(0x41, true).is_err());
+    }
+}

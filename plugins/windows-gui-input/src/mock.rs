@@ -1,0 +1,287 @@
+//! Deterministic synthetic input backend for unit and E2E testing.
+//! Never injects real mouse/keyboard events or touches real Windows desktops.
+//! Never logs or returns raw typed Unicode text.
+
+use crate::backend::{InputBackend, VerifiedTarget};
+use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
+use std::env;
+
+#[derive(Debug, Clone)]
+pub struct MockWindow {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub bounds_px: RectPx,
+    pub is_visible: bool,
+    pub is_minimized: bool,
+    pub is_enabled: bool,
+    pub is_foreground: bool,
+    pub is_elevated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockEvent {
+    MouseMove(i32, i32),
+    MouseButton { button: MouseButton, down: bool },
+    MouseScroll(i32, i32),
+    Key { vk: u16, down: bool },
+    Unicode { down: bool }, // intentionally omits raw char to prevent text logging
+}
+
+pub struct MockInputBackend {
+    pub windows: Vec<MockWindow>,
+    pub locked_desktop: bool,
+    pub fail_after_events: Option<usize>,
+    pub events: Vec<MockEvent>,
+    pub injected_down_events: usize,
+}
+
+impl MockInputBackend {
+    pub fn from_env() -> Self {
+        let locked_desktop = env::var("SMH_MOCK_INPUT_LOCKED_DESKTOP").as_deref() == Ok("1");
+        let fail_after_events = env::var("SMH_MOCK_INPUT_FAIL_AFTER_EVENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        Self::new(locked_desktop, fail_after_events)
+    }
+
+    pub fn new(locked_desktop: bool, fail_after_events: Option<usize>) -> Self {
+        Self {
+            windows: vec![
+                MockWindow {
+                    hwnd: 1001,
+                    pid: 4242,
+                    title: "SMH Synthetic Main Window".into(),
+                    class_name: "SmhMockWindow".into(),
+                    bounds_px: RectPx {
+                        x: 100,
+                        y: 120,
+                        width: 320,
+                        height: 240,
+                    },
+                    is_visible: true,
+                    is_minimized: false,
+                    is_enabled: true,
+                    is_foreground: true,
+                    is_elevated: false,
+                },
+                MockWindow {
+                    hwnd: 1002,
+                    pid: 4343,
+                    title: "SMH Synthetic HiDPI Window".into(),
+                    class_name: "SmhMockHiDpi".into(),
+                    bounds_px: RectPx {
+                        x: 2000,
+                        y: 100,
+                        width: 480,
+                        height: 320,
+                    },
+                    is_visible: true,
+                    is_minimized: false,
+                    is_enabled: true,
+                    is_foreground: false,
+                    is_elevated: false,
+                },
+                MockWindow {
+                    hwnd: 1003,
+                    pid: 4444,
+                    title: "SMH Minimized Window".into(),
+                    class_name: "SmhMockMin".into(),
+                    bounds_px: RectPx {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                    is_visible: true,
+                    is_minimized: true,
+                    is_enabled: true,
+                    is_foreground: false,
+                    is_elevated: false,
+                },
+                MockWindow {
+                    hwnd: 1006,
+                    pid: 4747,
+                    title: "SMH Hidden Window".into(),
+                    class_name: "SmhMockHidden".into(),
+                    bounds_px: RectPx {
+                        x: 50,
+                        y: 50,
+                        width: 300,
+                        height: 200,
+                    },
+                    is_visible: false,
+                    is_minimized: false,
+                    is_enabled: true,
+                    is_foreground: false,
+                    is_elevated: false,
+                },
+                MockWindow {
+                    hwnd: 1008,
+                    pid: 4949,
+                    title: "SMH Elevated Admin Window".into(),
+                    class_name: "SmhMockElevated".into(),
+                    bounds_px: RectPx {
+                        x: 150,
+                        y: 150,
+                        width: 400,
+                        height: 300,
+                    },
+                    is_visible: true,
+                    is_minimized: false,
+                    is_enabled: true,
+                    is_foreground: true,
+                    is_elevated: true,
+                },
+            ],
+            locked_desktop,
+            fail_after_events,
+            events: Vec::new(),
+            injected_down_events: 0,
+        }
+    }
+
+    fn check_fault(&mut self, is_release: bool) -> Result<(), String> {
+        if is_release {
+            // Release events always succeed so HoldTracker cleanup completes.
+            return Ok(());
+        }
+        if let Some(limit) = self.fail_after_events {
+            if self.injected_down_events >= limit {
+                return Err(
+                    "simulated focus change / target lost during input sequence".to_string()
+                );
+            }
+        }
+        self.injected_down_events += 1;
+        Ok(())
+    }
+}
+
+impl InputBackend for MockInputBackend {
+    fn backend_kind(&self) -> &'static str {
+        "mock_synthetic"
+    }
+
+    fn is_native_gated(&self) -> bool {
+        false
+    }
+
+    fn verify_session_and_target(
+        &self,
+        target: &TargetWindowSpec,
+    ) -> Result<VerifiedTarget, String> {
+        if self.locked_desktop {
+            return Err(
+                "interactive desktop is unavailable, locked, or on a secure desktop".to_string(),
+            );
+        }
+        if target.hwnd == 0 || target.expected_pid == 0 {
+            return Err("target hwnd and expected_pid must be non-zero".to_string());
+        }
+        let Some(w) = self.windows.iter().find(|w| w.hwnd == target.hwnd) else {
+            return Err(format!(
+                "unknown or inaccessible target window hwnd: {}",
+                target.hwnd
+            ));
+        };
+        if !w.is_visible {
+            return Err(format!(
+                "target window hwnd {} is hidden and cannot receive input",
+                target.hwnd
+            ));
+        }
+        if w.is_minimized {
+            return Err(format!(
+                "target window hwnd {} is minimized and cannot receive input",
+                target.hwnd
+            ));
+        }
+        if !w.is_enabled {
+            return Err(format!(
+                "target window hwnd {} is disabled and cannot receive input",
+                target.hwnd
+            ));
+        }
+        if !w.is_foreground {
+            return Err(format!(
+                "target window hwnd {} is not the foreground window (background input is disallowed)",
+                target.hwnd
+            ));
+        }
+        if w.is_elevated {
+            return Err(format!(
+                "target window hwnd {} belongs to an elevated/protected process (UIPI/elevation bypass is disallowed)",
+                target.hwnd
+            ));
+        }
+        if w.pid != target.expected_pid {
+            return Err(format!(
+                "target window hwnd {} pid mismatch (expected {}, actual {})",
+                target.hwnd, target.expected_pid, w.pid
+            ));
+        }
+        if let Some(ref exp_title) = target.expected_title {
+            if &w.title != exp_title {
+                return Err(format!(
+                    "target window hwnd {} title changed (stale target)",
+                    target.hwnd
+                ));
+            }
+        }
+        if let Some(ref exp_class) = target.expected_class {
+            if &w.class_name != exp_class {
+                return Err(format!(
+                    "target window hwnd {} class_name changed (stale target)",
+                    target.hwnd
+                ));
+            }
+        }
+        if let Some(exp_bounds) = target.expected_bounds_px {
+            if w.bounds_px != exp_bounds {
+                return Err(format!(
+                    "target window hwnd {} bounds changed (stale target)",
+                    target.hwnd
+                ));
+            }
+        }
+        Ok(VerifiedTarget {
+            hwnd: w.hwnd,
+            pid: w.pid,
+            title: w.title.clone(),
+            class_name: w.class_name.clone(),
+            bounds_px: w.bounds_px,
+        })
+    }
+
+    fn send_mouse_move(&mut self, abs_x: i32, abs_y: i32) -> Result<(), String> {
+        self.check_fault(false)?;
+        self.events.push(MockEvent::MouseMove(abs_x, abs_y));
+        Ok(())
+    }
+
+    fn send_mouse_button(&mut self, button: MouseButton, down: bool) -> Result<(), String> {
+        self.check_fault(!down)?;
+        self.events.push(MockEvent::MouseButton { button, down });
+        Ok(())
+    }
+
+    fn send_mouse_scroll(&mut self, delta_x: i32, delta_y: i32) -> Result<(), String> {
+        self.check_fault(false)?;
+        self.events.push(MockEvent::MouseScroll(delta_x, delta_y));
+        Ok(())
+    }
+
+    fn send_key(&mut self, vk: u16, down: bool) -> Result<(), String> {
+        self.check_fault(!down)?;
+        self.events.push(MockEvent::Key { vk, down });
+        Ok(())
+    }
+
+    fn send_unicode_char(&mut self, _ch: char, down: bool) -> Result<(), String> {
+        self.check_fault(!down)?;
+        self.events.push(MockEvent::Unicode { down });
+        Ok(())
+    }
+}

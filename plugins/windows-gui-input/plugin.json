@@ -1,0 +1,17 @@
+{
+  "id": "windows_gui_input",
+  "version": "0.1.0",
+  "api_version": 1,
+  "min_hub_version": "0.1.0",
+  "description": "Windows-first interactive mouse/keyboard input plugin (default-disabled; requires explicit local operator consent, hub policy, and explicit device+plugin ACL; no clipboard or background input)",
+  "default_enabled": false,
+  "operations": [
+    "session_status",
+    "mouse_move",
+    "mouse_click",
+    "mouse_scroll",
+    "key_press",
+    "type_text"
+  ],
+  "command": ["../../target/debug/smh-plugin-windows-gui-input"]
+}
