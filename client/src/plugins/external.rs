@@ -154,6 +154,58 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> ReadLineOu
     }
 }
 
+const MAX_STDERR_INSPECT_BYTES: u64 = 4096;
+const MAX_STDERR_FORWARD_BYTES: usize = 1024;
+const MAX_STDERR_LINE_BYTES: usize = 512;
+const OPERATOR_BANNER_PREFIXES: &[&str] = &["[windows_gui_input] LOCAL NATIVE SESSION ACTIVE:"];
+
+fn resolve_program_path(dir: &Path, program: &str) -> PathBuf {
+    let p = Path::new(program);
+    if p.is_relative() && (program.contains('/') || program.contains('\\')) {
+        dir.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Drains plugin stderr to EOF (so noisy children never deadlock on a full pipe)
+/// while forwarding only explicitly allowlisted, sanitized local operator status
+/// banners within strict byte bounds. Arbitrary plugin stderr is never echoed.
+fn drain_and_forward_operator_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) {
+    let mut head = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(MAX_STDERR_INSPECT_BYTES)
+        .read_to_end(&mut head);
+    let _ = io::copy(&mut reader, &mut io::sink());
+
+    let text = String::from_utf8_lossy(&head);
+    let mut forwarded = 0usize;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if !OPERATOR_BANNER_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            continue;
+        }
+        let sanitized: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_STDERR_LINE_BYTES)
+            .collect();
+        if sanitized.is_empty() {
+            continue;
+        }
+        let line_bytes = sanitized.len() + 1;
+        if forwarded + line_bytes > MAX_STDERR_FORWARD_BYTES {
+            break;
+        }
+        let _ = writeln!(out, "{sanitized}");
+        forwarded += line_bytes;
+    }
+}
+
 impl StdioJsonRpcRuntime {
     pub fn new(dir: PathBuf, command: Vec<String>) -> Self {
         Self { dir, command }
@@ -178,7 +230,8 @@ impl StdioJsonRpcRuntime {
     ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         let program = &self.command[0];
-        let mut cmd = Command::new(program);
+        let resolved_program = resolve_program_path(&self.dir, program);
+        let mut cmd = Command::new(&resolved_program);
         for arg in &self.command[1..] {
             cmd.arg(arg);
         }
@@ -195,9 +248,10 @@ impl StdioJsonRpcRuntime {
             .spawn()
             .map_err(|e| format!("failed to spawn plugin process ({program}): {e}"))?;
 
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
-                let _ = io::copy(&mut stderr, &mut io::sink());
+                let mut err_out = io::stderr();
+                drain_and_forward_operator_stderr(stderr, &mut err_out);
             });
         }
 
@@ -631,5 +685,56 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "unterminated oversized stream should fail fast before timeout: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolves_relative_command_paths_against_manifest_dir() {
+        let dir = Path::new("/opt/smh/plugins/windows-gui-read");
+        assert_eq!(
+            resolve_program_path(dir, "../../target/debug/smh-plugin-windows-gui-read"),
+            dir.join("../../target/debug/smh-plugin-windows-gui-read")
+        );
+        assert_eq!(
+            resolve_program_path(dir, r"..\..\target\debug\smh-plugin-windows-gui-input.exe"),
+            dir.join(r"..\..\target\debug\smh-plugin-windows-gui-input.exe")
+        );
+        // Bare command names stay unchanged for PATH lookup.
+        assert_eq!(resolve_program_path(dir, "python3"), PathBuf::from("python3"));
+        // Absolute paths stay unchanged.
+        let abs = std::env::temp_dir().join("smh-plugin-bin");
+        assert_eq!(
+            resolve_program_path(dir, abs.to_string_lossy().as_ref()),
+            abs
+        );
+    }
+
+    #[test]
+    fn stderr_forwarding_allowlists_operator_banners_and_drops_arbitrary_payloads() {
+        let input = concat!(
+            "secret typed text should never be echoed\n",
+            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: hwnd=123 pid=456\x1b[31m\n",
+            "another arbitrary diagnostic line\n"
+        );
+        let mut out = Vec::new();
+        drain_and_forward_operator_stderr(input.as_bytes(), &mut out);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: hwnd=123 pid=456"));
+        assert!(!rendered.contains("secret typed text"));
+        assert!(!rendered.contains("another arbitrary"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn stderr_forwarding_bounds_and_drains_large_streams() {
+        let mut big = Vec::new();
+        for _ in 0..100 {
+            big.extend_from_slice(
+                b"[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: hwnd=1 pid=2 stop=ok\n",
+            );
+        }
+        let mut out = Vec::new();
+        drain_and_forward_operator_stderr(big.as_slice(), &mut out);
+        assert!(out.len() <= MAX_STDERR_FORWARD_BYTES);
+        assert!(!out.is_empty());
     }
 }
