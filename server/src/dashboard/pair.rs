@@ -256,13 +256,25 @@ pub fn active(name: &str) -> bool {
 }
 
 pub fn call_device_op(name: &str, op: &str, args: serde_json::Value) -> Result<Vec<u8>, String> {
+    call_device_plugin_op(name, None, op, args)
+}
+
+pub fn call_device_plugin_op(
+    name: &str,
+    plugin: Option<&str>,
+    op: &str,
+    args: serde_json::Value,
+) -> Result<Vec<u8>, String> {
     let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
-    let req_json = serde_json::to_vec(&serde_json::json!({
+    let mut body = serde_json::json!({
         "id": id,
         "op": op,
         "args": args
-    }))
-    .unwrap();
+    });
+    if let Some(p) = plugin {
+        body["plugin"] = serde_json::Value::String(p.to_string());
+    }
+    let req_json = serde_json::to_vec(&body).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let call = RpcCall {
         id,

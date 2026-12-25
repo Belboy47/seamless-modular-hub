@@ -2,13 +2,24 @@ use super::{Plugin, PluginHealth, PluginManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
 pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 1;
+pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn plugin_timeout() -> Duration {
+    env::var("SMH_PLUGIN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(50, 300_000)))
+        .unwrap_or(DEFAULT_PLUGIN_TIMEOUT)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExternalPluginManifestFile {
@@ -115,11 +126,30 @@ impl PluginRuntime for StdioJsonRpcRuntime {
             .stdout
             .take()
             .ok_or_else(|| "plugin stdout unavailable".to_string())?;
-        let mut line = String::new();
-        let mut reader = BufReader::new(stdout);
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed to read plugin stdout: {e}"))?;
+        let timeout = plugin_timeout();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut reader = BufReader::new(stdout);
+            let res = reader.read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        });
+        let line = match rx.recv_timeout(timeout) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to read plugin stdout: {e}"));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "plugin process ({program}) timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+        };
         let status = child
             .wait()
             .map_err(|e| format!("failed to wait on plugin process: {e}"))?;
@@ -270,4 +300,42 @@ pub fn discover_plugins(plugin_dir: &Path) -> (Vec<Box<dyn Plugin>>, Vec<PluginL
         }
     }
     (loaded, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_out_and_kills_hung_stdio_plugin_process() {
+        let dir = std::env::temp_dir();
+        let cmd = if cfg!(windows) {
+            vec![
+                "python".to_string(),
+                "-c".to_string(),
+                "import time; time.sleep(5)".to_string(),
+            ]
+        } else {
+            vec!["sleep".to_string(), "5".to_string()]
+        };
+        let rt = StdioJsonRpcRuntime::new(dir, cmd);
+        let prev = env::var("SMH_PLUGIN_TIMEOUT_MS").ok();
+        env::set_var("SMH_PLUGIN_TIMEOUT_MS", "200");
+        let start = std::time::Instant::now();
+        let res = rt.call("hang", &json!({}));
+        let elapsed = start.elapsed();
+        match prev {
+            Some(v) => env::set_var("SMH_PLUGIN_TIMEOUT_MS", v),
+            None => env::remove_var("SMH_PLUGIN_TIMEOUT_MS"),
+        }
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        assert!(
+            res.unwrap_err().contains("timed out"),
+            "expected timeout message"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "hung plugin took too long to reap: {elapsed:?}"
+        );
+    }
 }

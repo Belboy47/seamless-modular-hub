@@ -505,7 +505,7 @@ fn invoke_device_rpc(
             }
         }
     }
-    match super::pair::call_device_op(device, op, args) {
+    match super::pair::call_device_plugin_op(device, plugin, op, args) {
         Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
             Ok(reply) if reply.ok => {
                 super::audit::record(&auth.name, op, device, "ok", "");
@@ -707,6 +707,22 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         }
                     },
                     {
+                        "name": "call_plugin_tool",
+                        "description": "Invoke an operation on a built-in or external plugin installed on an online paired device, subject to device ACL, plugin ACL, and hub/local plugin policy.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "device": { "type": "string", "description": "Paired device ID" },
+                                "plugin": { "type": "string", "description": "Target plugin ID (e.g. demo_echo, files, sysinfo)" },
+                                "op": { "type": "string", "description": "Plugin operation name to invoke" },
+                                "args": { "type": "object", "description": "Optional JSON arguments for the plugin operation" }
+                            },
+                            "required": ["device", "plugin", "op"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "smh_get_message",
                         "description": "Retrieve a persisted SMH agent message by its opaque message_id.",
                         "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
@@ -837,6 +853,34 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
                         return err_response(id, -32602, "Missing required argument: device");
                     };
                     invoke_device_rpc(auth, id, device, None, "list_plugins", json!({}))
+                }
+                "call_plugin_tool" => {
+                    let Some(device) = args.get("device").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: device");
+                    };
+                    let Some(plugin) = args.get("plugin").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: plugin");
+                    };
+                    let Some(op) = args.get("op").and_then(Value::as_str) else {
+                        return err_response(id, -32602, "Missing required argument: op");
+                    };
+                    if !super::plugins::is_valid_plugin(plugin) {
+                        return err_response(id, -32602, "Invalid plugin ID");
+                    }
+                    if op.is_empty()
+                        || op.len() > 64
+                        || !op
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        || matches!(op, "set_plugin" | "list_plugins" | "plugin_load_errors")
+                    {
+                        return err_response(id, -32602, "Invalid or reserved plugin operation");
+                    }
+                    let op_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                    if !op_args.is_object() {
+                        return err_response(id, -32602, "Argument 'args' must be a JSON object");
+                    }
+                    invoke_device_rpc(auth, id, device, Some(plugin), op, op_args)
                 }
                 "smh_get_message" => {
                     let Some(mid) = args.get("message_id").and_then(Value::as_str) else {
@@ -1089,10 +1133,14 @@ mod tests {
         assert_eq!(parse_plugin_acl(""), Some(vec![]));
         assert_eq!(parse_plugin_acl("*"), Some(vec![]));
         assert_eq!(
-            parse_plugin_acl("sysinfo, files"),
-            Some(vec!["sysinfo".to_string(), "files".to_string()])
+            parse_plugin_acl("sysinfo, files, demo_echo"),
+            Some(vec![
+                "sysinfo".to_string(),
+                "files".to_string(),
+                "demo_echo".to_string()
+            ])
         );
-        assert_eq!(parse_plugin_acl("unknown_plugin"), None);
+        assert_eq!(parse_plugin_acl("bad/plugin"), None);
 
         assert_eq!(parse_agent_acl(""), Some(vec![]));
         assert_eq!(parse_agent_acl("*"), Some(vec!["*".to_string()]));

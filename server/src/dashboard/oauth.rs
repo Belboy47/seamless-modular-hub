@@ -37,6 +37,7 @@ struct PendingAuthCode {
     integration_name: String,
     devices_csv: String,
     plugins_csv: String,
+    agents_csv: Option<String>,
     scope: String,
     created: Instant,
 }
@@ -357,7 +358,7 @@ fn consent_page(form_token: &str, form: &PendingAuthForm, error_msg: &str) -> St
         )
     };
     format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Authorize MCP Client | SMH</title><style>*{{box-sizing:border-box}}body{{margin:0;background:#f4f6fa;color:#192840;font:16px/1.5 system-ui}}main{{width:min(92%,520px);margin:48px auto;background:white;border:1px solid #dde3ed;border-radius:16px;padding:28px}}h1{{margin:0 0 8px;font-size:24px}}p{{color:#526480;margin:6px 0 14px}}label{{display:block;margin:10px 0 4px;font-size:14px;font-weight:600}}input{{width:100%;padding:9px;border:1px solid #ccd6e6;border-radius:8px;font-size:15px}}.row{{display:flex;gap:10px;margin-top:18px}}button{{flex:1;padding:10px;border-radius:8px;border:1px solid #ccd6e6;cursor:pointer;font-weight:600}}.approve{{background:#243b66;color:white;border-color:#243b66}}.deny{{background:white;color:#243b66}}code{{background:#edf0f5;padding:2px 6px;border-radius:6px;font-size:13px}}</style><main><h1>Authorize AI Assistant</h1><p><strong>{client_name}</strong> (<code>{client_id}</code>) wants MCP access.</p><p>Redirect: <code>{redirect_uri}</code><br>Scope: <code>{scope}</code></p>{err_html}<form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"csrf\" value=\"{form_token}\"><label>Admin username<input name=\"user\" value=\"admin\" required maxlength=\"128\"></label><label>Admin password<input type=\"password\" name=\"password\" required maxlength=\"512\"></label><label>Integration name<input name=\"integration\" value=\"{default_name}\" required maxlength=\"32\"></label><label>Allowed devices (* or comma-separated IDs)<input name=\"devices\" value=\"*\" maxlength=\"256\"></label><label>Allowed plugins (* or files,sysinfo)<input name=\"plugins\" value=\"*\" maxlength=\"128\"></label><div class=\"row\"><button class=\"approve\" name=\"decision\" value=\"approve\">Approve</button><button class=\"deny\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button></div></form></main></html>"
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Authorize MCP Client | SMH</title><style>*{{box-sizing:border-box}}body{{margin:0;background:#f4f6fa;color:#192840;font:16px/1.5 system-ui}}main{{width:min(92%,520px);margin:48px auto;background:white;border:1px solid #dde3ed;border-radius:16px;padding:28px}}h1{{margin:0 0 8px;font-size:24px}}p{{color:#526480;margin:6px 0 14px}}label{{display:block;margin:10px 0 4px;font-size:14px;font-weight:600}}input{{width:100%;padding:9px;border:1px solid #ccd6e6;border-radius:8px;font-size:15px}}.row{{display:flex;gap:10px;margin-top:18px}}button{{flex:1;padding:10px;border-radius:8px;border:1px solid #ccd6e6;cursor:pointer;font-weight:600}}.approve{{background:#243b66;color:white;border-color:#243b66}}.deny{{background:white;color:#243b66}}code{{background:#edf0f5;padding:2px 6px;border-radius:6px;font-size:13px}}</style><main><h1>Authorize AI Assistant</h1><p><strong>{client_name}</strong> (<code>{client_id}</code>) wants MCP access.</p><p>Redirect: <code>{redirect_uri}</code><br>Scope: <code>{scope}</code></p>{err_html}<form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"csrf\" value=\"{form_token}\"><label>Admin username<input name=\"user\" value=\"admin\" required maxlength=\"128\"></label><label>Admin password<input type=\"password\" name=\"password\" required maxlength=\"512\"></label><label>Integration name<input name=\"integration\" value=\"{default_name}\" required maxlength=\"32\"></label><label>Allowed devices (* or comma-separated IDs)<input name=\"devices\" value=\"*\" maxlength=\"256\"></label><label>Allowed plugins (* or comma-separated plugin IDs)<input name=\"plugins\" value=\"*\" maxlength=\"128\"></label><label>Allowed agents (empty=none, *=all, or comma-separated IDs)<input name=\"agents\" value=\"\" maxlength=\"256\"></label><div class=\"row\"><button class=\"approve\" name=\"decision\" value=\"approve\">Approve</button><button class=\"deny\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button></div></form></main></html>"
     )
 }
 
@@ -535,10 +536,27 @@ pub fn submit_authorize(
             consent_page(
                 csrf,
                 &form,
-                "Invalid allowed plugins list (use * or files,sysinfo).",
+                "Invalid allowed plugins list (use * or comma-separated plugin IDs).",
             ),
             None,
         );
+    };
+    let agents_csv = match fields.get("agents").map(String::as_str) {
+        Some(raw) => match super::mcp::parse_agent_acl(raw) {
+            Some(agents) => Some(agents.join(",")),
+            None => {
+                return (
+                    400,
+                    consent_page(
+                        csrf,
+                        &form,
+                        "Invalid allowed agents list (use empty for none, *, or comma-separated agent IDs).",
+                    ),
+                    None,
+                );
+            }
+        },
+        None => None,
     };
 
     let Ok(code_hex) = random_hex(24) else {
@@ -554,6 +572,7 @@ pub fn submit_authorize(
         integration_name: integration_name.to_string(),
         devices_csv: devs.join(","),
         plugins_csv: plugs.join(","),
+        agents_csv,
         scope: form.scope.clone(),
         created: Instant::now(),
     };
@@ -669,12 +688,14 @@ pub fn exchange_token(body: &[u8]) -> (u16, String) {
             let expires_at = now + ACCESS_TOKEN_TTL_SECS;
             {
                 let db = DB.get().unwrap().lock().unwrap();
-                if db
-                    .execute(
-                        "INSERT OR REPLACE INTO integration_acls(name, allowed_devices, allowed_plugins) VALUES (?1, ?2, ?3)",
-                        params![pending.integration_name, pending.devices_csv, pending.plugins_csv],
-                    )
-                    .is_err()
+                if persist_oauth_acl_in_db(
+                    &db,
+                    &pending.integration_name,
+                    &pending.devices_csv,
+                    &pending.plugins_csv,
+                    pending.agents_csv.as_deref(),
+                )
+                .is_err()
                 {
                     return oauth_err(500, "server_error", "failed to persist integration ACL");
                 }
@@ -863,6 +884,26 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
     }
 }
 
+fn persist_oauth_acl_in_db(
+    db: &Connection,
+    name: &str,
+    devices_csv: &str,
+    plugins_csv: &str,
+    agents_csv: Option<&str>,
+) -> io::Result<()> {
+    db.execute(
+        "INSERT INTO integration_acls(name, allowed_devices, allowed_plugins, allowed_agents)
+         VALUES (?1, ?2, ?3, COALESCE(?4, ''))
+         ON CONFLICT(name) DO UPDATE SET
+           allowed_devices = excluded.allowed_devices,
+           allowed_plugins = excluded.allowed_plugins,
+           allowed_agents = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE integration_acls.allowed_agents END",
+        params![name, devices_csv, plugins_csv, agents_csv],
+    )
+    .map_err(io::Error::other)?;
+    Ok(())
+}
+
 pub fn revoke_integration_in_db(db: &Connection, name: &str) -> io::Result<usize> {
     db.execute("DELETE FROM oauth_tokens WHERE integration_name=?1", [name])
         .map_err(io::Error::other)
@@ -891,5 +932,37 @@ mod tests {
         assert!(!valid_redirect_uri(&format!("{plain}//remote.test/cb")));
         assert!(!valid_redirect_uri("javascript:alert(1)"));
         assert!(!valid_redirect_uri(&format!("{tls}//client.test/cb#frag")));
+    }
+
+    #[test]
+    fn oauth_acl_upsert_persists_and_preserves_allowed_agents() {
+        let db = Connection::open_in_memory().unwrap();
+        super::super::mcp::init(&db).unwrap();
+
+        // 1. New integration omitting agents defaults to empty (default-deny).
+        persist_oauth_acl_in_db(&db, "chatgpt", "office", "files", None).unwrap();
+        let (devs, plugs, agents) = super::super::mcp::load_acl_in_db(&db, "chatgpt").unwrap();
+        assert_eq!(devs, vec!["office"]);
+        assert_eq!(plugs, vec!["files"]);
+        assert!(agents.is_empty());
+
+        // 2. Explicit agent grant persists.
+        persist_oauth_acl_in_db(&db, "chatgpt", "office", "files,demo-echo", Some("agent-a"))
+            .unwrap();
+        let (_, plugs2, agents2) = super::super::mcp::load_acl_in_db(&db, "chatgpt").unwrap();
+        assert_eq!(plugs2, vec!["files", "demo-echo"]);
+        assert_eq!(agents2, vec!["agent-a"]);
+
+        // 3. Re-auth omitting agents preserves existing allowed_agents (never wipes it).
+        persist_oauth_acl_in_db(&db, "chatgpt", "", "", None).unwrap();
+        let (devs3, plugs3, agents3) = super::super::mcp::load_acl_in_db(&db, "chatgpt").unwrap();
+        assert!(devs3.is_empty());
+        assert!(plugs3.is_empty());
+        assert_eq!(agents3, vec!["agent-a"]);
+
+        // 4. Explicit empty string clears allowed_agents back to default-deny.
+        persist_oauth_acl_in_db(&db, "chatgpt", "", "", Some("")).unwrap();
+        let (_, _, agents4) = super::super::mcp::load_acl_in_db(&db, "chatgpt").unwrap();
+        assert!(agents4.is_empty());
     }
 }

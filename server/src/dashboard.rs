@@ -81,6 +81,18 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
             &format!("requeued_deliveries={recovered_deliveries}"),
         );
     }
+    let (expired_msgs, requeued_msgs) = agents::reconcile_on_startup(&db)?;
+    if expired_msgs > 0 || requeued_msgs > 0 {
+        metrics::log_event(
+            "warn",
+            "agent_messages_startup_reconcile",
+            None,
+            None,
+            None,
+            None,
+            &format!("expired={expired_msgs} requeued={requeued_msgs}"),
+        );
+    }
     {
         let mut q = db
             .prepare("SELECT name FROM devices")

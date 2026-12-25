@@ -95,9 +95,10 @@ fn delay(attempt: u32, seed: u64) -> Duration {
     Duration::from_millis(ceiling / 2 + seed % (ceiling / 2 + 1))
 }
 
-fn exchange(
-    address: SocketAddr,
+fn exchange_endpoint(
+    raw_addr: Option<&str>,
     device: Option<&str>,
+    explicit_sni: Option<&str>,
     opts: ConnectOpts<'_>,
     registry: &mut plugins::PluginRegistry,
 ) -> io::Result<()> {
@@ -105,7 +106,31 @@ fn exchange(
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, opts, registry, &mut attempt) {
+        let resolved = match raw_addr {
+            Some(raw) => resolve_endpoint(raw),
+            None => Ok((([127, 0, 0, 1], 7878).into(), None)),
+        };
+        let (address, resolved_host) = match resolved {
+            Ok(pair) => pair,
+            Err(e) if device.is_some() && e.kind() != io::ErrorKind::InvalidInput => {
+                let wait = delay(attempt, jitter.hash_one(attempt));
+                attempt = attempt.saturating_add(1);
+                eprintln!(
+                    "OFFLINE {} ({e}) retry {attempt} in {} ms",
+                    raw_addr.unwrap_or("127.0.0.1:7878"),
+                    wait.as_millis()
+                );
+                std::thread::sleep(wait);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let effective_sni = explicit_sni.or(resolved_host.as_deref());
+        let step_opts = ConnectOpts {
+            sni: effective_sni,
+            ..opts
+        };
+        match session(address, device, step_opts, registry, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -118,6 +143,17 @@ fn exchange(
             result => return result,
         }
     }
+}
+
+#[cfg(test)]
+fn exchange(
+    address: SocketAddr,
+    device: Option<&str>,
+    opts: ConnectOpts<'_>,
+    registry: &mut plugins::PluginRegistry,
+) -> io::Result<()> {
+    let raw = address.to_string();
+    exchange_endpoint(Some(&raw), device, opts.sni, opts, registry)
 }
 
 fn session(
@@ -532,11 +568,6 @@ fn main() -> io::Result<()> {
             return Err(usage());
         }
     }
-    let (address, resolved_host) = match raw_addr.as_deref() {
-        Some(raw) => resolve_endpoint(raw)?,
-        None => (([127, 0, 0, 1], 7878).into(), None),
-    };
-    let effective_sni = sni.or(resolved_host);
     let allow_root = match allow_dir {
         Some(p) => Some(plugins::files::validate_root(&p)?),
         None => None,
@@ -558,10 +589,16 @@ fn main() -> io::Result<()> {
     let opts = ConnectOpts {
         hub_fingerprint: hub_fp.as_deref(),
         ca_cert: ca_cert.as_deref(),
-        sni: effective_sni.as_deref(),
+        sni: sni.as_deref(),
         transport,
     };
-    exchange(address, device.as_deref(), opts, &mut registry)?;
+    exchange_endpoint(
+        raw_addr.as_deref(),
+        device.as_deref(),
+        sni.as_deref(),
+        opts,
+        &mut registry,
+    )?;
     println!("DISCONNECTED");
     Ok(())
 }

@@ -882,6 +882,41 @@ pub fn list_messages_in_db(
     Ok(out)
 }
 
+/// Mechanical startup recovery for persisted agent messages:
+/// 1. Expires overdue `accepted`/`delivered` messages whose TTL elapsed while the hub was down.
+/// 2. Requeues unacknowledged `delivered` messages back to `accepted` when retries remain,
+///    or marks them `failed` when retries are exhausted.
+///
+/// `acknowledged` and `in_progress` messages are never requeued to preserve idempotency.
+pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize)> {
+    let now = now_ms();
+    let expired = db
+        .execute(
+            "UPDATE agent_messages
+             SET state = 'expired', error_text = 'message TTL expired', next_retry_at = NULL, updated_at = ?1
+             WHERE state IN ('accepted', 'delivered') AND expires_at <= ?1",
+            [now],
+        )
+        .map_err(io::Error::other)?;
+    let requeued = db
+        .execute(
+            "UPDATE agent_messages
+             SET state = 'accepted', next_retry_at = ?1, updated_at = ?1
+             WHERE state = 'delivered' AND acknowledged_at IS NULL AND expires_at > ?1 AND attempt_count <= max_retries",
+            [now],
+        )
+        .map_err(io::Error::other)?;
+    let _exhausted = db
+        .execute(
+            "UPDATE agent_messages
+             SET state = 'failed', error_text = 'delivery interrupted on hub restart; max retries exhausted', next_retry_at = NULL, updated_at = ?1
+             WHERE state = 'delivered' AND acknowledged_at IS NULL AND expires_at > ?1 AND attempt_count > max_retries",
+            [now],
+        )
+        .map_err(io::Error::other)?;
+    Ok((expired, requeued))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,5 +1051,88 @@ mod tests {
         poll_inbox_in_db(&db, "worker", 10).unwrap(); // attempt 2 (> max_retries=1)
         let f2 = fail_message_in_db(&db, "msg-retry-1", "worker", "still failing", true).unwrap();
         assert_eq!(f2.state, "failed"); // exhausted!
+    }
+
+    #[test]
+    fn startup_reconcile_expires_and_requeues_unacked_delivered_only() {
+        let db = Connection::open_in_memory().unwrap();
+        audit::init(&db).unwrap();
+        metrics::init(&db).unwrap();
+        mcp_events::init(&db).unwrap();
+        sessions::init(&db).unwrap();
+        init(&db).unwrap();
+
+        register_agent_in_db(&db, "a1", "A1", "mock", vec![], json!({}), Some("online")).unwrap();
+        register_agent_in_db(&db, "a2", "A2", "mock", vec![], json!({}), Some("online")).unwrap();
+
+        let make_msg = |id: &str, max_retries: i64| {
+            send_message_in_db(
+                &db,
+                SendMessageInput {
+                    message_id: Some(id.into()),
+                    correlation_id: None,
+                    session_id: None,
+                    mcp_transport_session_id: None,
+                    event_subscription_id: None,
+                    observed_provider_thread_id: None,
+                    evidence: None,
+                    task_id: None,
+                    from_agent: "a1".into(),
+                    to_agent: "a2".into(),
+                    kind: Some("direct".into()),
+                    payload: json!({"id": id}),
+                    ttl_secs: Some(300),
+                    max_retries: Some(max_retries),
+                    retry_backoff_secs: Some(0),
+                },
+            )
+            .unwrap();
+        };
+
+        make_msg("msg-expired", 2);
+        make_msg("msg-requeue", 2);
+        make_msg("msg-exhausted", 0);
+        make_msg("msg-acked", 2);
+
+        // Deliver all 4
+        poll_inbox_in_db(&db, "a2", 10).unwrap();
+        // Ack only msg-acked
+        ack_message_in_db(&db, "msg-acked", "a2").unwrap();
+        // Force msg-expired into past TTL
+        db.execute(
+            "UPDATE agent_messages SET expires_at = 1 WHERE message_id = 'msg-expired'",
+            [],
+        )
+        .unwrap();
+
+        let (expired, requeued) = reconcile_on_startup(&db).unwrap();
+        assert_eq!(expired, 1);
+        assert_eq!(requeued, 1);
+
+        assert_eq!(
+            get_message_in_db(&db, "msg-expired")
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            get_message_in_db(&db, "msg-requeue")
+                .unwrap()
+                .unwrap()
+                .state,
+            "accepted"
+        );
+        assert_eq!(
+            get_message_in_db(&db, "msg-exhausted")
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert_eq!(
+            get_message_in_db(&db, "msg-acked").unwrap().unwrap().state,
+            "acknowledged"
+        );
     }
 }

@@ -190,7 +190,7 @@ def main():
                 expect_b("ONLINE dev-b")
 
                 # Invalid plugin ACL must be rejected with 400
-                s, _ = create_token("bad-bot", plugins="nonexistent")
+                s, _ = create_token("bad-bot", plugins="bad/plugin")
                 assert s == 400, f"expected 400 for invalid plugin ACL, got {s}"
 
                 # Create wildcard integration and scoped integration

@@ -120,6 +120,8 @@ struct RpcRequest {
     id: u64,
     op: String,
     #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
     args: Value,
     #[serde(default)]
     path: Option<String>,
@@ -249,7 +251,7 @@ impl PluginRegistry {
                     None => Err("missing required boolean: enabled".to_string()),
                 }
             }
-            op => self.dispatch(op, &args),
+            op => self.dispatch(req.plugin.as_deref(), op, &args),
         };
         let resp = match outcome {
             Ok(result) => RpcResponse {
@@ -268,7 +270,43 @@ impl PluginRegistry {
         serde_json::to_vec(&resp).unwrap()
     }
 
-    fn dispatch(&mut self, op: &str, args: &Value) -> Result<Value, String> {
+    fn dispatch(
+        &mut self,
+        plugin_filter: Option<&str>,
+        op: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if let Some(target) = plugin_filter {
+            let Some(entry) = self.plugins.iter_mut().find(|e| e.plugin.name() == target) else {
+                return Err(format!("unknown plugin: {target}"));
+            };
+            if !entry.plugin.operations().contains(&op) {
+                return Err(format!(
+                    "plugin '{target}' does not support operation '{op}'"
+                ));
+            }
+            if !entry.local_enabled {
+                return Err(format!(
+                    "plugin '{}' is disabled locally on this device",
+                    entry.plugin.name()
+                ));
+            }
+            if !entry.hub_enabled {
+                return Err(format!(
+                    "plugin '{}' is disabled by hub policy",
+                    entry.plugin.name()
+                ));
+            }
+            let res = catch_unwind(AssertUnwindSafe(|| entry.plugin.invoke(op, args)));
+            return match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let msg = format!("plugin '{}' panicked during '{}'", entry.plugin.name(), op);
+                    entry.isolated_error = Some(msg.clone());
+                    Err(msg)
+                }
+            };
+        }
         for entry in &mut self.plugins {
             if entry.plugin.operations().contains(&op) {
                 if !entry.local_enabled {
@@ -429,6 +467,7 @@ mod tests {
 
         let req = serde_json::to_vec(&json!({
             "id": 30,
+            "plugin": "demo_echo",
             "op": "word_count",
             "args": {"text": "seamless modular hub works"}
         }))
@@ -436,6 +475,22 @@ mod tests {
         let resp: Value = serde_json::from_slice(&reg.handle_request(&req)).unwrap();
         assert_eq!(resp["ok"], true, "resp={resp}");
         assert_eq!(resp["result"]["words"], 4);
+
+        // Cross-plugin scoping: requesting demo-echo op under sysinfo must be rejected.
+        reg.register(Box::new(sysinfo::SysinfoPlugin::new()), true);
+        let mismatch = serde_json::to_vec(&json!({
+            "id": 31,
+            "plugin": "sysinfo",
+            "op": "word_count",
+            "args": {"text": "blocked"}
+        }))
+        .unwrap();
+        let mismatch_resp: Value = serde_json::from_slice(&reg.handle_request(&mismatch)).unwrap();
+        assert_eq!(mismatch_resp["ok"], false);
+        assert!(mismatch_resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not support operation"));
         reg.shutdown_all();
     }
 }
