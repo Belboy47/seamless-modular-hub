@@ -162,6 +162,7 @@ mod win_impl {
     const SW_RESTORE: i32 = 9;
     const CF_UNICODETEXT: UINT = 13;
     const GMEM_MOVEABLE: UINT = 0x0002;
+    const HWND_MESSAGE: HWND = -3isize as HWND;
     const CLIPBOARD_OPEN_RETRIES: usize = 10;
     const CLIPBOARD_OPEN_RETRY_MS: u64 = 10;
 
@@ -260,6 +261,21 @@ mod win_impl {
         fn SetClipboardData(u_format: UINT, h_mem: HANDLE) -> HANDLE;
         fn GetClipboardData(u_format: UINT) -> HANDLE;
         fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
+        fn CreateWindowExW(
+            dw_ex_style: DWORD,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: DWORD,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: HWND,
+            h_menu: HANDLE,
+            h_instance: HMODULE,
+            lp_param: *mut c_void,
+        ) -> HWND;
+        fn DestroyWindow(hwnd: HWND) -> BOOL;
     }
 
     #[link(name = "kernel32")]
@@ -930,44 +946,35 @@ mod win_impl {
             }
             self.verify_desktop_session()?;
             let utf16 = crate::policy::encode_clipboard_utf16_nul(text)?;
-            let byte_len = utf16
-                .len()
-                .checked_mul(size_of::<u16>())
-                .ok_or_else(|| "clipboard buffer size overflow".to_string())?;
-            let _guard = open_clipboard_with_retry()?;
-            unsafe {
-                if EmptyClipboard() == 0 {
-                    return Err(format!(
-                        "EmptyClipboard failed (win32 error {})",
-                        GetLastError()
-                    ));
-                }
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-                if hmem.is_null() {
-                    return Err(format!(
-                        "GlobalAlloc failed for clipboard text (win32 error {})",
-                        GetLastError()
-                    ));
-                }
-                let dst = GlobalLock(hmem) as *mut u16;
-                if dst.is_null() {
-                    let err = GetLastError();
-                    let _ = GlobalFree(hmem);
-                    return Err(format!(
-                        "GlobalLock failed for clipboard text (win32 error {err})"
-                    ));
-                }
-                ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
-                let _ = GlobalUnlock(hmem);
-                let res = SetClipboardData(CF_UNICODETEXT, hmem);
-                if res.is_null() {
-                    let err = GetLastError();
-                    let _ = GlobalFree(hmem);
-                    return Err(format!(
-                        "SetClipboardData(CF_UNICODETEXT) failed (win32 error {err})"
-                    ));
+            // 1. Allocate and populate movable global memory BEFORE opening/emptying
+            //    the desktop clipboard so allocation/lock failures leave the live clipboard intact.
+            let mut mem = allocate_clipboard_utf16_mem(&utf16)?;
+            // 2. Create a valid message-only owner HWND (Win32 OpenClipboard(NULL) +
+            //    EmptyClipboard sets owner to NULL and causes SetClipboardData to fail).
+            let owner = create_clipboard_owner_window()?;
+            // 3. Scope ClipboardGuard inside owner's lifetime so CloseClipboard always
+            //    executes before DestroyWindow(owner.hwnd).
+            {
+                let _clipboard = open_clipboard_with_retry(owner.hwnd)?;
+                unsafe {
+                    if EmptyClipboard() == 0 {
+                        return Err(format!(
+                            "EmptyClipboard failed (win32 error {})",
+                            GetLastError()
+                        ));
+                    }
+                    let res = SetClipboardData(CF_UNICODETEXT, mem.as_handle());
+                    if res.is_null() {
+                        return Err(format!(
+                            "SetClipboardData(CF_UNICODETEXT) failed (win32 error {})",
+                            GetLastError()
+                        ));
+                    }
+                    // Ownership of HGLOBAL transferred to Windows on success; do not GlobalFree.
+                    mem.disarm();
                 }
             }
+            drop(owner);
             Ok(())
         }
 
@@ -976,7 +983,7 @@ mod win_impl {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             self.verify_desktop_session()?;
-            let _guard = open_clipboard_with_retry()?;
+            let _guard = open_clipboard_with_retry(ptr::null_mut())?;
             unsafe {
                 if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
                     return Ok(None);
@@ -1016,6 +1023,115 @@ mod win_impl {
         }
     }
 
+    struct GlobalMemGuard {
+        hmem: HANDLE,
+    }
+
+    impl GlobalMemGuard {
+        fn as_handle(&self) -> HANDLE {
+            self.hmem
+        }
+
+        fn disarm(&mut self) {
+            self.hmem = ptr::null_mut();
+        }
+    }
+
+    impl Drop for GlobalMemGuard {
+        fn drop(&mut self) {
+            if !self.hmem.is_null() {
+                unsafe {
+                    let _ = GlobalFree(self.hmem);
+                }
+                self.hmem = ptr::null_mut();
+            }
+        }
+    }
+
+    fn allocate_clipboard_utf16_mem(utf16: &[u16]) -> Result<GlobalMemGuard, String> {
+        let byte_len = utf16
+            .len()
+            .checked_mul(size_of::<u16>())
+            .ok_or_else(|| "clipboard buffer size overflow".to_string())?;
+        if byte_len == 0 {
+            return Err("clipboard UTF-16 buffer must include NUL terminator".to_string());
+        }
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                return Err(format!(
+                    "GlobalAlloc failed for clipboard text (win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let guard = GlobalMemGuard { hmem };
+            let dst = GlobalLock(guard.as_handle()) as *mut u16;
+            if dst.is_null() {
+                return Err(format!(
+                    "GlobalLock failed for clipboard text (win32 error {})",
+                    GetLastError()
+                ));
+            }
+            ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+            let _ = GlobalUnlock(guard.as_handle());
+            Ok(guard)
+        }
+    }
+
+    struct MessageWindowGuard {
+        hwnd: HWND,
+    }
+
+    impl Drop for MessageWindowGuard {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Creates a hidden message-only window (`HWND_MESSAGE`) using the built-in `STATIC`
+    /// system class so `OpenClipboard(hwnd)` + `EmptyClipboard()` establishes a valid
+    /// non-NULL clipboard owner as required by Win32 `SetClipboardData`.
+    fn create_clipboard_owner_window() -> Result<MessageWindowGuard, String> {
+        // "STATIC\0" in UTF-16
+        const STATIC_CLASS: [u16; 7] = [
+            b'S' as u16,
+            b'T' as u16,
+            b'A' as u16,
+            b'T' as u16,
+            b'I' as u16,
+            b'C' as u16,
+            0,
+        ];
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                STATIC_CLASS.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return Err(format!(
+                    "CreateWindowExW(HWND_MESSAGE) failed for clipboard owner (win32 error {})",
+                    GetLastError()
+                ));
+            }
+            Ok(MessageWindowGuard { hwnd })
+        }
+    }
+
     struct ClipboardGuard;
 
     impl Drop for ClipboardGuard {
@@ -1026,11 +1142,11 @@ mod win_impl {
         }
     }
 
-    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+    fn open_clipboard_with_retry(owner_hwnd: HWND) -> Result<ClipboardGuard, String> {
         let mut last_err: DWORD = 0;
         for attempt in 0..CLIPBOARD_OPEN_RETRIES {
             unsafe {
-                if OpenClipboard(ptr::null_mut()) != 0 {
+                if OpenClipboard(owner_hwnd) != 0 {
                     return Ok(ClipboardGuard);
                 }
                 last_err = GetLastError();
@@ -1042,5 +1158,50 @@ mod win_impl {
         Err(format!(
             "OpenClipboard failed after {CLIPBOARD_OPEN_RETRIES} attempts (clipboard busy or inaccessible, win32 error {last_err})"
         ))
+    }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn clipboard_owner_message_window_creates_valid_hwnd_and_destroys_on_drop() {
+            // Exercises real Win32 message-only HWND lifecycle without touching the live clipboard.
+            let owner = create_clipboard_owner_window().expect("create message-only HWND");
+            let raw_hwnd = owner.hwnd;
+            assert!(!raw_hwnd.is_null());
+            unsafe {
+                assert_ne!(IsWindow(raw_hwnd), 0);
+                assert_eq!(IsWindowVisible(raw_hwnd), 0);
+            }
+            drop(owner);
+            unsafe {
+                assert_eq!(IsWindow(raw_hwnd), 0);
+            }
+        }
+
+        #[test]
+        fn clipboard_global_mem_populates_exact_utf16_nul_and_frees_on_drop() {
+            // Exercises real Win32 GMEM_MOVEABLE allocation/populate/unlock/free without touching the live clipboard.
+            let sample = "Line 1\n\u{0633}\u{0644}\u{0627}\u{0645} \u{1F680}\r\nLine 3";
+            let utf16 = crate::policy::encode_clipboard_utf16_nul(sample).unwrap();
+            let mem = allocate_clipboard_utf16_mem(&utf16).expect("allocate movable memory");
+            unsafe {
+                let hmem = mem.as_handle();
+                assert!(!hmem.is_null());
+                assert!(GlobalSize(hmem) >= utf16.len() * size_of::<u16>());
+                let ptr = GlobalLock(hmem) as *const u16;
+                assert!(!ptr.is_null());
+                let copied = std::slice::from_raw_parts(ptr, utf16.len()).to_vec();
+                let _ = GlobalUnlock(hmem);
+                assert_eq!(copied, utf16);
+                assert_eq!(
+                    crate::policy::decode_clipboard_utf16_nul(&copied).unwrap(),
+                    sample
+                );
+            }
+            // Drop calls GlobalFree cleanly since ownership was not transferred.
+            drop(mem);
+        }
     }
 }
