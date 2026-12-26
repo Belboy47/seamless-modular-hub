@@ -100,4 +100,9 @@ pub trait InputBackend {
     /// Atomically dispatches the full UTF-16 down+up sequence for one Unicode scalar value
     /// in a single backend call, returning the exact number of dispatched input events.
     fn send_unicode_char_tap(&mut self, ch: char) -> Result<usize, String>;
+    /// Writes exact UTF-8 text to the Windows clipboard as `CF_UNICODETEXT` (UTF-16).
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), String>;
+    /// Reads exact UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`), or `Ok(None)`
+    /// when no Unicode text format is currently present.
+    fn get_clipboard_text(&self) -> Result<Option<String>, String>;
 }

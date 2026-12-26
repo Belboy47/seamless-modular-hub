@@ -12,11 +12,12 @@ use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
 use policy::{
     check_blocked_shortcut, interpolate_drag_points, parse_key, resolve_desktop_point,
     resolve_drag_step_delay_ms, resolve_target_point, resolve_type_text_delay_ms,
-    validate_scroll_deltas, validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton,
-    SessionScope, TargetWindowSpec, DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
-    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_DRAG_POINTS, MAX_DRAG_STEPS,
-    MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS,
-    MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
+    validate_clipboard_text, validate_scroll_deltas, validate_unicode_text, LocalOperatorSession,
+    ModifierKey, MouseButton, SessionScope, TargetWindowSpec, DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
+    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_CLIPBOARD_BYTES, MAX_DELAY_MS, MAX_DRAG_POINTS,
+    MAX_DRAG_STEPS, MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS,
+    MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
+    MIN_NATIVE_TYPE_DELAY_MS,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -143,7 +144,8 @@ fn handle_op(
                     "max_drag_steps": MAX_DRAG_STEPS,
                     "default_native_drag_step_delay_ms": DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
                     "max_modifiers": MAX_MODIFIERS,
-                    "max_native_session_secs": MAX_NATIVE_SESSION_SECS
+                    "max_native_session_secs": MAX_NATIVE_SESSION_SECS,
+                    "max_clipboard_bytes": MAX_CLIPBOARD_BYTES
                 }
             }))
         }
@@ -154,6 +156,8 @@ fn handle_op(
         "mouse_scroll" => handle_mouse_scroll(backend, session_loader, args),
         "key_press" => handle_key_press(backend, session_loader, args),
         "type_text" => handle_type_text(backend, session_loader, args),
+        "set_clipboard_text" => handle_set_clipboard_text(backend, session_loader, args),
+        "get_clipboard_text" => handle_get_clipboard_text(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -751,6 +755,80 @@ fn handle_type_text(
     }))
 }
 
+fn handle_set_clipboard_text(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string 'text'".to_string())?;
+    let metrics = validate_clipboard_text(text)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_desktop(require_native_session)?;
+    check_deadline(started)?;
+
+    backend.set_clipboard_text(text)?;
+
+    // Never return or log clipboard text contents; return counts and status metadata only.
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "set_clipboard_text",
+        "scope": session.scope.as_str(),
+        "utf8_bytes": metrics.utf8_bytes,
+        "utf16_units": metrics.utf16_units,
+        "chars_count": metrics.chars_count,
+        "line_count": metrics.line_count
+    }))
+}
+
+fn handle_get_clipboard_text(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    _args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_desktop(require_native_session)?;
+    check_deadline(started)?;
+
+    match backend.get_clipboard_text()? {
+        Some(text) => {
+            let metrics = validate_clipboard_text(&text)?;
+            Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "get_clipboard_text",
+                "scope": session.scope.as_str(),
+                "has_text": true,
+                "text": text,
+                "utf8_bytes": metrics.utf8_bytes,
+                "utf16_units": metrics.utf16_units,
+                "chars_count": metrics.chars_count,
+                "line_count": metrics.line_count
+            }))
+        }
+        None => Ok(json!({
+            "backend": backend.backend_kind(),
+            "op": "get_clipboard_text",
+            "scope": session.scope.as_str(),
+            "has_text": false,
+            "text": Value::Null,
+            "utf8_bytes": 0,
+            "utf16_units": 0,
+            "chars_count": 0,
+            "line_count": 0
+        })),
+    }
+}
+
 fn main() {
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
@@ -788,6 +866,8 @@ fn main() {
                 | "mouse_scroll"
                 | "key_press"
                 | "type_text"
+                | "set_clipboard_text"
+                | "get_clipboard_text"
         )
     {
         // Obvious local operator terminal indication (never logs typed text or args).
@@ -2197,5 +2277,179 @@ mod tests {
                 down: false,
             })
         );
+    }
+
+    fn desktop_consented_session() -> LocalOperatorSession {
+        let mut s = consented_session();
+        s.scope = SessionScope::Desktop;
+        s.allowed_hwnd = None;
+        s.allowed_pid = None;
+        s
+    }
+
+    #[test]
+    fn clipboard_unicode_multiline_roundtrip_and_policy_guards() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+
+        // session_status advertises max_clipboard_bytes bound.
+        let st = handle_op(&mut backend, &desk_sess, "session_status", &json!({})).unwrap();
+        assert_eq!(st["bounds"]["max_clipboard_bytes"], MAX_CLIPBOARD_BYTES);
+
+        // Empty clipboard returns has_text=false, text=null.
+        let empty = handle_op(&mut backend, &desk_sess, "get_clipboard_text", &json!({})).unwrap();
+        assert_eq!(empty["has_text"], false);
+        assert!(empty["text"].is_null());
+        assert_eq!(empty["utf8_bytes"], 0);
+
+        // Synthetic Unicode + multiline (LF + CRLF, Persian, CJK, emoji surrogate pairs, quotes).
+        let sample = "Line 1: Hello, world!\nLine 2: \u{0633}\u{0644}\u{0627}\u{0645} \u{2014} \u{65E5}\u{672C}\u{8A9E} \u{1F680}\u{1F389}\r\nLine 3: \"exact\" \\ 'quotes'";
+        let set_res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": sample }),
+        )
+        .unwrap();
+        assert_eq!(set_res["op"], "set_clipboard_text");
+        assert_eq!(set_res["scope"], "desktop");
+        assert_eq!(set_res["utf8_bytes"], sample.len());
+        assert_eq!(set_res["utf16_units"], sample.encode_utf16().count());
+        assert_eq!(set_res["chars_count"], sample.chars().count());
+        assert_eq!(set_res["line_count"], 3);
+        // Response must never echo clipboard contents.
+        assert!(set_res.get("text").is_none());
+        assert!(!set_res.to_string().contains("Hello"));
+        assert_eq!(
+            backend.events.last(),
+            Some(&MockEvent::ClipboardSet {
+                utf8_bytes: sample.len(),
+                utf16_units: sample.encode_utf16().count(),
+            })
+        );
+
+        // Deliberate get_clipboard_text returns exact original Unicode + multiline text.
+        let got = handle_op(&mut backend, &desk_sess, "get_clipboard_text", &json!({})).unwrap();
+        assert_eq!(got["has_text"], true);
+        assert_eq!(got["text"], sample);
+        assert_eq!(got["utf8_bytes"], sample.len());
+        assert_eq!(got["utf16_units"], sample.encode_utf16().count());
+        assert_eq!(got["line_count"], 3);
+
+        // Empty string roundtrip is permitted.
+        let set_empty = handle_op(
+            &mut backend,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": "" }),
+        )
+        .unwrap();
+        assert_eq!(set_empty["utf8_bytes"], 0);
+        assert_eq!(set_empty["line_count"], 0);
+        let got_empty =
+            handle_op(&mut backend, &desk_sess, "get_clipboard_text", &json!({})).unwrap();
+        assert_eq!(got_empty["has_text"], true);
+        assert_eq!(got_empty["text"], "");
+
+        // Embedded NUL is rejected without echoing text.
+        let nul_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": "secret-before\0secret-after" }),
+        )
+        .unwrap_err();
+        assert!(nul_err.contains("NUL"), "err={nul_err}");
+        assert!(!nul_err.contains("secret"));
+
+        // Oversized payload (> MAX_CLIPBOARD_BYTES) is rejected without echoing text.
+        let oversized = "Z".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let big_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": oversized }),
+        )
+        .unwrap_err();
+        assert!(big_err.contains("exceeds maximum size"), "err={big_err}");
+        assert!(!big_err.contains("ZZZZ"));
+
+        // Window-scoped session cannot use desktop clipboard ops.
+        let win_sess = || consented_session();
+        let scope_err = handle_op(
+            &mut backend,
+            &win_sess,
+            "set_clipboard_text",
+            &json!({ "text": "blocked" }),
+        )
+        .unwrap_err();
+        assert!(scope_err.contains("desktop session scope"), "err={scope_err}");
+        let scope_get_err =
+            handle_op(&mut backend, &win_sess, "get_clipboard_text", &json!({})).unwrap_err();
+        assert!(
+            scope_get_err.contains("desktop session scope"),
+            "err={scope_get_err}"
+        );
+
+        // Stopped desktop session is rejected.
+        let stopped_sess = || {
+            let mut s = desktop_consented_session();
+            s.stop_engaged = true;
+            s
+        };
+        let stop_err = handle_op(
+            &mut backend,
+            &stopped_sess,
+            "set_clipboard_text",
+            &json!({ "text": "stopped" }),
+        )
+        .unwrap_err();
+        assert!(stop_err.contains("stopped"), "err={stop_err}");
+
+        // Expired desktop session is rejected.
+        let expired_sess = || {
+            let mut s = desktop_consented_session();
+            s.expires_at = Some(s.now_secs.saturating_sub(1));
+            s
+        };
+        let exp_err = handle_op(
+            &mut backend,
+            &expired_sess,
+            "set_clipboard_text",
+            &json!({ "text": "expired" }),
+        )
+        .unwrap_err();
+        assert!(exp_err.contains("expired"), "err={exp_err}");
+
+        // Locked desktop is rejected.
+        let mut locked = MockInputBackend::new(true, None);
+        let lock_err = handle_op(
+            &mut locked,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": "locked" }),
+        )
+        .unwrap_err();
+        assert!(lock_err.contains("locked"), "err={lock_err}");
+
+        // Simulated Win32 clipboard contention error propagates cleanly without echoing text.
+        backend.clipboard_error = Some("OpenClipboard failed after 10 attempts".to_string());
+        let busy_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "set_clipboard_text",
+            &json!({ "text": "sensitive-msg" }),
+        )
+        .unwrap_err();
+        assert!(busy_err.contains("OpenClipboard"), "err={busy_err}");
+        assert!(!busy_err.contains("sensitive-msg"));
+
+        // Direct UTF-16 NUL padding & invalid surrogate checks.
+        let mut padded = policy::encode_clipboard_utf16_nul(sample).unwrap();
+        padded.extend_from_slice(&[0x0041, 0x0042]); // trailing garbage after NUL
+        assert_eq!(policy::decode_clipboard_utf16_nul(&padded).unwrap(), sample);
+        let bad_surrogate = [0xD800u16, 0x0000u16];
+        let sur_err = policy::decode_clipboard_utf16_nul(&bad_surrogate).unwrap_err();
+        assert!(sur_err.contains("UTF-16"), "err={sur_err}");
     }
 }

@@ -280,9 +280,9 @@ Write-Host "==================================================================" 
 Write-Host ""
 
 $consentPrompt = if ($Terminal -and $guiEnabled -and $guiScope -eq 'desktop') {
-    "Confirm FULL INTERACTIVE DESKTOP capture/input (ordinary apps; elevated/secure desktop blocked) AND local-user terminal execution in '$resolvedTerminalRoot' are approved. Type YES-CONSENT to start (anything else aborts)"
+    "Confirm FULL INTERACTIVE DESKTOP capture/input/clipboard (ordinary apps; elevated/secure desktop blocked) AND local-user terminal execution in '$resolvedTerminalRoot' are approved. Type YES-CONSENT to start (anything else aborts)"
 } elseif ($guiEnabled -and $guiScope -eq 'desktop') {
-    "Confirm FULL INTERACTIVE DESKTOP capture/input (ordinary apps; elevated/secure desktop blocked) is approved. Type YES-CONSENT to start (anything else aborts)"
+    "Confirm FULL INTERACTIVE DESKTOP capture/input/clipboard (ordinary apps; elevated/secure desktop blocked) is approved. Type YES-CONSENT to start (anything else aborts)"
 } elseif ($Terminal -and $guiEnabled) {
     "Confirm GUI target is benign AND local-user terminal execution in '$resolvedTerminalRoot' is approved. Type YES-CONSENT to start (anything else aborts)"
 } elseif ($Terminal) {
@@ -338,7 +338,7 @@ try {
             id = 'windows_gui_input'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
             description = 'Windows-first interactive mouse/keyboard input plugin (staging isolated)'
             default_enabled = $false
-            operations = @('session_status', 'focus_window', 'mouse_move', 'mouse_click', 'mouse_drag', 'mouse_scroll', 'key_press', 'type_text')
+            operations = @('session_status', 'focus_window', 'mouse_move', 'mouse_click', 'mouse_drag', 'mouse_scroll', 'key_press', 'type_text', 'set_clipboard_text', 'get_clipboard_text')
             command = @($inputExe)
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)

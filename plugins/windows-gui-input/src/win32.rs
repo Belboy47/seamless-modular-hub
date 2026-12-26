@@ -102,6 +102,14 @@ impl InputBackend for RealWindowsInputBackend {
     fn send_unicode_char_tap(&mut self, _ch: char) -> Result<usize, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
+
+    fn set_clipboard_text(&mut self, _text: &str) -> Result<(), String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
 }
 
 #[cfg(windows)]
@@ -152,6 +160,10 @@ mod win_impl {
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const GA_ROOT: UINT = 2;
     const SW_RESTORE: i32 = 9;
+    const CF_UNICODETEXT: UINT = 13;
+    const GMEM_MOVEABLE: UINT = 0x0002;
+    const CLIPBOARD_OPEN_RETRIES: usize = 10;
+    const CLIPBOARD_OPEN_RETRY_MS: u64 = 10;
 
     const NATIVE_GATE_MSG: &str = "native Win32 SendInput execution is gated off by default (Win32 SendInput targets the shared desktop input queue and cannot prevent microsecond focus-change races; set SMH_GUI_INPUT_ALLOW_NATIVE=1 locally only for operator-supervised benign-window staging)";
 
@@ -242,6 +254,12 @@ mod win_impl {
         fn GetAncestor(hwnd: HWND, ga_flags: UINT) -> HWND;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SendInput(c_inputs: UINT, p_inputs: *const INPUT, cb_size: i32) -> UINT;
+        fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
+        fn CloseClipboard() -> BOOL;
+        fn EmptyClipboard() -> BOOL;
+        fn SetClipboardData(u_format: UINT, h_mem: HANDLE) -> HANDLE;
+        fn GetClipboardData(u_format: UINT) -> HANDLE;
+        fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
     }
 
     #[link(name = "kernel32")]
@@ -254,6 +272,12 @@ mod win_impl {
             dw_process_id: DWORD,
         ) -> HANDLE;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HANDLE;
+        fn GlobalFree(h_mem: HANDLE) -> HANDLE;
+        fn GlobalLock(h_mem: HANDLE) -> *mut c_void;
+        fn GlobalUnlock(h_mem: HANDLE) -> BOOL;
+        fn GlobalSize(h_mem: HANDLE) -> usize;
+        fn GetLastError() -> DWORD;
     }
 
     #[link(name = "advapi32")]
@@ -899,5 +923,124 @@ mod win_impl {
                 dispatch_inputs_count(&list)
             })
         }
+
+        fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+            if !self.native_execution_allowed {
+                return Err(NATIVE_GATE_MSG.to_string());
+            }
+            self.verify_desktop_session()?;
+            let utf16 = crate::policy::encode_clipboard_utf16_nul(text)?;
+            let byte_len = utf16
+                .len()
+                .checked_mul(size_of::<u16>())
+                .ok_or_else(|| "clipboard buffer size overflow".to_string())?;
+            let _guard = open_clipboard_with_retry()?;
+            unsafe {
+                if EmptyClipboard() == 0 {
+                    return Err(format!(
+                        "EmptyClipboard failed (win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+                if hmem.is_null() {
+                    return Err(format!(
+                        "GlobalAlloc failed for clipboard text (win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                let dst = GlobalLock(hmem) as *mut u16;
+                if dst.is_null() {
+                    let err = GetLastError();
+                    let _ = GlobalFree(hmem);
+                    return Err(format!(
+                        "GlobalLock failed for clipboard text (win32 error {err})"
+                    ));
+                }
+                ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+                let _ = GlobalUnlock(hmem);
+                let res = SetClipboardData(CF_UNICODETEXT, hmem);
+                if res.is_null() {
+                    let err = GetLastError();
+                    let _ = GlobalFree(hmem);
+                    return Err(format!(
+                        "SetClipboardData(CF_UNICODETEXT) failed (win32 error {err})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+            if !self.native_execution_allowed {
+                return Err(NATIVE_GATE_MSG.to_string());
+            }
+            self.verify_desktop_session()?;
+            let _guard = open_clipboard_with_retry()?;
+            unsafe {
+                if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                    return Ok(None);
+                }
+                let hmem = GetClipboardData(CF_UNICODETEXT);
+                if hmem.is_null() {
+                    return Ok(None);
+                }
+                let size_bytes = GlobalSize(hmem);
+                if size_bytes < size_of::<u16>() {
+                    return Ok(None);
+                }
+                let src = GlobalLock(hmem) as *const u16;
+                if src.is_null() {
+                    return Err(format!(
+                        "GlobalLock failed while reading clipboard (win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                let total_units = size_bytes / size_of::<u16>();
+                let max_scan_units = crate::policy::MAX_CLIPBOARD_BYTES.saturating_add(1);
+                let scan_len = total_units.min(max_scan_units);
+                let slice = std::slice::from_raw_parts(src, scan_len);
+                let nul_pos = slice.iter().position(|&u| u == 0);
+                let units = if nul_pos.is_none() && total_units >= max_scan_units {
+                    let _ = GlobalUnlock(hmem);
+                    return Err(format!(
+                        "clipboard text exceeds maximum size ({} UTF-8 bytes)",
+                        crate::policy::MAX_CLIPBOARD_BYTES
+                    ));
+                } else {
+                    slice[..nul_pos.unwrap_or(slice.len())].to_vec()
+                };
+                let _ = GlobalUnlock(hmem);
+                crate::policy::decode_clipboard_utf16_nul(&units).map(Some)
+            }
+        }
+    }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+        let mut last_err: DWORD = 0;
+        for attempt in 0..CLIPBOARD_OPEN_RETRIES {
+            unsafe {
+                if OpenClipboard(ptr::null_mut()) != 0 {
+                    return Ok(ClipboardGuard);
+                }
+                last_err = GetLastError();
+            }
+            if attempt + 1 < CLIPBOARD_OPEN_RETRIES {
+                std::thread::sleep(std::time::Duration::from_millis(CLIPBOARD_OPEN_RETRY_MS));
+            }
+        }
+        Err(format!(
+            "OpenClipboard failed after {CLIPBOARD_OPEN_RETRIES} attempts (clipboard busy or inaccessible, win32 error {last_err})"
+        ))
     }
 }

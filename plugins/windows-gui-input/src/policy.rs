@@ -30,6 +30,12 @@ pub const DEFAULT_NATIVE_DRAG_STEP_DELAY_MS: u64 = 4;
 pub const MAX_MODIFIERS: usize = 3;
 /// Maximum allowed future expiry window (seconds) for an operator-supervised native session.
 pub const MAX_NATIVE_SESSION_SECS: u64 = 1_800;
+/// Maximum UTF-8 byte length for explicit clipboard text operations (fits safely
+/// inside SMH's 64 KiB client/hub RPC frame with JSON escaping and envelope).
+pub const MAX_CLIPBOARD_BYTES: usize = 32_768;
+/// Maximum JSON-encoded string length for `get_clipboard_text` responses so even
+/// heavily escaped control-character payloads cannot exceed the 64 KiB RPC frame.
+pub const MAX_CLIPBOARD_JSON_BYTES: usize = 48_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RectPx {
@@ -523,6 +529,67 @@ pub fn interpolate_drag_points(
         pts.push((px as i32, py as i32));
     }
     Ok(pts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardTextMetrics {
+    pub utf8_bytes: usize,
+    pub utf16_units: usize,
+    pub chars_count: usize,
+    pub line_count: usize,
+}
+
+/// Validates bounded exact UTF-8 text for Windows `CF_UNICODETEXT` clipboard operations.
+/// Never logs or echoes the text content in error messages.
+pub fn validate_clipboard_text(text: &str) -> Result<ClipboardTextMetrics, String> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(format!(
+            "clipboard text exceeds maximum size ({MAX_CLIPBOARD_BYTES} UTF-8 bytes)"
+        ));
+    }
+    if text.contains('\0') {
+        return Err("clipboard text must not contain NUL characters".to_string());
+    }
+    let utf16_units = text.encode_utf16().count();
+    let chars_count = text.chars().count();
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    };
+    Ok(ClipboardTextMetrics {
+        utf8_bytes: text.len(),
+        utf16_units,
+        chars_count,
+        line_count,
+    })
+}
+
+/// Encodes validated UTF-8 text into a NUL-terminated UTF-16 buffer for Win32 `CF_UNICODETEXT`.
+pub fn encode_clipboard_utf16_nul(text: &str) -> Result<Vec<u16>, String> {
+    let metrics = validate_clipboard_text(text)?;
+    let mut out = Vec::with_capacity(metrics.utf16_units + 1);
+    out.extend(text.encode_utf16());
+    out.push(0);
+    Ok(out)
+}
+
+/// Decodes a Win32 `CF_UNICODETEXT` UTF-16 buffer (stopping at the first NUL terminator)
+/// into exact UTF-8 and enforces both byte and JSON-frame bounds without echoing content.
+pub fn decode_clipboard_utf16_nul(units: &[u16]) -> Result<String, String> {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    let text = String::from_utf16(&units[..end])
+        .map_err(|_| "clipboard CF_UNICODETEXT contains invalid UTF-16 surrogate data".to_string())?;
+    validate_clipboard_text(&text)?;
+    let json_len = serde_json::to_string(&text)
+        .map_err(|_| "failed to measure clipboard text JSON size".to_string())?
+        .len();
+    if json_len > MAX_CLIPBOARD_JSON_BYTES {
+        return Err(format!(
+            "clipboard text JSON representation exceeds maximum RPC-safe size ({MAX_CLIPBOARD_JSON_BYTES} bytes)"
+        ));
+    }
+    Ok(text)
 }
 
 /// Validates signed scroll deltas using safe range checks (never `.abs()`, avoiding `i64::MIN` overflow).

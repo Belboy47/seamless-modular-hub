@@ -27,6 +27,7 @@ pub enum MockEvent {
     MouseScroll(i32, i32),
     Key { vk: u16, down: bool },
     Unicode { down: bool }, // intentionally omits raw char to prevent text logging
+    ClipboardSet { utf8_bytes: usize, utf16_units: usize }, // intentionally omits raw text
 }
 
 pub struct MockInputBackend {
@@ -41,6 +42,8 @@ pub struct MockInputBackend {
     pub occluding_hit_target: Option<(u64, u32)>,
     pub permitted_child_hwnd: Option<u64>,
     pub shift_bounds_after_move: Option<(i32, i32)>,
+    pub clipboard_text: Option<String>,
+    pub clipboard_error: Option<String>,
 }
 
 fn parse_pair_i32(raw: &str) -> Option<(i32, i32)> {
@@ -183,6 +186,8 @@ impl MockInputBackend {
             occluding_hit_target: None,
             permitted_child_hwnd: None,
             shift_bounds_after_move: None,
+            clipboard_text: None,
+            clipboard_error: None,
         }
     }
 
@@ -516,5 +521,45 @@ impl InputBackend for MockInputBackend {
             self.events.push(MockEvent::Unicode { down });
         }
         Ok(seq.len())
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+        if self.locked_desktop {
+            return Err(
+                "interactive desktop is unavailable, locked, or on a secure desktop".to_string(),
+            );
+        }
+        if let Some(ref err) = self.clipboard_error {
+            return Err(err.clone());
+        }
+        let encoded = crate::policy::encode_clipboard_utf16_nul(text)?;
+        let utf16_units = encoded.len().saturating_sub(1);
+        let decoded = crate::policy::decode_clipboard_utf16_nul(&encoded)?;
+        let utf8_bytes = decoded.len();
+        self.clipboard_text = Some(decoded);
+        self.events.push(MockEvent::ClipboardSet {
+            utf8_bytes,
+            utf16_units,
+        });
+        Ok(())
+    }
+
+    fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+        if self.locked_desktop {
+            return Err(
+                "interactive desktop is unavailable, locked, or on a secure desktop".to_string(),
+            );
+        }
+        if let Some(ref err) = self.clipboard_error {
+            return Err(err.clone());
+        }
+        match &self.clipboard_text {
+            None => Ok(None),
+            Some(text) => {
+                let encoded = crate::policy::encode_clipboard_utf16_nul(text)?;
+                let decoded = crate::policy::decode_clipboard_utf16_nul(&encoded)?;
+                Ok(Some(decoded))
+            }
+        }
     }
 }
