@@ -2,7 +2,12 @@
 //! Never accesses real Windows desktops, monitors, or user windows.
 
 use crate::codec::RawRgbImage;
-use crate::uia::{filter_and_bound_nodes, InspectWindowOptions, RawUiNode, WindowTextInspection};
+use crate::uia::{
+    evaluate_control_value_match, filter_and_bound_nodes, is_password_like_control,
+    ControlValuePatternStatus, ControlValueVerification, InspectWindowOptions, RawUiNode,
+    UiaResolutionDiagnostics, VerifiedControlElement, VerifyControlValueRequest,
+    WindowTextInspection, MAX_VERIFY_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW,
+};
 use crate::win32::{
     validate_capture_bounds, CapturedFrame, DisplayInfo, GuiBackend, RectPx, WindowInfo,
 };
@@ -394,4 +399,230 @@ impl GuiBackend for MockGuiBackend {
             nodes,
         })
     }
+
+    fn verify_control_value(
+        &self,
+        hwnd: u64,
+        req: &VerifyControlValueRequest,
+    ) -> Result<ControlValueVerification, String> {
+        let windows = self.list_windows()?;
+        let w = windows
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+            .ok_or_else(|| format!("window hwnd {hwnd} not found"))?;
+        if w.is_minimized || !w.is_visible {
+            return Err(format!("window hwnd {hwnd} is minimized or not visible"));
+        }
+        if w.pid != req.expected_pid {
+            return Err(format!(
+                "window hwnd {hwnd} pid mismatch: expected {}, actual {}",
+                req.expected_pid, w.pid
+            ));
+        }
+
+        struct MockControl {
+            role: &'static str,
+            name: &'static str,
+            automation_id: &'static str,
+            bounds_px: RectPx,
+            is_offscreen: bool,
+            is_password: bool,
+            value_source: &'static str,
+            value: String,
+        }
+
+        let controls = vec![
+            MockControl {
+                role: "Edit",
+                name: "Composer",
+                automation_id: "composer",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 160, width: 220, height: 32 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "Draft message body".to_string(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "LongComposer",
+                automation_id: "long-composer",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 200, width: 220, height: 64 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "text_pattern",
+                value: mock_long_unicode_draft(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "OversizedComposer",
+                automation_id: "oversized-composer",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 280, width: 220, height: 64 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "A".repeat(MAX_VERIFY_VALUE_UTF8_BYTES + 1024),
+            },
+            MockControl {
+                role: "Edit",
+                name: "Secret Token",
+                automation_id: "secret-token",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 360, width: 120, height: 24 },
+                is_offscreen: false,
+                is_password: true,
+                value_source: "value_pattern",
+                value: "top-secret-password-123".to_string(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "Account Password",
+                automation_id: "account-password",
+                bounds_px: RectPx { x: w.bounds_px.x + 140, y: w.bounds_px.y + 360, width: 120, height: 24 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "another-secret-456".to_string(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "OffscreenComposer",
+                automation_id: "offscreen-composer",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 900, width: 200, height: 24 },
+                is_offscreen: true,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "hidden text".to_string(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "DuplicateEdit",
+                automation_id: "dup-1",
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 400, width: 100, height: 24 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "first".to_string(),
+            },
+            MockControl {
+                role: "Edit",
+                name: "DuplicateEdit",
+                automation_id: "dup-2",
+                bounds_px: RectPx { x: w.bounds_px.x + 120, y: w.bounds_px.y + 400, width: 100, height: 24 },
+                is_offscreen: false,
+                is_password: false,
+                value_source: "value_pattern",
+                value: "second".to_string(),
+            },
+        ];
+
+        let mut diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            total_descendants: controls.len(),
+            role_matches: 0,
+            offscreen_or_hr_skipped: 0,
+            password_or_hr_skipped: 0,
+            name_matches: 0,
+            automation_id_matches: 0,
+            bounds_matches: 0,
+            final_matches: 0,
+            sample_candidates: Vec::new(),
+        };
+
+        let mut matched: Vec<&MockControl> = Vec::new();
+        for c in &controls {
+            if !c.role.eq_ignore_ascii_case(req.selector.role.trim()) {
+                continue;
+            }
+            diag.role_matches += 1;
+            if is_password_like_control(c.role, c.name, c.is_password) {
+                diag.password_or_hr_skipped += 1;
+                continue;
+            }
+            if c.is_offscreen || c.bounds_px.width == 0 || c.bounds_px.height == 0 {
+                diag.offscreen_or_hr_skipped += 1;
+                continue;
+            }
+            let name_ok = match req.selector.name.as_deref() {
+                Some(exp) if !exp.is_empty() => c.name == exp,
+                _ => true,
+            };
+            if name_ok && req.selector.name.as_deref().is_some_and(|v| !v.is_empty()) {
+                diag.name_matches += 1;
+            }
+            let id_ok = match req.selector.automation_id.as_deref() {
+                Some(exp) if !exp.is_empty() => c.automation_id == exp,
+                _ => true,
+            };
+            if id_ok && req.selector.automation_id.as_deref().is_some_and(|v| !v.is_empty()) {
+                diag.automation_id_matches += 1;
+            }
+            let bounds_ok = match req.selector.expected_bounds_px.as_ref() {
+                Some(exp) => c.bounds_px == *exp,
+                None => true,
+            };
+            if bounds_ok && req.selector.expected_bounds_px.is_some() {
+                diag.bounds_matches += 1;
+            }
+            if name_ok && id_ok && bounds_ok {
+                matched.push(c);
+            }
+        }
+
+        diag.final_matches = matched.len();
+        if matched.is_empty() {
+            return Err(format!(
+                "verify_control_value found no matching visible non-password control in hwnd {hwnd} ({})",
+                diag.compact_summary()
+            ));
+        }
+        if matched.len() > 1 {
+            return Err(format!(
+                "verify_control_value matched {} controls in hwnd {hwnd}; refine selector ({})",
+                matched.len(),
+                diag.compact_summary()
+            ));
+        }
+
+        let c = matched[0];
+        let cmp = evaluate_control_value_match(
+            &c.value,
+            false,
+            req.expected_value.as_deref(),
+            &req.expected_sha256,
+        );
+        Ok(ControlValueVerification {
+            window: w,
+            element: VerifiedControlElement {
+                role: c.role.to_string(),
+                name: c.name.to_string(),
+                automation_id: c.automation_id.to_string(),
+                bounds_px: c.bounds_px.clone(),
+                enabled: true,
+                focused: c.name == "Composer",
+            },
+            value_source: c.value_source.to_string(),
+            exact_match: cmp.exact_match,
+            normalized_lf_match: cmp.normalized_lf_match,
+            truncated: cmp.truncated,
+            max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
+            actual_utf8_bytes: cmp.actual_utf8_bytes,
+            expected_utf8_bytes: req.expected_utf8_bytes,
+            actual_sha256: cmp.actual_sha256,
+            expected_sha256: req.expected_sha256.clone(),
+            pattern_status: ControlValuePatternStatus {
+                value_pattern_hr: Some("0x00000000".to_string()),
+                value_get_hr: Some("0x00000000".to_string()),
+                ..Default::default()
+            },
+            diagnostics: diag,
+            elapsed_ms: 1,
+        })
+    }
+}
+
+/// Deterministic >1,000-char multiline Unicode draft used by mock tests.
+pub fn mock_long_unicode_draft() -> String {
+    let unit = "Line ? Caf? na?ve ??? ??
+";
+    unit.repeat(160) // ~5,440 UTF-8 bytes, > 4,000 chars
 }

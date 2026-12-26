@@ -62,6 +62,7 @@ fn handle_op(
         }
         "capture_screen" => handle_capture(backend, args, staging_dir),
         "inspect_window_text" => handle_inspect_window_text(backend, args),
+        "verify_control_value" => handle_verify_control_value(backend, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -488,6 +489,147 @@ fn handle_inspect_window_text(
     }
 }
 
+fn handle_verify_control_value(
+    backend: &dyn GuiBackend,
+    args: &Value,
+) -> Result<Value, String> {
+    let target_obj = args.get("target").and_then(Value::as_object);
+    let hwnd = target_obj
+        .and_then(|t| t.get("hwnd"))
+        .or_else(|| args.get("hwnd"))
+        .and_then(Value::as_u64)
+        .filter(|&h| h > 0)
+        .ok_or_else(|| {
+            "verify_control_value requires positive integer hwnd (top-level or under target.hwnd)"
+                .to_string()
+        })?;
+    let expected_pid = target_obj
+        .and_then(|t| t.get("expected_pid"))
+        .or_else(|| args.get("expected_pid"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| {
+            "verify_control_value requires positive 32-bit integer expected_pid (top-level or under target.expected_pid)"
+                .to_string()
+        })?;
+
+    let scope_env = env::var("SMH_GUI_INPUT_SCOPE").ok();
+    let allowed_hwnd_env = env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok();
+    let allowed_pid_env = env::var("SMH_GUI_INPUT_ALLOWED_PID").ok();
+    let scope_pid = enforce_window_scope_with_env(
+        hwnd,
+        scope_env.as_deref(),
+        allowed_hwnd_env.as_deref(),
+        allowed_pid_env.as_deref(),
+    )?;
+    if let Some(sp) = scope_pid {
+        if sp != expected_pid {
+            return Err(format!(
+                "expected_pid {expected_pid} does not match pinned single-window scope pid {sp}"
+            ));
+        }
+    }
+
+    let selector_val = args
+        .get("selector")
+        .ok_or_else(|| "verify_control_value requires a selector object".to_string())?;
+    let selector: uia::UiaControlSelector = serde_json::from_value(selector_val.clone())
+        .map_err(|e| format!("invalid selector: {e}"))?;
+    selector.validate()?;
+
+    let expected_value: Option<String> = match args.get("expected_value") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let text = v
+                .as_str()
+                .ok_or_else(|| "expected_value must be a UTF-8 string".to_string())?;
+            if text.len() > uia::MAX_VERIFY_VALUE_UTF8_BYTES {
+                return Err(format!(
+                    "expected_value ({} UTF-8 bytes) exceeds maximum allowed {} bytes (32 KiB)",
+                    text.len(),
+                    uia::MAX_VERIFY_VALUE_UTF8_BYTES
+                ));
+            }
+            Some(text.to_string())
+        }
+    };
+
+    let caller_sha256: Option<String> = match args.get("expected_sha256") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "expected_sha256 must be a 64-character hex string".to_string())?;
+            Some(uia::normalize_expected_sha256(raw)?)
+        }
+    };
+
+    let (expected_sha256, expected_utf8_bytes) = match (&expected_value, caller_sha256) {
+        (Some(val), Some(sha)) => {
+            let computed = uia::sha256_hex(val.as_bytes());
+            if computed != sha {
+                return Err(
+                    "expected_value SHA-256 digest does not match caller-supplied expected_sha256"
+                        .to_string(),
+                );
+            }
+            (sha, Some(val.len()))
+        }
+        (Some(val), None) => (uia::sha256_hex(val.as_bytes()), Some(val.len())),
+        (None, Some(sha)) => (sha, None),
+        (None, None) => {
+            return Err(
+                "verify_control_value requires at least one of expected_value or expected_sha256"
+                    .to_string(),
+            );
+        }
+    };
+
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => uia::DEFAULT_TIMEOUT_MS,
+        Some(v) => match v.as_u64() {
+            Some(ms) if (uia::MIN_TIMEOUT_MS..=uia::HARD_TIMEOUT_MS).contains(&ms) => ms,
+            _ => {
+                return Err(format!(
+                    "timeout_ms must be an integer between {} and {}",
+                    uia::MIN_TIMEOUT_MS,
+                    uia::HARD_TIMEOUT_MS
+                ));
+            }
+        },
+    };
+
+    let req = uia::VerifyControlValueRequest {
+        expected_pid,
+        selector,
+        expected_value,
+        expected_sha256,
+        expected_utf8_bytes,
+        timeout_ms,
+    };
+
+    let res = backend.verify_control_value(hwnd, &req)?;
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "coordinate_space": "physical_pixels",
+        "window": res.window,
+        "element": res.element,
+        "value_source": res.value_source,
+        "exact_match": res.exact_match,
+        "normalized_lf_match": res.normalized_lf_match,
+        "truncated": res.truncated,
+        "max_utf8_bytes": res.max_utf8_bytes,
+        "actual_utf8_bytes": res.actual_utf8_bytes,
+        "expected_utf8_bytes": res.expected_utf8_bytes,
+        "actual_sha256": res.actual_sha256,
+        "expected_sha256": res.expected_sha256,
+        "pattern_status": res.pattern_status,
+        "diagnostics": res.diagnostics,
+        "elapsed_ms": res.elapsed_ms,
+    }))
+}
+
 fn main() {
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
@@ -841,6 +983,13 @@ mod tests {
             ) -> Result<crate::uia::WindowTextInspection, String> {
                 Err("unused".into())
             }
+            fn verify_control_value(
+                &self,
+                _hwnd: u64,
+                _req: &crate::uia::VerifyControlValueRequest,
+            ) -> Result<crate::uia::ControlValueVerification, String> {
+                Err("unused".into())
+            }
         }
 
         let neg_stage = temp_stage_dir("neg_desktop");
@@ -1088,5 +1237,171 @@ mod tests {
         );
         assert!(crop_jpeg.len() < full_jpeg.len());
         assert!(crop_chunks < full_chunks);
+    }
+
+    #[test]
+    fn verify_control_value_unicode_multiline_long_and_sha256() {
+        let backend = mock::MockGuiBackend;
+        let long_draft = mock::mock_long_unicode_draft();
+        assert!(long_draft.chars().count() > 1_000);
+        let expected_sha = uia::sha256_hex(long_draft.as_bytes());
+
+        // 1. Exact match via expected_value (> 1,000 chars, Unicode, multiline), zero raw text leaked.
+        let res = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "selector": { "role": "Edit", "name": "LongComposer", "automation_id": "long-composer" },
+                "expected_value": long_draft
+            }),
+            None,
+        )
+        .expect("long unicode verify should succeed");
+        assert_eq!(res["exact_match"], true);
+        assert_eq!(res["normalized_lf_match"], true);
+        assert_eq!(res["truncated"], false);
+        assert_eq!(res["value_source"], "text_pattern");
+        assert_eq!(res["actual_utf8_bytes"], long_draft.len());
+        assert_eq!(res["actual_sha256"], expected_sha);
+        assert!(res.get("actual_value").is_none());
+        assert!(res.get("expected_value").is_none());
+        let serialized = res.to_string();
+        assert!(!serialized.contains("Caf?"), "raw text must not appear in response");
+
+        // 2. Digest-only match via expected_sha256 (uppercase normalized).
+        let res_sha = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "Edit", "automation_id": "long-composer" },
+                "expected_sha256": expected_sha.to_uppercase()
+            }),
+            None,
+        )
+        .expect("digest-only verify should succeed");
+        assert_eq!(res_sha["exact_match"], true);
+        assert!(res_sha["normalized_lf_match"].is_null());
+
+        // 3. Wrong value mismatch.
+        let res_wrong = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "Edit", "name": "Composer" },
+                "expected_value": "Different draft"
+            }),
+            None,
+        )
+        .expect("wrong value returns non-matching verification");
+        assert_eq!(res_wrong["exact_match"], false);
+        assert_eq!(res_wrong["normalized_lf_match"], false);
+        assert_eq!(res_wrong["truncated"], false);
+    }
+
+    #[test]
+    fn verify_control_value_truncated_never_matches_and_enforces_limits() {
+        let backend = mock::MockGuiBackend;
+        // 1. Oversized (>32 KiB) actual control value must report truncated=true and exact_match=false.
+        let prefix_32k = "A".repeat(uia::MAX_VERIFY_VALUE_UTF8_BYTES);
+        let res = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "Edit", "automation_id": "oversized-composer" },
+                "expected_value": prefix_32k
+            }),
+            None,
+        )
+        .expect("oversized control returns truncated non-match");
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["exact_match"], false);
+        assert_eq!(res["normalized_lf_match"], false);
+        assert!(res["actual_sha256"].is_null());
+        assert!(res["actual_utf8_bytes"].as_u64().unwrap() > uia::MAX_VERIFY_VALUE_UTF8_BYTES as u64);
+
+        // 2. Direct helper check: source_truncated=true NEVER matches even if prefix bytes equal expected.
+        let exp = "identical-prefix";
+        let sha = uia::sha256_hex(exp.as_bytes());
+        let cmp = uia::evaluate_control_value_match(exp, true, Some(exp), &sha);
+        assert!(cmp.truncated);
+        assert!(!cmp.exact_match);
+        assert_eq!(cmp.normalized_lf_match, Some(false));
+        assert!(cmp.actual_sha256.is_none());
+
+        // 3. CRLF vs LF comparison: exact_match=false, normalized_lf_match=true.
+        let crlf_cmp = uia::evaluate_control_value_match(
+            "line1\r\nline2",
+            false,
+            Some("line1\nline2"),
+            &uia::sha256_hex(b"line1\nline2"),
+        );
+        assert!(!crlf_cmp.truncated);
+        assert!(!crlf_cmp.exact_match);
+        assert_eq!(crlf_cmp.normalized_lf_match, Some(true));
+
+        // 4. Caller expected_value > 32 KiB rejected.
+        let too_big = "B".repeat(uia::MAX_VERIFY_VALUE_UTF8_BYTES + 1);
+        let err = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "Edit", "name": "Composer" },
+                "expected_value": too_big
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("32 KiB"));
+    }
+
+    #[test]
+    fn verify_control_value_fails_closed_on_password_offscreen_ambiguous_and_pid_mismatch() {
+        let backend = mock::MockGuiBackend;
+        for (selector, expected_err) in [
+            (json!({"role": "Edit", "name": "Secret Token"}), "no matching visible non-password"),
+            (json!({"role": "Edit", "name": "Account Password"}), "no matching visible non-password"),
+            (json!({"role": "Edit", "name": "OffscreenComposer"}), "no matching visible non-password"),
+            (json!({"role": "Edit", "name": "DuplicateEdit"}), "matched 2 controls"),
+        ] {
+            let err = handle_op(
+                &backend,
+                "verify_control_value",
+                &json!({
+                    "hwnd": 1001,
+                    "expected_pid": 4242,
+                    "selector": selector,
+                    "expected_value": "anything"
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains(expected_err), "unexpected error: {err}");
+            assert!(!err.contains("top-secret-password-123"));
+            assert!(!err.contains("another-secret-456"));
+        }
+
+        // PID mismatch fails closed.
+        let err = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 9999,
+                "selector": { "role": "Edit", "name": "Composer" },
+                "expected_value": "Draft message body"
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("pid mismatch"));
     }
 }

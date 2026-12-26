@@ -3,7 +3,8 @@
 //! dependencies so workspace builds remain offline and locked.
 
 use crate::win32::{RectPx, WindowInfo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_MAX_NODES: usize = 200;
 pub const HARD_MAX_NODES: usize = 500;
@@ -652,6 +653,720 @@ pub fn inspect_window_uia(
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let (nodes, stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
     Ok(WindowTextInspection { window, stats, nodes })
+}
+
+
+/// Maximum UTF-8 byte length accepted for exact control value verification (32 KiB).
+pub const MAX_VERIFY_VALUE_UTF8_BYTES: usize = 32 * 1024;
+/// Bounded UTF-16 code-unit ceiling passed to `IUIAutomationTextRange::GetText(maxLength)`.
+/// Reading `MAX_VERIFY_VALUE_UTF8_BYTES + 1` code units bounds cross-process allocation
+/// while guaranteeing truncation detection for any string exceeding 32 KiB UTF-8.
+pub const MAX_TEXT_RANGE_GET_TEXT_UNITS: i32 = (MAX_VERIFY_VALUE_UTF8_BYTES as i32) + 1;
+
+pub const UIA_TRAVERSAL_VIEW: &str = "FindAll(TreeScope_Descendants, TrueCondition)";
+pub const UIA_DPI_AWARENESS: &str = "per_monitor_v2";
+pub const MAX_DIAGNOSTIC_CANDIDATES: usize = 3;
+
+/// Computes lowercase hex SHA-256 using RustCrypto `sha2` (MIT OR Apache-2.0).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Validates and normalizes a caller-supplied 64-character hex SHA-256 digest.
+pub fn normalize_expected_sha256(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected_sha256 must be a 64-character hexadecimal SHA-256 digest".to_string());
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiaControlSelector {
+    pub role: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub automation_id: Option<String>,
+    #[serde(default)]
+    pub expected_bounds_px: Option<RectPx>,
+}
+
+impl UiaControlSelector {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.role.trim().is_empty() {
+            return Err("selector.role must be a non-empty UIA control role (e.g. 'Edit')".to_string());
+        }
+        let has_name = self.name.as_deref().is_some_and(|s| !s.is_empty());
+        let has_auto_id = self.automation_id.as_deref().is_some_and(|s| !s.is_empty());
+        if !has_name && !has_auto_id {
+            return Err("selector requires at least one non-empty 'name' or 'automation_id'".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyControlValueRequest {
+    pub expected_pid: u32,
+    pub selector: UiaControlSelector,
+    pub expected_value: Option<String>,
+    pub expected_sha256: String,
+    pub expected_utf8_bytes: Option<usize>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VerifiedControlElement {
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    pub bounds_px: RectPx,
+    pub enabled: bool,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UiaCandidateSummary {
+    pub role: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub automation_id: String,
+    pub bounds_px: RectPx,
+    pub offscreen_hr: String,
+    pub is_offscreen: bool,
+    pub password_hr: String,
+    pub is_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UiaResolutionDiagnostics {
+    pub traversal_view: String,
+    pub dpi_awareness: String,
+    pub total_descendants: usize,
+    pub role_matches: usize,
+    pub offscreen_or_hr_skipped: usize,
+    pub password_or_hr_skipped: usize,
+    pub name_matches: usize,
+    pub automation_id_matches: usize,
+    pub bounds_matches: usize,
+    pub final_matches: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sample_candidates: Vec<UiaCandidateSummary>,
+}
+
+impl UiaResolutionDiagnostics {
+    pub fn compact_summary(&self) -> String {
+        let mut s = format!(
+            "view={} dpi={} descendants={} role_matches={} offscreen_skipped={} password_skipped={} name_matches={} id_matches={} bounds_matches={} final_matches={}",
+            self.traversal_view, self.dpi_awareness, self.total_descendants,
+            self.role_matches, self.offscreen_or_hr_skipped, self.password_or_hr_skipped,
+            self.name_matches, self.automation_id_matches, self.bounds_matches, self.final_matches,
+        );
+        if !self.sample_candidates.is_empty() {
+            s.push_str(" candidates=[");
+            for (i, c) in self.sample_candidates.iter().enumerate() {
+                if i > 0 { s.push_str("; "); }
+                s.push_str(&format!(
+                    "{} name={:?} id={:?} bounds=({},{},{}x{}) off_hr={} off={} pw_hr={} pw={}",
+                    c.role, c.name, c.automation_id,
+                    c.bounds_px.x, c.bounds_px.y, c.bounds_px.width, c.bounds_px.height,
+                    c.offscreen_hr, c.is_offscreen, c.password_hr, c.is_password
+                ));
+            }
+            s.push(']');
+        }
+        s
+    }
+}
+
+#[cfg(windows)]
+fn truncate_diag_label(input: &str, max_chars: usize) -> String {
+    let mut out: String = input.chars().take(max_chars).collect();
+    if input.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct ControlValuePatternStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_get_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_range_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_range_get_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlValueComparison {
+    pub exact_match: bool,
+    pub normalized_lf_match: Option<bool>,
+    pub truncated: bool,
+    pub actual_utf8_bytes: usize,
+    pub actual_sha256: Option<String>,
+}
+
+/// Pure comparison helper for `verify_control_value`.
+/// Guarantees that a truncated value (`source_truncated || actual.len() > MAX_VERIFY_VALUE_UTF8_BYTES`)
+/// NEVER reports `exact_match = true` or `normalized_lf_match = Some(true)`.
+pub fn evaluate_control_value_match(
+    actual: &str,
+    source_truncated: bool,
+    expected_value: Option<&str>,
+    expected_sha256: &str,
+) -> ControlValueComparison {
+    let actual_utf8_bytes = actual.len();
+    let truncated = source_truncated || actual_utf8_bytes > MAX_VERIFY_VALUE_UTF8_BYTES;
+    if truncated {
+        return ControlValueComparison {
+            exact_match: false,
+            normalized_lf_match: expected_value.map(|_| false),
+            truncated: true,
+            actual_utf8_bytes,
+            actual_sha256: None,
+        };
+    }
+    let actual_sha = sha256_hex(actual.as_bytes());
+    let exact_match = match expected_value {
+        Some(exp) => actual.as_bytes() == exp.as_bytes() && actual_sha == expected_sha256,
+        None => actual_sha == expected_sha256,
+    };
+    let normalized_lf_match = expected_value.map(|exp| {
+        actual.replace("\r\n", "\n") == exp.replace("\r\n", "\n")
+    });
+    ControlValueComparison {
+        exact_match,
+        normalized_lf_match,
+        truncated: false,
+        actual_utf8_bytes,
+        actual_sha256: Some(actual_sha),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlValueVerification {
+    pub window: WindowInfo,
+    pub element: VerifiedControlElement,
+    pub value_source: String,
+    pub exact_match: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_lf_match: Option<bool>,
+    pub truncated: bool,
+    pub max_utf8_bytes: usize,
+    pub actual_utf8_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_utf8_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    pub expected_sha256: String,
+    pub pattern_status: ControlValuePatternStatus,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+
+#[cfg(not(windows))]
+pub fn verify_control_value_uia(
+    _window: WindowInfo,
+    _req: &VerifyControlValueRequest,
+) -> Result<ControlValueVerification, String> {
+    Err("unsupported platform: windows_gui_read requires Windows".to_string())
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+pub fn verify_control_value_uia(
+    window: WindowInfo,
+    req: &VerifyControlValueRequest,
+) -> Result<ControlValueVerification, String> {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    type HRESULT = i32;
+    type BOOL = i32;
+    type ULONG = u32;
+    type BSTR = *mut u16;
+    type HWND = *mut c_void;
+
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const RPC_E_CHANGED_MODE: HRESULT = -2147417850;
+    const TREE_SCOPE_DESCENDANTS: i32 = 4;
+    const UIA_VALUE_PATTERN_ID: i32 = 10002;
+    const UIA_TEXT_PATTERN_ID: i32 = 10014;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
+
+    const CLSID_CUI_AUTOMATION: GUID = GUID {
+        data1: 0xff48_dba4, data2: 0x60ef, data3: 0x4201,
+        data4: [0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e],
+    };
+    const IID_IUI_AUTOMATION: GUID = GUID {
+        data1: 0x30cb_e57d, data2: 0xd9d0, data3: 0x452a,
+        data4: [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee],
+    };
+    const IID_IUI_AUTOMATION_VALUE_PATTERN: GUID = GUID {
+        data1: 0xa94c_d8b1, data2: 0x0844, data3: 0x4cd6,
+        data4: [0x9d, 0x2d, 0x64, 0x05, 0x37, 0xab, 0x39, 0xe9],
+    };
+    // Windows SDK UIAutomationClient.h: IUIAutomationTextPattern
+    const IID_IUI_AUTOMATION_TEXT_PATTERN: GUID = GUID {
+        data1: 0x32eb_a289, data2: 0x3583, data3: 0x42c9,
+        data4: [0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a],
+    };
+
+    #[repr(C)]
+    struct ComUnknown { vtbl: *const *const c_void }
+    struct ComPtr(*mut ComUnknown);
+    impl ComPtr {
+        fn new(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr as *mut ComUnknown)) }
+        }
+        fn as_ptr(&self) -> *mut c_void { self.0 as *mut c_void }
+        unsafe fn vtbl_fn(&self, index: usize) -> *const c_void { *(*self.0).vtbl.add(index) }
+    }
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let release: unsafe extern "system" fn(*mut c_void) -> ULONG =
+                        std::mem::transmute(self.vtbl_fn(2));
+                    let _ = release(self.as_ptr());
+                }
+            }
+        }
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> HRESULT;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const GUID, punk_outer: *mut c_void, dw_cls_context: u32,
+            riid: *const GUID, ppv: *mut *mut c_void,
+        ) -> HRESULT;
+    }
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SysFreeString(bstr: BSTR);
+        fn SysStringLen(bstr: BSTR) -> u32;
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() }; } }
+    }
+
+    fn bstr_to_string_len_and_free(bstr: BSTR) -> (String, usize) {
+        if bstr.is_null() { return (String::new(), 0); }
+        unsafe {
+            let len = SysStringLen(bstr) as usize;
+            let slice = std::slice::from_raw_parts(bstr, len);
+            let out = String::from_utf16_lossy(slice);
+            SysFreeString(bstr);
+            (out, len)
+        }
+    }
+    fn fmt_hr(hr: HRESULT) -> String { format!("0x{:08x}", hr as u32) }
+    fn control_type_name(id: i32) -> &'static str {
+        match id {
+            50000 => "Button", 50001 => "Calendar", 50002 => "CheckBox",
+            50003 => "ComboBox", 50004 => "Edit", 50005 => "Hyperlink",
+            50006 => "Image", 50007 => "ListItem", 50008 => "List",
+            50009 => "Menu", 50010 => "MenuBar", 50011 => "MenuItem",
+            50012 => "ProgressBar", 50013 => "RadioButton", 50014 => "ScrollBar",
+            50015 => "Slider", 50016 => "Spinner", 50017 => "StatusBar",
+            50018 => "Tab", 50019 => "TabItem", 50020 => "Text",
+            50021 => "ToolBar", 50022 => "ToolTip", 50023 => "Tree",
+            50024 => "TreeItem", 50025 => "Custom", 50026 => "Group",
+            50027 => "Thumb", 50028 => "DataGrid", 50029 => "DataItem",
+            50030 => "Document", 50031 => "SplitButton", 50032 => "Window",
+            50033 => "Pane", 50034 => "Header", 50035 => "HeaderItem",
+            50036 => "Table", 50037 => "TitleBar", 50038 => "Separator",
+            50039 => "SemanticZoom", 50040 => "AppBar", _ => "Unknown",
+        }
+    }
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(req.timeout_ms);
+
+    let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+    let _com_guard = if hr_init >= 0 {
+        ComGuard(true)
+    } else if hr_init == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return Err(format!("CoInitializeEx failed with HRESULT {}", fmt_hr(hr_init)));
+    };
+
+    let mut uia_raw: *mut c_void = ptr::null_mut();
+    let hr_create = unsafe {
+        CoCreateInstance(
+            &CLSID_CUI_AUTOMATION, ptr::null_mut(), CLSCTX_INPROC_SERVER,
+            &IID_IUI_AUTOMATION, &mut uia_raw,
+        )
+    };
+    if hr_create < 0 {
+        return Err(format!("CoCreateInstance(CUIAutomation) failed (HRESULT {})", fmt_hr(hr_create)));
+    }
+    let uia = ComPtr::new(uia_raw)
+        .ok_or_else(|| "CoCreateInstance(CUIAutomation) returned null".to_string())?;
+
+    let mut root_raw: *mut c_void = ptr::null_mut();
+    let hr_el = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(uia.vtbl_fn(6));
+        f(uia.as_ptr(), window.hwnd as usize as HWND, &mut root_raw)
+    };
+    if hr_el < 0 {
+        return Err(format!("UIAutomation ElementFromHandle failed for hwnd {} (HRESULT {})", window.hwnd, fmt_hr(hr_el)));
+    }
+    let root = ComPtr::new(root_raw)
+        .ok_or_else(|| format!("UIAutomation ElementFromHandle returned null for hwnd {}", window.hwnd))?;
+
+    let mut cond_raw: *mut c_void = ptr::null_mut();
+    let hr_cond = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(uia.vtbl_fn(21));
+        f(uia.as_ptr(), &mut cond_raw)
+    };
+    if hr_cond < 0 {
+        return Err(format!("UIAutomation CreateTrueCondition failed (HRESULT {})", fmt_hr(hr_cond)));
+    }
+    let true_cond = ComPtr::new(cond_raw)
+        .ok_or_else(|| "UIAutomation CreateTrueCondition returned null".to_string())?;
+
+    let find_all = |root: &ComPtr, cond: &ComPtr| -> Result<(ComPtr, i32), String> {
+        let mut arr_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(root.vtbl_fn(6));
+            f(root.as_ptr(), TREE_SCOPE_DESCENDANTS, cond.as_ptr(), &mut arr_raw)
+        };
+        if hr < 0 {
+            return Err(format!("UIAutomation FindAll failed (HRESULT {})", fmt_hr(hr)));
+        }
+        let arr = ComPtr::new(arr_raw).ok_or_else(|| "UIAutomation FindAll returned null array".to_string())?;
+        let mut len: i32 = 0;
+        let hr_len = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                std::mem::transmute(arr.vtbl_fn(3));
+            f(arr.as_ptr(), &mut len)
+        };
+        if hr_len < 0 {
+            return Err(format!("UIAutomation ElementArray::get_Length failed (HRESULT {})", fmt_hr(hr_len)));
+        }
+        Ok((arr, len.max(0)))
+    };
+
+    let (mut arr, mut count) = find_all(&root, &true_cond)?;
+    if count <= 20 && Instant::now() + Duration::from_millis(80) < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Ok((retry_arr, retry_count)) = find_all(&root, &true_cond) {
+            if retry_count > count { arr = retry_arr; count = retry_count; }
+        }
+    }
+    let mut diag = UiaResolutionDiagnostics {
+        traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+        dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+        total_descendants: count as usize,
+        role_matches: 0, offscreen_or_hr_skipped: 0, password_or_hr_skipped: 0,
+        name_matches: 0, automation_id_matches: 0, bounds_matches: 0, final_matches: 0,
+        sample_candidates: Vec::new(),
+    };
+
+    struct MatchedElem { elem: ComPtr, info: VerifiedControlElement }
+    let mut matches: Vec<MatchedElem> = Vec::new();
+
+    for i in 0..count {
+        if i % 16 == 0 && Instant::now() >= deadline {
+            return Err(format!(
+                "verify_control_value timed out after {} ms ({})",
+                req.timeout_ms, diag.compact_summary()
+            ));
+        }
+        let mut elem_raw: *mut c_void = ptr::null_mut();
+        let hr_get = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(arr.vtbl_fn(4));
+            f(arr.as_ptr(), i, &mut elem_raw)
+        };
+        if hr_get < 0 { continue; }
+        let Some(elem) = ComPtr::new(elem_raw) else { continue; };
+
+        let mut ctrl_type: i32 = 0;
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(21));
+            let _ = f(elem.as_ptr(), &mut ctrl_type);
+        }
+        let role = control_type_name(ctrl_type).to_string();
+        if !role.eq_ignore_ascii_case(req.selector.role.trim()) { continue; }
+        diag.role_matches += 1;
+
+        let mut is_offscreen: BOOL = 1;
+        let hr_off: HRESULT = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(38));
+            f(elem.as_ptr(), &mut is_offscreen)
+        };
+        let offscreen_hidden = is_offscreen_probe_hidden(hr_off, is_offscreen);
+
+        let mut is_password: BOOL = 0;
+        let hr_pw: HRESULT = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(35));
+            f(elem.as_ptr(), &mut is_password)
+        };
+        let pw_redacted = is_password_probe_redacted(hr_pw, is_password);
+
+        let mut rect = RECT::default();
+        let hr_rect = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(43));
+            f(elem.as_ptr(), &mut rect)
+        };
+        let (width, height) = if hr_rect >= 0 {
+            (rect.right.saturating_sub(rect.left).max(0) as u32, rect.bottom.saturating_sub(rect.top).max(0) as u32)
+        } else { (0, 0) };
+        let bounds_px = RectPx { x: rect.left, y: rect.top, width, height };
+
+        if pw_redacted {
+            diag.password_or_hr_skipped += 1;
+            if diag.sample_candidates.len() < MAX_DIAGNOSTIC_CANDIDATES {
+                diag.sample_candidates.push(UiaCandidateSummary {
+                    role, name: String::new(), automation_id: String::new(), bounds_px,
+                    offscreen_hr: fmt_hr(hr_off), is_offscreen: offscreen_hidden,
+                    password_hr: fmt_hr(hr_pw), is_password: true,
+                });
+            }
+            continue;
+        }
+
+        let mut name_bstr: BSTR = ptr::null_mut();
+        let name = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(23));
+            if f(elem.as_ptr(), &mut name_bstr) >= 0 { bstr_to_string_len_and_free(name_bstr).0 } else { String::new() }
+        };
+
+        if is_password_like_control(&role, &name, false) {
+            diag.password_or_hr_skipped += 1;
+            if diag.sample_candidates.len() < MAX_DIAGNOSTIC_CANDIDATES {
+                diag.sample_candidates.push(UiaCandidateSummary {
+                    role, name: String::new(), automation_id: String::new(), bounds_px,
+                    offscreen_hr: fmt_hr(hr_off), is_offscreen: offscreen_hidden,
+                    password_hr: fmt_hr(hr_pw), is_password: true,
+                });
+            }
+            continue;
+        }
+
+        let mut auto_bstr: BSTR = ptr::null_mut();
+        let automation_id = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(29));
+            if f(elem.as_ptr(), &mut auto_bstr) >= 0 { bstr_to_string_len_and_free(auto_bstr).0 } else { String::new() }
+        };
+
+        if diag.sample_candidates.len() < MAX_DIAGNOSTIC_CANDIDATES {
+            diag.sample_candidates.push(UiaCandidateSummary {
+                role: role.clone(),
+                name: truncate_diag_label(&name, 60),
+                automation_id: truncate_diag_label(&automation_id, 48),
+                bounds_px: bounds_px.clone(),
+                offscreen_hr: fmt_hr(hr_off), is_offscreen: offscreen_hidden,
+                password_hr: fmt_hr(hr_pw), is_password: false,
+            });
+        }
+
+        if offscreen_hidden || width == 0 || height == 0 {
+            diag.offscreen_or_hr_skipped += 1;
+            continue;
+        }
+
+        let name_ok = match req.selector.name.as_deref() {
+            Some(expected) if !expected.is_empty() => name == expected,
+            _ => true,
+        };
+        if name_ok && req.selector.name.as_deref().is_some_and(|s| !s.is_empty()) { diag.name_matches += 1; }
+
+        let id_ok = match req.selector.automation_id.as_deref() {
+            Some(expected) if !expected.is_empty() => automation_id == expected,
+            _ => true,
+        };
+        if id_ok && req.selector.automation_id.as_deref().is_some_and(|s| !s.is_empty()) { diag.automation_id_matches += 1; }
+
+        let bounds_ok = match req.selector.expected_bounds_px.as_ref() {
+            Some(exp) => bounds_px == *exp,
+            None => true,
+        };
+        if bounds_ok && req.selector.expected_bounds_px.is_some() { diag.bounds_matches += 1; }
+
+        if name_ok && id_ok && bounds_ok {
+            let mut is_enabled: BOOL = 1;
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(elem.vtbl_fn(28));
+                let _ = f(elem.as_ptr(), &mut is_enabled);
+            }
+            let mut has_focus: BOOL = 0;
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(elem.vtbl_fn(26));
+                let _ = f(elem.as_ptr(), &mut has_focus);
+            }
+            matches.push(MatchedElem {
+                elem,
+                info: VerifiedControlElement {
+                    role, name, automation_id, bounds_px,
+                    enabled: is_enabled != 0, focused: has_focus != 0,
+                },
+            });
+        }
+    }
+
+    diag.final_matches = matches.len();
+    if matches.is_empty() {
+        return Err(format!(
+            "verify_control_value found no matching visible non-password control in hwnd {} ({})",
+            window.hwnd, diag.compact_summary()
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(format!(
+            "verify_control_value matched {} controls in hwnd {}; refine selector ({})",
+            matches.len(), window.hwnd, diag.compact_summary()
+        ));
+    }
+
+    let matched = matches.pop().unwrap();
+    let mut pattern_status = ControlValuePatternStatus::default();
+
+    // 1. Primary read: IUIAutomationValuePattern::get_CurrentValue (vtbl[4]).
+    let mut val_pat_raw: *mut c_void = ptr::null_mut();
+    let hr_vpat = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(matched.elem.vtbl_fn(14));
+        f(matched.elem.as_ptr(), UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, &mut val_pat_raw)
+    };
+    pattern_status.value_pattern_hr = Some(fmt_hr(hr_vpat));
+
+    let value_pat_result: Option<String> = if hr_vpat >= 0 {
+        if let Some(pat) = ComPtr::new(val_pat_raw) {
+            let mut val_bstr: BSTR = ptr::null_mut();
+            let hr_vget = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                    std::mem::transmute(pat.vtbl_fn(4));
+                f(pat.as_ptr(), &mut val_bstr)
+            };
+            pattern_status.value_get_hr = Some(fmt_hr(hr_vget));
+            if hr_vget >= 0 { Some(bstr_to_string_len_and_free(val_bstr).0) } else { None }
+        } else { None }
+    } else { None };
+
+    // 2. Fallback read: IUIAutomationTextPattern::get_DocumentRange (vtbl[7]) ->
+    //    IUIAutomationTextRange::GetText(MAX_TEXT_RANGE_GET_TEXT_UNITS) (vtbl[12]).
+    let mut text_pat_result: Option<(String, bool)> = None;
+    let need_text_fallback = match value_pat_result.as_deref() {
+        None => true,
+        Some(s) => s.is_empty(),
+    };
+    if need_text_fallback {
+        let mut txt_pat_raw: *mut c_void = ptr::null_mut();
+        let hr_tpat = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(matched.elem.vtbl_fn(14));
+            f(matched.elem.as_ptr(), UIA_TEXT_PATTERN_ID, &IID_IUI_AUTOMATION_TEXT_PATTERN, &mut txt_pat_raw)
+        };
+        pattern_status.text_pattern_hr = Some(fmt_hr(hr_tpat));
+        if hr_tpat >= 0 {
+            if let Some(tpat) = ComPtr::new(txt_pat_raw) {
+                let mut range_raw: *mut c_void = ptr::null_mut();
+                let hr_doc = unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                        std::mem::transmute(tpat.vtbl_fn(7));
+                    f(tpat.as_ptr(), &mut range_raw)
+                };
+                pattern_status.document_range_hr = Some(fmt_hr(hr_doc));
+                if hr_doc >= 0 {
+                    if let Some(range) = ComPtr::new(range_raw) {
+                        let mut text_bstr: BSTR = ptr::null_mut();
+                        let hr_gt = unsafe {
+                            let f: unsafe extern "system" fn(*mut c_void, i32, *mut BSTR) -> HRESULT =
+                                std::mem::transmute(range.vtbl_fn(12));
+                            f(range.as_ptr(), MAX_TEXT_RANGE_GET_TEXT_UNITS, &mut text_bstr)
+                        };
+                        pattern_status.text_range_get_hr = Some(fmt_hr(hr_gt));
+                        if hr_gt >= 0 {
+                            let (text, utf16_len) = bstr_to_string_len_and_free(text_bstr);
+                            let src_truncated = utf16_len >= MAX_TEXT_RANGE_GET_TEXT_UNITS as usize;
+                            text_pat_result = Some((text, src_truncated));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let selected: Option<(&'static str, String, bool)> = match (value_pat_result, text_pat_result) {
+        (Some(v), Some((t, t_trunc))) if v.is_empty() && (!t.is_empty() || t_trunc) => {
+            Some(("text_pattern", t, t_trunc))
+        }
+        (Some(v), _) => Some(("value_pattern", v, false)),
+        (None, Some((t, t_trunc))) => Some(("text_pattern", t, t_trunc)),
+        (None, None) => None,
+    };
+
+    match selected {
+        Some((source, actual, src_truncated)) => {
+            let cmp = evaluate_control_value_match(
+                &actual, src_truncated, req.expected_value.as_deref(), &req.expected_sha256,
+            );
+            Ok(ControlValueVerification {
+                window, element: matched.info, value_source: source.to_string(),
+                exact_match: cmp.exact_match, normalized_lf_match: cmp.normalized_lf_match,
+                truncated: cmp.truncated, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
+                actual_utf8_bytes: cmp.actual_utf8_bytes, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_sha256: cmp.actual_sha256, expected_sha256: req.expected_sha256.clone(),
+                pattern_status, diagnostics: diag, elapsed_ms,
+            })
+        }
+        None => {
+            pattern_status.error = Some("control exposes neither readable ValuePattern nor TextPattern".to_string());
+            Ok(ControlValueVerification {
+                window, element: matched.info, value_source: "none".to_string(),
+                exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
+                truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
+                actual_utf8_bytes: 0, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
+                pattern_status, diagnostics: diag, elapsed_ms,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

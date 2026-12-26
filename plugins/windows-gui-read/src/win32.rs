@@ -3,8 +3,8 @@
 //! errors on non-Windows hosts. Mutating input operations are intentionally absent.
 
 use crate::codec::RawRgbImage;
-use crate::uia::{InspectWindowOptions, WindowTextInspection};
-use serde::Serialize;
+use crate::uia::{ControlValueVerification, InspectWindowOptions, VerifyControlValueRequest, WindowTextInspection};
+use serde::{Deserialize, Serialize};
 
 /// Maximum single-axis capture dimension in physical pixels (covers up to 8K).
 pub const MAX_CAPTURE_DIM_PX: u32 = 8_192;
@@ -58,7 +58,7 @@ pub fn validate_capture_bounds(rect: &RectPx) -> Result<(usize, usize, usize), S
     Ok((pixel_count, bgra_bytes, rgb_bytes))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RectPx {
     pub x: i32,
     pub y: i32,
@@ -113,6 +113,11 @@ pub trait GuiBackend {
         hwnd: u64,
         opts: &InspectWindowOptions,
     ) -> Result<WindowTextInspection, String>;
+    fn verify_control_value(
+        &self,
+        hwnd: u64,
+        req: &VerifyControlValueRequest,
+    ) -> Result<ControlValueVerification, String>;
 }
 
 pub struct RealWindowsBackend;
@@ -148,6 +153,14 @@ impl GuiBackend for RealWindowsBackend {
         _hwnd: u64,
         _opts: &InspectWindowOptions,
     ) -> Result<WindowTextInspection, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn verify_control_value(
+        &self,
+        _hwnd: u64,
+        _req: &VerifyControlValueRequest,
+    ) -> Result<ControlValueVerification, String> {
         Err("unsupported platform: windows_gui_read requires Windows".to_string())
     }
 }
@@ -789,6 +802,75 @@ mod win_impl {
                 is_visible: true,
             };
             crate::uia::inspect_window_uia(window, opts)
+        }
+
+        fn verify_control_value(
+            &self,
+            hwnd_val: u64,
+            req: &VerifyControlValueRequest,
+        ) -> Result<ControlValueVerification, String> {
+            set_per_monitor_dpi_aware();
+            let hwnd = hwnd_val as usize as HWND;
+            if unsafe { IsWindow(hwnd) == 0 } {
+                return Err(format!("window hwnd {hwnd_val} does not exist"));
+            }
+            if unsafe { IsWindowVisible(hwnd) == 0 } {
+                return Err(format!("window hwnd {hwnd_val} is not visible"));
+            }
+            if unsafe { IsIconic(hwnd) != 0 } {
+                return Err(format!("window hwnd {hwnd_val} is minimized"));
+            }
+            let mut pid: DWORD = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid != req.expected_pid {
+                return Err(format!(
+                    "window hwnd {hwnd_val} pid mismatch: expected {}, actual {pid}",
+                    req.expected_pid
+                ));
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) == 0 } {
+                return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
+            }
+            let w_i32 = rect
+                .right
+                .checked_sub(rect.left)
+                .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid horizontal bounds"))?;
+            let h_i32 = rect
+                .bottom
+                .checked_sub(rect.top)
+                .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid vertical bounds"))?;
+            if w_i32 <= 0 || h_i32 <= 0 {
+                return Err(format!(
+                    "window hwnd {hwnd_val} has non-positive dimensions ({w_i32}x{h_i32})"
+                ));
+            }
+            let mut title_buf = [0u16; 512];
+            let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            let title = if title_len > 0 { utf16_to_string(&title_buf[..title_len as usize]) } else { String::new() };
+            let mut class_buf = [0u16; 256];
+            let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+            let class_name = if class_len > 0 { utf16_to_string(&class_buf[..class_len as usize]) } else { String::new() };
+            let dpi = window_dpi(hwnd);
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let window = WindowInfo {
+                hwnd: hwnd_val,
+                title,
+                class_name,
+                pid,
+                display_id: monitor_display_id(hmon),
+                bounds_px: RectPx {
+                    x: rect.left,
+                    y: rect.top,
+                    width: w_i32 as u32,
+                    height: h_i32 as u32,
+                },
+                dpi,
+                scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
+                is_minimized: false,
+                is_visible: true,
+            };
+            crate::uia::verify_control_value_uia(window, req)
         }
     }
 }
