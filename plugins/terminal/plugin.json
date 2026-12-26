@@ -1,0 +1,12 @@
+{
+  "id": "terminal",
+  "version": "0.1.0",
+  "api_version": 1,
+  "min_hub_version": "0.1.0",
+  "description": "Cross-platform bounded terminal command runner plugin (default-disabled; requires explicit local SMH_TERMINAL_ENABLE=1 opt-in, hub policy, and explicit device+plugin ACL)",
+  "default_enabled": false,
+  "operations": [
+    "run_command"
+  ],
+  "command": ["../../target/debug/smh-plugin-terminal"]
+}

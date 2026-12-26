@@ -1,3 +1,3 @@
 [workspace]
-members = ["server", "client", "plugins/windows-gui-read", "plugins/windows-gui-input"]
+members = ["server", "client", "plugins/windows-gui-read", "plugins/windows-gui-input", "plugins/terminal"]
 resolver = "2"
