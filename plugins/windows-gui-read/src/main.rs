@@ -327,6 +327,14 @@ fn handle_inspect_window_text(
             None => return Err("include_offscreen must be a boolean".into()),
         },
     };
+    let format = match args.get("format") {
+        None | Some(Value::Null) => "json",
+        Some(v) => match v.as_str() {
+            Some("json") => "json",
+            Some("compact") => "compact",
+            _ => return Err("format must be 'json' or 'compact'".into()),
+        },
+    };
 
     let opts = uia::InspectWindowOptions {
         expected_pid,
@@ -344,13 +352,25 @@ fn handle_inspect_window_text(
         backend.backend_kind()
     };
 
-    Ok(json!({
-        "backend": backend_label,
-        "coordinate_space": "physical_pixels",
-        "window": result.window,
-        "stats": result.stats,
-        "nodes": result.nodes,
-    }))
+    if format == "compact" {
+        let nodes_text = uia::format_nodes_compact(&result.nodes);
+        Ok(json!({
+            "backend": backend_label,
+            "coordinate_space": "physical_pixels",
+            "format": "compact",
+            "window": result.window,
+            "stats": result.stats,
+            "nodes_text": nodes_text,
+        }))
+    } else {
+        Ok(json!({
+            "backend": backend_label,
+            "coordinate_space": "physical_pixels",
+            "window": result.window,
+            "stats": result.stats,
+            "nodes": result.nodes,
+        }))
+    }
 }
 
 fn main() {
@@ -779,6 +799,29 @@ mod tests {
         // Out-of-range bounds are rejected.
         assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1001, "max_nodes": 501}), None).is_err());
         assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1001, "timeout_ms": 50}), None).is_err());
+        assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1001, "format": "xml"}), None).is_err());
+
+        // Opt-in compact format preserves window identity, stats, bounds, state, composer text,
+        // and password redaction while reducing serialized payload size.
+        let compact = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "compact"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(compact["format"], "compact");
+        assert_eq!(compact["window"]["hwnd"], 1001);
+        assert_eq!(compact["stats"]["redacted_password_nodes"], 2);
+        assert_eq!(compact["stats"]["returned_nodes"], 4);
+        assert!(compact.get("nodes").is_none());
+        let text = compact["nodes_text"].as_str().unwrap();
+        assert!(text.contains("Document [110,130,280,140] \"Synthetic Conversation\""));
+        assert!(text.contains("Edit [116,280,220,32] focused \"Composer\" val=\"Draft message body\""));
+        assert!(text.contains("Button [344,280,48,32] \"Send\""));
+        assert!(!text.contains("top-secret-password-123"));
+        assert!(!text.contains("another-secret-456"));
+        assert!(compact.to_string().len() < res.to_string().len());
     }
 
     #[test]

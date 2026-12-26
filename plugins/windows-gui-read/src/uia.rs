@@ -132,6 +132,45 @@ fn is_interactive_role(role: &str) -> bool {
 }
 
 /// Applies visibility filtering, password redaction, and node/char budgets to raw UI nodes.
+/// Formats bounded `UiTextNode`s into a compact, model-friendly line-oriented text
+/// representation (inspired by MIT-licensed `windows2text` compact output):
+/// `ROLE [x,y,w,h] [disabled|focused] "name" val="value"`
+/// Preserves exact roles, physical bounds, state flags, document URLs, composer text,
+/// and all prior redaction/truncation guarantees with zero app-specific logic.
+pub fn format_nodes_compact(nodes: &[UiTextNode]) -> String {
+    let mut out = String::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{} [{},{},{},{}]",
+            n.role, n.bounds_px.x, n.bounds_px.y, n.bounds_px.width, n.bounds_px.height
+        );
+        match (n.enabled, n.focused) {
+            (false, true) => out.push_str(" disabled,focused"),
+            (false, false) => out.push_str(" disabled"),
+            (true, true) => out.push_str(" focused"),
+            (true, false) => {}
+        }
+        if !n.name.is_empty() {
+            if let Ok(escaped) = serde_json::to_string(&n.name) {
+                out.push(' ');
+                out.push_str(&escaped);
+            }
+        }
+        if let Some(ref val) = n.value {
+            if let Ok(escaped) = serde_json::to_string(val) {
+                out.push_str(" val=");
+                out.push_str(&escaped);
+            }
+        }
+    }
+    out
+}
+
 pub fn filter_and_bound_nodes(
     raw_nodes: Vec<RawUiNode>,
     opts: &InspectWindowOptions,
