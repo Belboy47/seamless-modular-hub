@@ -4,6 +4,7 @@
 
 use crate::backend::{InputBackend, VerifiedTarget};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
+use crate::uia::{is_password_like_control, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaSetValueOutcome};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,23 @@ pub struct MockWindow {
     pub is_elevated: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct MockUiaControl {
+    pub hwnd: u64,
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    pub bounds_px: RectPx,
+    pub is_enabled: bool,
+    pub is_offscreen: bool,
+    pub is_password: bool,
+    pub supports_value: bool,
+    pub is_read_only: bool,
+    pub supports_invoke: bool,
+    pub value: String,
+    pub simulate_readback_mismatch: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockEvent {
     MouseMove(i32, i32),
@@ -28,6 +46,8 @@ pub enum MockEvent {
     Key { vk: u16, down: bool },
     Unicode { down: bool }, // intentionally omits raw char to prevent text logging
     ClipboardSet { utf8_bytes: usize, utf16_units: usize }, // intentionally omits raw text
+    UiaSetValue { hwnd: u64, automation_id: String, utf8_bytes: usize },
+    UiaInvoke { hwnd: u64, automation_id: String },
 }
 
 pub struct MockInputBackend {
@@ -45,6 +65,7 @@ pub struct MockInputBackend {
     pub shift_bounds_after_move: Option<(i32, i32)>,
     pub clipboard_text: Option<String>,
     pub clipboard_error: Option<String>,
+    pub uia_controls: Vec<MockUiaControl>,
 }
 
 fn parse_pair_i32(raw: &str) -> Option<(i32, i32)> {
@@ -191,6 +212,83 @@ impl MockInputBackend {
             shift_bounds_after_move: None,
             clipboard_text: None,
             clipboard_error: None,
+            uia_controls: vec![
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "Edit".into(),
+                    name: "Draft Input".into(),
+                    automation_id: "draft_box".into(),
+                    bounds_px: RectPx { x: 2020, y: 140, width: 300, height: 40 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: true,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "Edit".into(),
+                    name: "Account Password".into(),
+                    automation_id: "pw_box".into(),
+                    bounds_px: RectPx { x: 2020, y: 190, width: 300, height: 40 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: true,
+                    supports_value: true,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "Edit".into(),
+                    name: "ReadOnly Field".into(),
+                    automation_id: "ro_box".into(),
+                    bounds_px: RectPx { x: 2020, y: 240, width: 300, height: 40 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: true,
+                    is_read_only: true,
+                    supports_invoke: false,
+                    value: "locked".into(),
+                    simulate_readback_mismatch: false,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "Button".into(),
+                    name: "Submit".into(),
+                    automation_id: "submit_btn".into(),
+                    bounds_px: RectPx { x: 2340, y: 140, width: 80, height: 40 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: true,
+                    supports_invoke: true,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "Button".into(),
+                    name: "Disabled Action".into(),
+                    automation_id: "disabled_btn".into(),
+                    bounds_px: RectPx { x: 2340, y: 190, width: 80, height: 40 },
+                    is_enabled: false,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: true,
+                    supports_invoke: true,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                },
+            ],
         }
     }
 
@@ -568,8 +666,143 @@ impl InputBackend for MockInputBackend {
             Some(text) => {
                 let encoded = crate::policy::encode_clipboard_utf16_nul(text)?;
                 let decoded = crate::policy::decode_clipboard_utf16_nul(&encoded)?;
-                Ok(Some(decoded))
+                                Ok(Some(decoded))
             }
         }
+    }
+
+    fn uia_set_value(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        value: &str,
+        _timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+        if self.locked_desktop {
+            return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
+        }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd)
+            .ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?
+            .clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated {
+            return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd));
+        }
+        if win.pid != target.expected_pid {
+            return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid));
+        }
+        let matching_indices: Vec<usize> = self.uia_controls.iter().enumerate()
+            .filter(|(_, c)| {
+                c.hwnd == target.hwnd
+                    && !c.is_offscreen
+                    && !c.is_password
+                    && c.role.eq_ignore_ascii_case(selector.role.trim())
+                    && selector.name.as_ref().is_none_or(|n| &c.name == n)
+                    && selector.automation_id.as_ref().is_none_or(|a| &c.automation_id == a)
+                    && selector.expected_bounds_px.is_none_or(|b| c.bounds_px == b)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matching_indices.is_empty() {
+            return Err(format!("no matching visible non-password UIA control found in hwnd {}", target.hwnd));
+        }
+        if matching_indices.len() > 1 {
+            return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
+        }
+        let ctrl = &mut self.uia_controls[matching_indices[0]];
+        if is_password_like_control(&ctrl.role, &ctrl.name) {
+            return Err("refused uia_set_value on password-like control".to_string());
+        }
+        if !ctrl.is_enabled {
+            return Err("target UIA control is disabled".to_string());
+        }
+        if !ctrl.supports_value {
+            return Err("target UIA control does not support ValuePattern".to_string());
+        }
+        if ctrl.is_read_only {
+            return Err("target UIA control ValuePattern is read-only".to_string());
+        }
+        let stored = if ctrl.simulate_readback_mismatch {
+            value.chars().take(value.chars().count().saturating_sub(1)).collect::<String>()
+        } else {
+            value.to_string()
+        };
+        ctrl.value = stored.clone();
+        let info = UiaElementInfo {
+            role: ctrl.role.clone(),
+            name: ctrl.name.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            bounds_px: ctrl.bounds_px,
+        };
+        let auto_id = ctrl.automation_id.clone();
+        self.events.push(MockEvent::UiaSetValue { hwnd: target.hwnd, automation_id: auto_id, utf8_bytes: value.len() });
+        Ok((
+            VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
+            win.is_foreground,
+            UiaSetValueOutcome {
+                element: info,
+                written_utf8_bytes: value.len(),
+                readback_utf8_bytes: stored.len(),
+                verified_value_matches: stored == value,
+                elapsed_ms: 1,
+            },
+        ))
+    }
+
+    fn uia_invoke(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        _timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
+        if self.locked_desktop {
+            return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
+        }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd)
+            .ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?
+            .clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated {
+            return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd));
+        }
+        if win.pid != target.expected_pid {
+            return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid));
+        }
+        let matching_indices: Vec<usize> = self.uia_controls.iter().enumerate()
+            .filter(|(_, c)| {
+                c.hwnd == target.hwnd
+                    && !c.is_offscreen
+                    && !c.is_password
+                    && c.role.eq_ignore_ascii_case(selector.role.trim())
+                    && selector.name.as_ref().is_none_or(|n| &c.name == n)
+                    && selector.automation_id.as_ref().is_none_or(|a| &c.automation_id == a)
+                    && selector.expected_bounds_px.is_none_or(|b| c.bounds_px == b)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matching_indices.is_empty() {
+            return Err(format!("no matching visible non-password UIA control found in hwnd {}", target.hwnd));
+        }
+        if matching_indices.len() > 1 {
+            return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
+        }
+        let ctrl = &self.uia_controls[matching_indices[0]];
+        if !ctrl.is_enabled {
+            return Err("target UIA control is disabled".to_string());
+        }
+        if !ctrl.supports_invoke {
+            return Err("target UIA control does not support InvokePattern".to_string());
+        }
+        let info = UiaElementInfo {
+            role: ctrl.role.clone(),
+            name: ctrl.name.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            bounds_px: ctrl.bounds_px,
+        };
+        let auto_id = ctrl.automation_id.clone();
+        self.events.push(MockEvent::UiaInvoke { hwnd: target.hwnd, automation_id: auto_id });
+        Ok((
+            VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
+            win.is_foreground,
+            UiaInvokeOutcome { element: info, elapsed_ms: 1 },
+        ))
     }
 }

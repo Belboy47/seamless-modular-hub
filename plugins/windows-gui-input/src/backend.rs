@@ -1,6 +1,7 @@
 //! Input backend abstraction and guaranteed hold-release tracker.
 
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
+use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSetValueOutcome};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,4 +106,21 @@ pub trait InputBackend {
     /// Reads exact UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`), or `Ok(None)`
     /// when no Unicode text format is currently present.
     fn get_clipboard_text(&self) -> Result<Option<String>, String>;
+    /// Control-directed UIA ValuePattern.SetValue with independent post-write readback.
+    /// Returns `(verified_window, was_foreground, outcome)`. Never auto-focuses or retries.
+    fn uia_set_value(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        value: &str,
+        timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String>;
+    /// Control-directed UIA InvokePattern.Invoke on an explicit enabled control.
+    /// Returns `(verified_window, was_foreground, outcome)`. Never auto-focuses or retries.
+    fn uia_invoke(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String>;
 }

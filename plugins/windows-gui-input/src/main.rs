@@ -6,6 +6,7 @@
 mod backend;
 mod mock;
 mod policy;
+mod uia;
 mod win32;
 
 use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
@@ -161,6 +162,8 @@ fn handle_op(
         "set_clipboard_text" => handle_set_clipboard_text(backend, session_loader, args),
         "get_clipboard_text" => handle_get_clipboard_text(backend, session_loader, args),
         "input_batch" => handle_input_batch(backend, session_loader, args),
+        "uia_set_value" => handle_uia_set_value(backend, session_loader, args),
+        "uia_invoke" => handle_uia_invoke(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -897,6 +900,9 @@ fn handle_input_batch(
     let mut validated = Vec::with_capacity(steps_raw.len());
     let mut has_clipboard_or_paste = false;
     let mut has_submit_key = false;
+    let mut focus_count: usize = 0;
+    let mut seen_pointer_or_key = false;
+    let mut paste_step_index: Option<usize> = None;
 
     for (idx, step_val) in steps_raw.iter().enumerate() {
         let Some(step_obj) = step_val.as_object() else {
@@ -943,6 +949,13 @@ fn handle_input_batch(
                 has_clipboard_or_paste = true;
             }
             "focus_window" => {
+                focus_count += 1;
+                if focus_count > 1 {
+                    return Err("input_batch allows at most one focus_window step (no re-focus)".to_string());
+                }
+                if seen_pointer_or_key {
+                    return Err("input_batch forbids focus_window after mouse_click or key_press (no mid-sequence re-focus)".to_string());
+                }
                 if let Some(h) = step_args.get("hwnd").and_then(Value::as_u64) {
                     if h != target.hwnd {
                         return Err(format!(
@@ -961,6 +974,7 @@ fn handle_input_batch(
                 }
             }
             "mouse_click" | "key_press" => {
+                seen_pointer_or_key = true;
                 if let Some(st) = step_args.get("target").filter(|v| !v.is_null()) {
                     let parsed: TargetWindowSpec = serde_json::from_value(st.clone())
                         .map_err(|e| format!("input_batch step {idx} invalid 'target': {e}"))?;
@@ -974,6 +988,10 @@ fn handle_input_batch(
                 if op == "key_press" {
                     if is_paste_key_combo(&step_args) {
                         has_clipboard_or_paste = true;
+                        if paste_step_index.is_some() {
+                            return Err("input_batch allows at most one paste step".to_string());
+                        }
+                        paste_step_index = Some(idx);
                     }
                     if step_args
                         .get("key")
@@ -999,6 +1017,14 @@ fn handle_input_batch(
             "input_batch forbids combining clipboard/paste steps with Enter/Return submit keys; verify the pasted draft independently before submitting"
                 .to_string(),
         );
+    }
+    if let Some(p_idx) = paste_step_index {
+        if p_idx + 1 != validated.len() {
+            return Err(
+                "input_batch requires any paste step (Ctrl+V / Shift+Insert) to be the final step; trailing clicks or keys are forbidden so the pasted draft is verified independently before submitting"
+                    .to_string(),
+            );
+        }
     }
 
     let total_steps = validated.len();
@@ -1077,6 +1103,105 @@ fn handle_input_batch(
         "total_steps": total_steps,
         "completed_count": completed_steps.len(),
         "completed_steps": completed_steps
+    }))
+}
+
+fn parse_uia_timeout_ms(args: &Value) -> Result<u64, String> {
+    let raw = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::uia::DEFAULT_UIA_ACTION_TIMEOUT_MS);
+    if !(crate::uia::MIN_UIA_ACTION_TIMEOUT_MS..=crate::uia::HARD_UIA_ACTION_TIMEOUT_MS).contains(&raw) {
+        return Err(format!(
+            "timeout_ms must be between {} and {}",
+            crate::uia::MIN_UIA_ACTION_TIMEOUT_MS,
+            crate::uia::HARD_UIA_ACTION_TIMEOUT_MS
+        ));
+    }
+    Ok(raw)
+}
+
+fn parse_uia_selector(args: &Value) -> Result<crate::uia::UiaControlSelector, String> {
+    let sel_val = args
+        .get("selector")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "missing required 'selector' object".to_string())?;
+    let selector: crate::uia::UiaControlSelector = serde_json::from_value(sel_val.clone())
+        .map_err(|e| format!("invalid 'selector' object: {e}"))?;
+    selector.validate()?;
+    Ok(selector)
+}
+
+fn handle_uia_set_value(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_set_value requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let selector = parse_uia_selector(args)?;
+    let value = args
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "uia_set_value requires string 'value'".to_string())?;
+    let _metrics = validate_clipboard_text(value)?;
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    let (verified, was_foreground, outcome) =
+        backend.uia_set_value(&target, &selector, value, timeout_ms)?;
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "uia_set_value",
+        "scope": session.scope.as_str(),
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "was_foreground": was_foreground,
+        "element": outcome.element,
+        "written_utf8_bytes": outcome.written_utf8_bytes,
+        "readback_utf8_bytes": outcome.readback_utf8_bytes,
+        "verified_value_matches": outcome.verified_value_matches,
+        "elapsed_ms": outcome.elapsed_ms
+    }))
+}
+
+fn handle_uia_invoke(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_invoke requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let selector = parse_uia_selector(args)?;
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    let (verified, was_foreground, outcome) =
+        backend.uia_invoke(&target, &selector, timeout_ms)?;
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "uia_invoke",
+        "scope": session.scope.as_str(),
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "was_foreground": was_foreground,
+        "element": outcome.element,
+        "invoked": true,
+        "elapsed_ms": outcome.elapsed_ms
     }))
 }
 
@@ -2826,7 +2951,174 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("forbids combining clipboard/paste"), "err={err}");
+                assert!(backend.clipboard_text.is_none());
+        assert!(backend.events.is_empty());
+    }
+
+    #[test]
+    fn input_batch_rejects_trailing_click_after_paste_and_refocus() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+
+        // Trailing mouse_click (e.g. arbitrary Send button click) after Ctrl+V is rejected upfront.
+        let err_click = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "steps": [
+                    { "op": "set_clipboard_text", "args": { "text": "no send click" } },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } },
+                    { "op": "mouse_click", "args": { "coordinate_mode": "screen_physical", "x": 150, "y": 160, "button": "left" } }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(err_click.contains("final step"), "err={err_click}");
         assert!(backend.clipboard_text.is_none());
         assert!(backend.events.is_empty());
+
+        // Duplicate focus_window is rejected upfront.
+        let err_dup = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "steps": [
+                    { "op": "focus_window", "args": {} },
+                    { "op": "focus_window", "args": {} }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(err_dup.contains("at most one focus_window"), "err={err_dup}");
+
+        // Late focus_window after mouse_click (mid-sequence re-focus) is rejected upfront.
+        let err_late = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "steps": [
+                    { "op": "mouse_click", "args": { "coordinate_mode": "screen_physical", "x": 150, "y": 160, "button": "left" } },
+                    { "op": "focus_window", "args": {} }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(err_late.contains("forbids focus_window after"), "err={err_late}");
+    }
+
+    #[test]
+    fn uia_set_value_and_invoke_enforce_identity_safety_and_readback() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+
+        // Background (non-foreground) writable Edit succeeds with exact readback match and does not steal focus.
+        let set_res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "draft_box" },
+                "value": "Hello UIA \u{1F680}"
+            }),
+        )
+        .unwrap();
+        assert_eq!(set_res["was_foreground"], false);
+        assert_eq!(set_res["verified_value_matches"], true);
+        assert_eq!(set_res["written_utf8_bytes"], "Hello UIA \u{1F680}".len());
+        assert_eq!(set_res["readback_utf8_bytes"], "Hello UIA \u{1F680}".len());
+        assert!(!backend.windows.iter().find(|w| w.hwnd == 1002).unwrap().is_foreground);
+
+        // Password control is refused fail-closed.
+        let pw_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "pw_box" },
+                "value": "secret"
+            }),
+        )
+        .unwrap_err();
+        assert!(pw_err.contains("no matching visible non-password"), "err={pw_err}");
+
+        // Read-only control is refused fail-closed.
+        let ro_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "ro_box" },
+                "value": "nope"
+            }),
+        )
+        .unwrap_err();
+        assert!(ro_err.contains("read-only"), "err={ro_err}");
+
+        // Simulated provider truncation reports verified_value_matches=false truthfully.
+        backend.uia_controls[0].simulate_readback_mismatch = true;
+        let mm_res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "draft_box" },
+                "value": "abcde"
+            }),
+        )
+        .unwrap();
+        assert_eq!(mm_res["verified_value_matches"], false);
+        assert_eq!(mm_res["written_utf8_bytes"], 5);
+        assert_eq!(mm_res["readback_utf8_bytes"], 4);
+
+        // uia_invoke succeeds on enabled Button, rejects disabled Button and ambiguous matches.
+        let inv_res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "automation_id": "submit_btn" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(inv_res["invoked"], true);
+        assert_eq!(inv_res["was_foreground"], false);
+
+        let dis_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "automation_id": "disabled_btn" }
+            }),
+        )
+        .unwrap_err();
+        assert!(dis_err.contains("disabled"), "err={dis_err}");
+
+        // Ambiguous selector (duplicate button name) fails closed.
+        let dup = backend.uia_controls.iter().find(|c| c.automation_id == "submit_btn").unwrap().clone();
+        backend.uia_controls.push(dup);
+        let amb_err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit" }
+            }),
+        )
+        .unwrap_err();
+        assert!(amb_err.contains("ambiguous"), "err={amb_err}");
     }
 }

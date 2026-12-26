@@ -10,6 +10,7 @@
 
 use crate::backend::{InputBackend, VerifiedTarget};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
+use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSetValueOutcome};
 
 pub struct RealWindowsInputBackend {
     native_execution_allowed: bool,
@@ -108,6 +109,25 @@ impl InputBackend for RealWindowsInputBackend {
     }
 
     fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn uia_set_value(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _value: &str,
+        _timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn uia_invoke(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _timeout_ms: u64,
+    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 }
@@ -1018,8 +1038,106 @@ mod win_impl {
                     slice[..nul_pos.unwrap_or(slice.len())].to_vec()
                 };
                 let _ = GlobalUnlock(hmem);
-                crate::policy::decode_clipboard_utf16_nul(&units).map(Some)
+                                crate::policy::decode_clipboard_utf16_nul(&units).map(Some)
             }
+        }
+
+        fn uia_set_value(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            value: &str,
+            timeout_ms: u64,
+        ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+            if !self.native_execution_allowed {
+                return Err(NATIVE_GATE_MSG.to_string());
+            }
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms)?;
+            Ok((verified, was_fg, outcome))
+        }
+
+        fn uia_invoke(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            timeout_ms: u64,
+        ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
+            if !self.native_execution_allowed {
+                return Err(NATIVE_GATE_MSG.to_string());
+            }
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms)?;
+            Ok((verified, was_fg, outcome))
+        }
+    }
+
+    fn verify_target_identity_no_fg(target: &TargetWindowSpec) -> Result<(VerifiedTarget, bool), String> {
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desk.is_null() {
+                return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
+            }
+            let _ = CloseDesktop(desk);
+
+            let hwnd = target.hwnd as usize as HWND;
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return Err(format!("target window hwnd {} does not exist", target.hwnd));
+            }
+            if IsWindowVisible(hwnd) == 0 {
+                return Err(format!("target window hwnd {} is not visible", target.hwnd));
+            }
+            if IsIconic(hwnd) != 0 {
+                return Err(format!("target window hwnd {} is minimized", target.hwnd));
+            }
+            if IsWindowEnabled(hwnd) == 0 {
+                return Err(format!("target window hwnd {} is disabled", target.hwnd));
+            }
+            let was_fg = GetForegroundWindow() == hwnd;
+
+            let mut actual_pid: DWORD = 0;
+            GetWindowThreadProcessId(hwnd, &mut actual_pid);
+            if actual_pid == 0 || actual_pid != target.expected_pid {
+                return Err(format!(
+                    "target window hwnd {} pid mismatch: actual {actual_pid}, expected {}",
+                    target.hwnd, target.expected_pid
+                ));
+            }
+            ensure_target_not_elevated(actual_pid)?;
+
+            let mut title_buf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if tlen > 0 { utf16_to_string(&title_buf[..tlen as usize]) } else { String::new() };
+            let mut class_buf = [0u16; 256];
+            let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class_name = if clen > 0 { utf16_to_string(&class_buf[..clen as usize]) } else { String::new() };
+            if let Some(ref exp_title) = target.expected_title {
+                if &title != exp_title {
+                    return Err(format!("target window hwnd {} title changed (stale target)", target.hwnd));
+                }
+            }
+            if let Some(ref exp_class) = target.expected_class {
+                if &class_name != exp_class {
+                    return Err(format!("target window hwnd {} class_name changed (stale target)", target.hwnd));
+                }
+            }
+
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err(format!("GetWindowRect failed for hwnd {}", target.hwnd));
+            }
+            let w_i32 = rect.right.checked_sub(rect.left).ok_or_else(|| "target window width overflow".to_string())?;
+            let h_i32 = rect.bottom.checked_sub(rect.top).ok_or_else(|| "target window height overflow".to_string())?;
+            if w_i32 <= 0 || h_i32 <= 0 {
+                return Err(format!("target window hwnd {} has non-positive dimensions ({w_i32}x{h_i32})", target.hwnd));
+            }
+            let bounds_px = RectPx { x: rect.left, y: rect.top, width: w_i32 as u32, height: h_i32 as u32 };
+            if let Some(exp_bounds) = target.expected_bounds_px {
+                if bounds_px != exp_bounds {
+                    return Err(format!("target window hwnd {} bounds changed (stale target)", target.hwnd));
+                }
+            }
+            Ok((VerifiedTarget { hwnd: target.hwnd, pid: actual_pid, title, class_name, bounds_px }, was_fg))
         }
     }
 
