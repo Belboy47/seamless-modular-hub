@@ -31,6 +31,7 @@ pub enum MockEvent {
 
 pub struct MockInputBackend {
     pub windows: Vec<MockWindow>,
+    pub virtual_bounds: RectPx,
     pub locked_desktop: bool,
     pub fail_after_events: Option<usize>,
     pub events: Vec<MockEvent>,
@@ -167,6 +168,12 @@ impl MockInputBackend {
                     is_elevated: true,
                 },
             ],
+            virtual_bounds: RectPx {
+                x: -1920,
+                y: -200,
+                width: 6400,
+                height: 1640,
+            },
             locked_desktop,
             fail_after_events,
             events: Vec::new(),
@@ -207,6 +214,135 @@ impl InputBackend for MockInputBackend {
 
     fn is_native_gated(&self) -> bool {
         false
+    }
+
+    fn virtual_desktop_bounds(&self) -> Result<RectPx, String> {
+        Ok(self.virtual_bounds)
+    }
+
+    fn verify_desktop_session(&self) -> Result<(), String> {
+        if self.locked_desktop {
+            return Err(
+                "interactive desktop is unavailable, locked, or on a secure desktop".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_desktop_pointer_point(
+        &self,
+        expected_abs_x: i32,
+        expected_abs_y: i32,
+    ) -> Result<(), String> {
+        self.verify_desktop_session()?;
+        let (cx, cy) = self
+            .override_cursor_pos
+            .or(self.cursor_pos)
+            .ok_or_else(|| "actual cursor position is unknown (failing closed)".to_string())?;
+        if cx.abs_diff(expected_abs_x) > 1 || cy.abs_diff(expected_abs_y) > 1 {
+            return Err(format!(
+                "actual cursor position ({cx}, {cy}) does not match expected desktop point ({expected_abs_x}, {expected_abs_y})"
+            ));
+        }
+        crate::policy::resolve_desktop_point(&self.virtual_bounds, "screen_physical", cx, cy)?;
+        if let Some((hit_hwnd, _hit_pid)) = self.occluding_hit_target {
+            if self
+                .windows
+                .iter()
+                .any(|w| w.hwnd == hit_hwnd && w.is_elevated)
+            {
+                return Err(format!(
+                    "pointer target hwnd {hit_hwnd} belongs to an elevated/protected process (UIPI/elevation bypass is disallowed)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_desktop_foreground(&self) -> Result<Option<VerifiedTarget>, String> {
+        self.verify_desktop_session()?;
+        let Some(w) = self.windows.iter().find(|w| w.is_foreground) else {
+            return Ok(None);
+        };
+        if w.is_elevated {
+            return Err(format!(
+                "foreground window hwnd {} belongs to an elevated/protected process (UIPI/elevation bypass is disallowed)",
+                w.hwnd
+            ));
+        }
+        Ok(Some(VerifiedTarget {
+            hwnd: w.hwnd,
+            pid: w.pid,
+            title: w.title.clone(),
+            class_name: w.class_name.clone(),
+            bounds_px: w.bounds_px,
+        }))
+    }
+
+    fn focus_window(
+        &mut self,
+        hwnd: u64,
+        expected_pid: Option<u32>,
+        restore_if_minimized: bool,
+    ) -> Result<VerifiedTarget, String> {
+        self.verify_desktop_session()?;
+        if hwnd == 0 {
+            return Err("focus_window requires non-zero hwnd".to_string());
+        }
+        let Some(idx) = self.windows.iter().position(|w| w.hwnd == hwnd) else {
+            return Err(format!("unknown or inaccessible target window hwnd: {hwnd}"));
+        };
+        let w = &self.windows[idx];
+        if !w.is_visible {
+            return Err(format!(
+                "target window hwnd {hwnd} is hidden and cannot be focused"
+            ));
+        }
+        if !w.is_enabled {
+            return Err(format!(
+                "target window hwnd {hwnd} is disabled and cannot be focused"
+            ));
+        }
+        if w.is_elevated {
+            return Err(format!(
+                "target window hwnd {hwnd} belongs to an elevated/protected process (UIPI/elevation bypass is disallowed)"
+            ));
+        }
+        if let Some(exp_pid) = expected_pid {
+            if w.pid != exp_pid {
+                return Err(format!(
+                    "target window hwnd {hwnd} pid mismatch (expected {exp_pid}, actual {})",
+                    w.pid
+                ));
+            }
+        }
+        if w.is_minimized && !restore_if_minimized {
+            return Err(format!(
+                "target window hwnd {hwnd} is minimized (set restore_if_minimized=true to restore)"
+            ));
+        }
+        for (i, win) in self.windows.iter_mut().enumerate() {
+            win.is_foreground = i == idx;
+            if i == idx && win.is_minimized && restore_if_minimized {
+                win.is_minimized = false;
+                if win.bounds_px.width == 0 || win.bounds_px.height == 0 {
+                    win.bounds_px = RectPx {
+                        x: 120,
+                        y: 120,
+                        width: 640,
+                        height: 480,
+                    };
+                }
+            }
+        }
+        let focused = &self.windows[idx];
+        Ok(VerifiedTarget {
+            hwnd: focused.hwnd,
+            pid: focused.pid,
+            title: focused.title.clone(),
+            class_name: focused.class_name.clone(),
+            bounds_px: focused.bounds_px,
+        })
     }
 
     fn verify_session_and_target(

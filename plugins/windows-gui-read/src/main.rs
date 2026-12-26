@@ -75,7 +75,10 @@ fn handle_capture(
         );
     };
     let Some(target_type) = args.get("target_type").and_then(Value::as_str) else {
-        return Err("capture_screen requires explicit target_type ('display' or 'window')".into());
+        return Err(
+            "capture_screen requires explicit target_type ('display', 'desktop', or 'window')"
+                .into(),
+        );
     };
 
     let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
@@ -135,6 +138,7 @@ fn handle_capture(
             };
             backend.capture_display(display_id)?
         }
+        "desktop" => backend.capture_desktop()?,
         "window" => {
             let Some(hwnd) = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h > 0) else {
                 return Err("target_type 'window' requires positive integer hwnd".into());
@@ -143,7 +147,7 @@ fn handle_capture(
         }
         other => {
             return Err(format!(
-                "invalid target_type '{other}' (expected 'display' or 'window')"
+                "invalid target_type '{other}' (expected 'display', 'desktop', or 'window')"
             ));
         }
     };
@@ -421,5 +425,132 @@ mod tests {
         assert!(err_huge.contains("exceed maximum allowed"));
 
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn mock_captures_virtual_desktop_including_negative_origins() {
+        use crate::codec::RawRgbImage;
+        use crate::win32::{CapturedFrame, DisplayInfo, RectPx, WindowInfo};
+
+        let backend = mock::MockGuiBackend;
+        let stage = temp_stage_dir("desktop");
+        let res = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "desktop",
+                "format": "png",
+                "max_width": 240
+            }),
+            Some(&stage),
+        )
+        .unwrap();
+        assert_eq!(res["target_type"], "desktop");
+        assert_eq!(res["target_bounds_px"]["x"], 0);
+        assert_eq!(res["target_bounds_px"]["y"], 0);
+        assert_eq!(res["target_bounds_px"]["width"], 4480);
+        assert_eq!(res["target_bounds_px"]["height"], 1440);
+        assert_eq!(res["capture_width_px"], 240);
+        assert!(stage.join("capture.png").exists());
+        let _ = fs::remove_dir_all(&stage);
+
+        struct NegativeOriginBackend;
+        impl GuiBackend for NegativeOriginBackend {
+            fn backend_kind(&self) -> &'static str {
+                "mock_negative_origin"
+            }
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
+                Ok(vec![
+                    DisplayInfo {
+                        id: "DISPLAY_LEFT".into(),
+                        name: r"\\.\DISPLAY_LEFT".into(),
+                        is_primary: false,
+                        bounds_px: RectPx {
+                            x: -1920,
+                            y: -200,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        dpi_x: 120,
+                        dpi_y: 120,
+                        scale_factor: 1.25,
+                    },
+                    DisplayInfo {
+                        id: "DISPLAY_MAIN".into(),
+                        name: r"\\.\DISPLAY_MAIN".into(),
+                        is_primary: true,
+                        bounds_px: RectPx {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        dpi_x: 96,
+                        dpi_y: 96,
+                        scale_factor: 1.0,
+                    },
+                ])
+            }
+            fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+                Ok(vec![])
+            }
+            fn capture_display(&self, display_id: &str) -> Result<CapturedFrame, String> {
+                let d = self
+                    .list_displays()?
+                    .into_iter()
+                    .find(|d| d.id == display_id)
+                    .ok_or_else(|| format!("unknown display_id: {display_id}"))?;
+                Ok(CapturedFrame {
+                    image: RawRgbImage {
+                        width: 64,
+                        height: 36,
+                        rgb: vec![128; 64 * 36 * 3],
+                    },
+                    target_bounds_px: d.bounds_px,
+                    dpi_x: d.dpi_x,
+                    dpi_y: d.dpi_y,
+                    scale_factor: d.scale_factor,
+                    display_id: Some(d.id),
+                    hwnd: None,
+                })
+            }
+            fn capture_desktop(&self) -> Result<CapturedFrame, String> {
+                Ok(CapturedFrame {
+                    image: RawRgbImage {
+                        width: 128,
+                        height: 44,
+                        rgb: vec![64; 128 * 44 * 3],
+                    },
+                    target_bounds_px: RectPx {
+                        x: -1920,
+                        y: -200,
+                        width: 3840,
+                        height: 1280,
+                    },
+                    dpi_x: 96,
+                    dpi_y: 96,
+                    scale_factor: 1.0,
+                    display_id: None,
+                    hwnd: None,
+                })
+            }
+            fn capture_window(&self, _hwnd: u64) -> Result<CapturedFrame, String> {
+                Err("unused".into())
+            }
+        }
+
+        let neg_stage = temp_stage_dir("neg_desktop");
+        let neg_res = handle_op(
+            &NegativeOriginBackend,
+            "capture_screen",
+            &json!({"target_type": "desktop", "format": "png"}),
+            Some(&neg_stage),
+        )
+        .unwrap();
+        assert_eq!(neg_res["target_bounds_px"]["x"], -1920);
+        assert_eq!(neg_res["target_bounds_px"]["y"], -200);
+        assert_eq!(neg_res["target_bounds_px"]["width"], 3840);
+        assert_eq!(neg_res["target_bounds_px"]["height"], 1280);
+        let _ = fs::remove_dir_all(&neg_stage);
     }
 }

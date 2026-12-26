@@ -208,6 +208,47 @@ impl GuiBackend for MockGuiBackend {
         })
     }
 
+    fn capture_desktop(&self) -> Result<CapturedFrame, String> {
+        let displays = self.list_displays()?;
+        if displays.is_empty() {
+            return Err("no displays available for desktop capture".into());
+        }
+        let min_x = displays.iter().map(|d| d.bounds_px.x as i64).min().unwrap();
+        let min_y = displays.iter().map(|d| d.bounds_px.y as i64).min().unwrap();
+        let max_x = displays
+            .iter()
+            .map(|d| d.bounds_px.x as i64 + d.bounds_px.width as i64)
+            .max()
+            .unwrap();
+        let max_y = displays
+            .iter()
+            .map(|d| d.bounds_px.y as i64 + d.bounds_px.height as i64)
+            .max()
+            .unwrap();
+        let bounds_px = RectPx {
+            x: i32::try_from(min_x).map_err(|_| "virtual desktop x overflow".to_string())?,
+            y: i32::try_from(min_y).map_err(|_| "virtual desktop y overflow".to_string())?,
+            width: u32::try_from(max_x - min_x)
+                .map_err(|_| "virtual desktop width overflow".to_string())?,
+            height: u32::try_from(max_y - min_y)
+                .map_err(|_| "virtual desktop height overflow".to_string())?,
+        };
+        validate_capture_bounds(&bounds_px)?;
+        let primary = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .unwrap_or(&displays[0]);
+        Ok(CapturedFrame {
+            image: Self::synthetic_rgb(480, 180, 42),
+            target_bounds_px: bounds_px,
+            dpi_x: primary.dpi_x,
+            dpi_y: primary.dpi_y,
+            scale_factor: primary.scale_factor,
+            display_id: None,
+            hwnd: None,
+        })
+    }
+
     fn capture_window(&self, hwnd: u64) -> Result<CapturedFrame, String> {
         let windows = self.list_windows()?;
         let Some(w) = windows.into_iter().find(|w| w.hwnd == hwnd) else {

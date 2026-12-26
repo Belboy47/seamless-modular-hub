@@ -10,11 +10,12 @@ mod win32;
 
 use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
 use policy::{
-    check_blocked_shortcut, parse_key, resolve_target_point, resolve_type_text_delay_ms,
-    validate_scroll_deltas, validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton,
-    TargetWindowSpec, DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP,
-    MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS,
-    MAX_SCROLL_DELTA, MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
+    check_blocked_shortcut, parse_key, resolve_desktop_point, resolve_target_point,
+    resolve_type_text_delay_ms, validate_scroll_deltas, validate_unicode_text,
+    LocalOperatorSession, ModifierKey, MouseButton, SessionScope, TargetWindowSpec,
+    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP, MAX_HOLD_MS,
+    MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA,
+    MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -22,16 +23,19 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn parse_target(args: &Value) -> Result<TargetWindowSpec, String> {
-    let target_val = args
-        .get("target")
-        .ok_or_else(|| "missing required 'target' object (hwnd + expected_pid)".to_string())?;
+fn parse_optional_target(args: &Value) -> Result<Option<TargetWindowSpec>, String> {
+    let Some(target_val) = args.get("target") else {
+        return Ok(None);
+    };
+    if target_val.is_null() {
+        return Ok(None);
+    }
     let spec: TargetWindowSpec = serde_json::from_value(target_val.clone())
         .map_err(|e| format!("invalid 'target' object: {e}"))?;
     if spec.hwnd == 0 || spec.expected_pid == 0 {
         return Err("target.hwnd and target.expected_pid must be non-zero".to_string());
     }
-    Ok(spec)
+    Ok(Some(spec))
 }
 
 fn check_deadline(started: Instant) -> Result<(), String> {
@@ -56,6 +60,39 @@ fn recheck_live(
     backend.verify_session_and_target(target)
 }
 
+fn recheck_live_pointer(
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    backend: &dyn InputBackend,
+    target: Option<&TargetWindowSpec>,
+    started: Instant,
+) -> Result<Option<VerifiedTarget>, String> {
+    if let Some(t) = target {
+        return recheck_live(session_loader, backend, t, started).map(Some);
+    }
+    check_deadline(started)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_desktop(require_native_session)?;
+    backend.verify_desktop_session()?;
+    Ok(None)
+}
+
+fn recheck_live_keyboard(
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    backend: &dyn InputBackend,
+    target: Option<&TargetWindowSpec>,
+    started: Instant,
+) -> Result<Option<VerifiedTarget>, String> {
+    if let Some(t) = target {
+        return recheck_live(session_loader, backend, t, started).map(Some);
+    }
+    check_deadline(started)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_desktop(require_native_session)?;
+    backend.verify_desktop_foreground()
+}
+
 fn handle_op(
     backend: &mut dyn InputBackend,
     session_loader: &dyn Fn() -> LocalOperatorSession,
@@ -74,6 +111,8 @@ fn handle_op(
             let native_check = session.validate_native_session_controls();
             Ok(json!({
                 "backend": backend.backend_kind(),
+                "scope": session.scope.as_str(),
+                "virtual_desktop_bounds_px": backend.virtual_desktop_bounds().ok(),
                 "native_gated": backend.is_native_gated(),
                 "native_execution_allowed": session.native_execution_allowed,
                 "native_session_valid": native_check.is_ok(),
@@ -104,6 +143,7 @@ fn handle_op(
                 }
             }))
         }
+        "focus_window" => handle_focus_window(backend, session_loader, args),
         "mouse_move" => handle_mouse_move(backend, session_loader, args),
         "mouse_click" => handle_mouse_click(backend, session_loader, args),
         "mouse_scroll" => handle_mouse_scroll(backend, session_loader, args),
@@ -113,14 +153,13 @@ fn handle_op(
     }
 }
 
+type ResolvedPoint = (i32, i32, Option<(i32, i32)>);
+
 fn parse_point_args(
     args: &Value,
-    verified: &VerifiedTarget,
-) -> Result<(i32, i32, i32, i32), String> {
-    let mode = args
-        .get("coordinate_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("window_relative");
+    verified: Option<&VerifiedTarget>,
+    backend: &dyn InputBackend,
+) -> Result<ResolvedPoint, String> {
     let x = args
         .get("x")
         .and_then(Value::as_i64)
@@ -131,7 +170,98 @@ fn parse_point_args(
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .ok_or_else(|| "missing or invalid integer 'y'".to_string())?;
-    resolve_target_point(&verified.bounds_px, mode, x, y)
+    if let Some(v) = verified {
+        let mode = args
+            .get("coordinate_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("window_relative");
+        let (abs_x, abs_y, rel_x, rel_y) = resolve_target_point(&v.bounds_px, mode, x, y)?;
+        Ok((abs_x, abs_y, Some((rel_x, rel_y))))
+    } else {
+        let mode = args
+            .get("coordinate_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("screen_physical");
+        let virtual_bounds = backend.virtual_desktop_bounds()?;
+        let (abs_x, abs_y) = resolve_desktop_point(&virtual_bounds, mode, x, y)?;
+        Ok((abs_x, abs_y, None))
+    }
+}
+
+fn handle_focus_window(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let hwnd = args
+        .get("hwnd")
+        .and_then(Value::as_u64)
+        .filter(|&h| h > 0)
+        .ok_or_else(|| "focus_window requires positive integer 'hwnd'".to_string())?;
+    let expected_pid = match args.get("expected_pid") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let pid = v
+                .as_u64()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "focus_window 'expected_pid' must be a positive integer".to_string())?;
+            Some(pid)
+        }
+    };
+    let restore_if_minimized = args
+        .get("restore_if_minimized")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    let effective_expected_pid = match session.scope {
+        SessionScope::Desktop => {
+            session.check_authorized_for_desktop(require_native_session)?;
+            expected_pid
+        }
+        SessionScope::Window => {
+            if let Some(allowed_hwnd) = session.allowed_hwnd {
+                if hwnd != allowed_hwnd {
+                    return Err(format!(
+                        "target hwnd {hwnd} is not permitted by local operator window fence (allowed_hwnd={allowed_hwnd})"
+                    ));
+                }
+            }
+            if let (Some(allowed_pid), Some(req_pid)) = (session.allowed_pid, expected_pid) {
+                if req_pid != allowed_pid {
+                    return Err(format!(
+                        "target pid {req_pid} is not permitted by local operator process fence (allowed_pid={allowed_pid})"
+                    ));
+                }
+            }
+            let check_pid = expected_pid.or(session.allowed_pid).unwrap_or(1);
+            let spec = TargetWindowSpec {
+                hwnd,
+                expected_pid: check_pid,
+                expected_title: None,
+                expected_class: None,
+                expected_bounds_px: None,
+            };
+            session.check_authorized_for_target(&spec, require_native_session)?;
+            session.allowed_pid.or(expected_pid)
+        }
+    };
+
+    let focused = backend.focus_window(hwnd, effective_expected_pid, restore_if_minimized)?;
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "focus_window",
+        "scope": session.scope.as_str(),
+        "hwnd": focused.hwnd,
+        "pid": focused.pid,
+        "title": focused.title,
+        "class_name": focused.class_name,
+        "bounds_px": focused.bounds_px
+    }))
 }
 
 fn handle_mouse_move(
@@ -140,18 +270,18 @@ fn handle_mouse_move(
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let target = parse_target(args)?;
-    let verified = recheck_live(session_loader, backend, &target, started)?;
-    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+    let target = parse_optional_target(args)?;
+    let verified = recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+    let (abs_x, abs_y, rel_opt) = parse_point_args(args, verified.as_ref(), backend)?;
     backend.send_mouse_move(abs_x, abs_y)?;
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "mouse_move",
-        "hwnd": verified.hwnd,
-        "pid": verified.pid,
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
         "coordinate_space": "physical_pixels",
         "screen_px": { "x": abs_x, "y": abs_y },
-        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "window_relative_px": rel_opt.map(|(rx, ry)| json!({ "x": rx, "y": ry })),
         "events_dispatched": 1
     }))
 }
@@ -162,7 +292,7 @@ fn handle_mouse_click(
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let target = parse_target(args)?;
+    let target = parse_optional_target(args)?;
     let button = MouseButton::parse(args.get("button").and_then(Value::as_str).unwrap_or("left"))?;
     let clicks_raw = args.get("clicks").and_then(Value::as_u64).unwrap_or(1);
     if clicks_raw == 0 || clicks_raw > MAX_CLICKS as u64 {
@@ -174,8 +304,8 @@ fn handle_mouse_click(
         return Err(format!("hold_ms must be <= {MAX_HOLD_MS}"));
     }
 
-    let verified = recheck_live(session_loader, backend, &target, started)?;
-    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+    let verified = recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+    let (abs_x, abs_y, rel_opt) = parse_point_args(args, verified.as_ref(), backend)?;
 
     let mut holds = HoldTracker::new();
     let mut events = 0usize;
@@ -183,16 +313,24 @@ fn handle_mouse_click(
         backend.send_mouse_move(abs_x, abs_y)?;
         events += 1;
         for _ in 0..clicks {
-            recheck_live(session_loader, backend, &target, started)?;
-            backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
+            recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+            if let (Some(t), Some(v)) = (target.as_ref(), verified.as_ref()) {
+                backend.verify_pointer_recipient(t, abs_x, abs_y, &v.bounds_px)?;
+            } else {
+                backend.verify_desktop_pointer_point(abs_x, abs_y)?;
+            }
             backend.send_mouse_button(button, true)?;
             holds.push(ActiveHold::MouseButton(button));
             events += 1;
             if hold_ms > 0 {
                 thread::sleep(Duration::from_millis(hold_ms));
             }
-            recheck_live(session_loader, backend, &target, started)?;
-            backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
+            recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+            if let (Some(t), Some(v)) = (target.as_ref(), verified.as_ref()) {
+                backend.verify_pointer_recipient(t, abs_x, abs_y, &v.bounds_px)?;
+            } else {
+                backend.verify_desktop_pointer_point(abs_x, abs_y)?;
+            }
             backend.send_mouse_button(button, false)?;
             holds.remove_last(ActiveHold::MouseButton(button));
             events += 1;
@@ -208,11 +346,11 @@ fn handle_mouse_click(
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "mouse_click",
-        "hwnd": verified.hwnd,
-        "pid": verified.pid,
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
         "coordinate_space": "physical_pixels",
         "screen_px": { "x": abs_x, "y": abs_y },
-        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "window_relative_px": rel_opt.map(|(rx, ry)| json!({ "x": rx, "y": ry })),
         "clicks": clicks,
         "events_dispatched": events
     }))
@@ -224,24 +362,28 @@ fn handle_mouse_scroll(
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let target = parse_target(args)?;
+    let target = parse_optional_target(args)?;
     let delta_x_raw = args.get("delta_x").and_then(Value::as_i64).unwrap_or(0);
     let delta_y_raw = args.get("delta_y").and_then(Value::as_i64).unwrap_or(0);
     let (delta_x, delta_y) = validate_scroll_deltas(delta_x_raw, delta_y_raw)?;
-    let verified = recheck_live(session_loader, backend, &target, started)?;
-    let (abs_x, abs_y, rel_x, rel_y) = parse_point_args(args, &verified)?;
+    let verified = recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+    let (abs_x, abs_y, rel_opt) = parse_point_args(args, verified.as_ref(), backend)?;
     backend.send_mouse_move(abs_x, abs_y)?;
-    recheck_live(session_loader, backend, &target, started)?;
-    backend.verify_pointer_recipient(&target, abs_x, abs_y, &verified.bounds_px)?;
+    recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+    if let (Some(t), Some(v)) = (target.as_ref(), verified.as_ref()) {
+        backend.verify_pointer_recipient(t, abs_x, abs_y, &v.bounds_px)?;
+    } else {
+        backend.verify_desktop_pointer_point(abs_x, abs_y)?;
+    }
     backend.send_mouse_scroll(delta_x, delta_y)?;
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "mouse_scroll",
-        "hwnd": verified.hwnd,
-        "pid": verified.pid,
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
         "coordinate_space": "physical_pixels",
         "screen_px": { "x": abs_x, "y": abs_y },
-        "window_relative_px": { "x": rel_x, "y": rel_y },
+        "window_relative_px": rel_opt.map(|(rx, ry)| json!({ "x": rx, "y": ry })),
         "delta_x": delta_x,
         "delta_y": delta_y,
         "events_dispatched": 2
@@ -254,7 +396,7 @@ fn handle_key_press(
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let target = parse_target(args)?;
+    let target = parse_optional_target(args)?;
     let key_raw = args
         .get("key")
         .and_then(Value::as_str)
@@ -279,7 +421,8 @@ fn handle_key_press(
             }
         }
     }
-    check_blocked_shortcut(key, &modifiers)?;
+    let session_scope = session_loader().scope;
+    check_blocked_shortcut(key, &modifiers, session_scope)?;
 
     let repeat_raw = args.get("repeat").and_then(Value::as_u64).unwrap_or(1);
     if repeat_raw == 0 || repeat_raw > MAX_KEY_REPEAT as u64 {
@@ -297,27 +440,27 @@ fn handle_key_press(
         ));
     }
 
-    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let verified = recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
     let mut holds = HoldTracker::new();
     let mut events = 0usize;
 
     let run_res: Result<(), String> = (|| {
         for &m in &modifiers {
-            recheck_live(session_loader, backend, &target, started)?;
+            recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
             let vk = m.vk_code();
             backend.send_key(vk, true)?;
             holds.push(ActiveHold::VirtualKey(vk));
             events += 1;
         }
         for _ in 0..repeat {
-            recheck_live(session_loader, backend, &target, started)?;
+            recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
             backend.send_key(key.vk, true)?;
             holds.push(ActiveHold::VirtualKey(key.vk));
             events += 1;
             if hold_ms > 0 {
                 thread::sleep(Duration::from_millis(hold_ms));
             }
-            recheck_live(session_loader, backend, &target, started)?;
+            recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
             backend.send_key(key.vk, false)?;
             holds.remove_last(ActiveHold::VirtualKey(key.vk));
             events += 1;
@@ -339,8 +482,8 @@ fn handle_key_press(
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "key_press",
-        "hwnd": verified.hwnd,
-        "pid": verified.pid,
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
         "key_category": key.canonical,
         "modifier_count": modifiers.len(),
         "repeat": repeat,
@@ -354,7 +497,7 @@ fn handle_type_text(
     args: &Value,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let target = parse_target(args)?;
+    let target = parse_optional_target(args)?;
     let text = args
         .get("text")
         .and_then(Value::as_str)
@@ -384,11 +527,11 @@ fn handle_type_text(
         ));
     }
 
-    let verified = recheck_live(session_loader, backend, &target, started)?;
+    let verified = recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
     let mut events = 0usize;
 
     for (idx, &ch) in chars.iter().enumerate() {
-        recheck_live(session_loader, backend, &target, started)?;
+        recheck_live_keyboard(session_loader, backend, target.as_ref(), started)?;
         events += backend.send_unicode_char_tap(ch)?;
         if effective_delay_ms > 0 && idx + 1 < chars.len() {
             thread::sleep(Duration::from_millis(effective_delay_ms));
@@ -399,8 +542,8 @@ fn handle_type_text(
     Ok(json!({
         "backend": backend.backend_kind(),
         "op": "type_text",
-        "hwnd": verified.hwnd,
-        "pid": verified.pid,
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
         "chars_typed": chars.len(),
         "delay_ms": effective_delay_ms,
         "events_dispatched": events
@@ -437,13 +580,19 @@ fn main() {
         && session_init.validate_native_session_controls().is_ok()
         && matches!(
             op,
-            "mouse_move" | "mouse_click" | "mouse_scroll" | "key_press" | "type_text"
+            "focus_window"
+                | "mouse_move"
+                | "mouse_click"
+                | "mouse_scroll"
+                | "key_press"
+                | "type_text"
         )
     {
         // Obvious local operator terminal indication (never logs typed text or args).
         let _ = writeln!(
             io::stderr(),
-            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: op={op} pinned_hwnd={} pinned_pid={} remaining_secs={} stop_file={} (create stop file to halt immediately)",
+            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: scope={} op={op} pinned_hwnd={} pinned_pid={} remaining_secs={} stop_file={} (create stop file to halt immediately)",
+            session_init.scope.as_str(),
             session_init.allowed_hwnd.unwrap_or(0),
             session_init.allowed_pid.unwrap_or(0),
             session_init.remaining_secs().unwrap_or(0),
@@ -472,6 +621,7 @@ mod tests {
 
     fn consented_session() -> LocalOperatorSession {
         LocalOperatorSession {
+            scope: SessionScope::Window,
             consent_granted: true,
             stop_engaged: false,
             stop_file_path: None,
@@ -483,6 +633,13 @@ mod tests {
             native_execution_allowed: false,
             config_errors: Vec::new(),
             now_secs: 1_700_000_000,
+        }
+    }
+
+    fn consented_desktop_session() -> LocalOperatorSession {
+        LocalOperatorSession {
+            scope: SessionScope::Desktop,
+            ..consented_session()
         }
     }
 
@@ -1485,5 +1642,244 @@ mod tests {
             .check_authorized_for_target(&target, true)
             .unwrap_err()
             .contains("SMH_GUI_INPUT_EXPIRES_FILE"));
+    }
+
+    #[test]
+    fn desktop_scope_policy_validation_and_malformed_scope_fail_closed() {
+        let now = 1_700_000_000u64;
+        let stop_path = std::env::temp_dir().join("smh-test-desktop-scope-stop.flag");
+        let _ = std::fs::remove_file(&stop_path);
+        let stop_str = stop_path.to_string_lossy().to_string();
+        let future = (now + 600).to_string();
+
+        // Desktop scope does NOT require allowed_hwnd/allowed_pid, but still requires consent,
+        // stop file, and finite future expiry.
+        let desktop_ok = LocalOperatorSession::from_raw_with_scope(
+            Some("desktop"),
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&future),
+            None,
+            None,
+            None,
+            Some("1"),
+            now,
+        );
+        assert_eq!(desktop_ok.scope, SessionScope::Desktop);
+        assert!(desktop_ok.validate_native_session_controls().is_ok());
+        assert!(desktop_ok.check_authorized_for_desktop(true).is_ok());
+
+        // Window scope still requires BOTH allowed_hwnd and allowed_pid.
+        let window_missing_pin = LocalOperatorSession::from_raw_with_scope(
+            Some("window"),
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&future),
+            None,
+            None,
+            None,
+            Some("1"),
+            now,
+        );
+        assert_eq!(window_missing_pin.scope, SessionScope::Window);
+        assert!(window_missing_pin
+            .validate_native_session_controls()
+            .unwrap_err()
+            .contains("ALLOWED_HWND"));
+
+        // Malformed scope fails closed.
+        let bad_scope = LocalOperatorSession::from_raw_with_scope(
+            Some("everything"),
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&future),
+            None,
+            None,
+            None,
+            Some("1"),
+            now,
+        );
+        assert!(bad_scope
+            .validate_native_session_controls()
+            .unwrap_err()
+            .contains("malformed SMH_GUI_INPUT_SCOPE"));
+
+        // Stop and expiry still block desktop mode immediately.
+        let desktop_stopped = LocalOperatorSession::from_raw_with_scope(
+            Some("desktop"),
+            Some("1"),
+            Some("1"),
+            Some(&stop_str),
+            Some(&future),
+            None,
+            None,
+            None,
+            Some("1"),
+            now,
+        );
+        assert!(desktop_stopped
+            .check_authorized_for_desktop(true)
+            .unwrap_err()
+            .contains("emergency stop"));
+
+        let past = (now - 10).to_string();
+        let desktop_expired = LocalOperatorSession::from_raw_with_scope(
+            Some("desktop"),
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&past),
+            None,
+            None,
+            None,
+            Some("1"),
+            now,
+        );
+        assert!(desktop_expired
+            .check_authorized_for_desktop(true)
+            .unwrap_err()
+            .contains("expired"));
+    }
+
+    #[test]
+    fn desktop_mode_multi_monitor_negative_coordinates_pointer_keyboard_and_focus() {
+        let mut backend = MockInputBackend::new(false, None);
+        let win_sess = consented_session;
+        let desk_sess = consented_desktop_session;
+
+        // Omitting target in window scope is denied.
+        assert!(handle_op(
+            &mut backend,
+            &win_sess,
+            "mouse_move",
+            &json!({ "x": 100, "y": 100 }),
+        )
+        .unwrap_err()
+        .contains("desktop session scope"));
+
+        // session_status reports desktop scope and virtual_desktop_bounds_px (including negative origin).
+        let st = handle_op(&mut backend, &desk_sess, "session_status", &json!({})).unwrap();
+        assert_eq!(st["scope"], "desktop");
+        assert_eq!(st["virtual_desktop_bounds_px"]["x"], -1920);
+        assert_eq!(st["virtual_desktop_bounds_px"]["y"], -200);
+
+        // Negative-origin multi-monitor mouse_move, mouse_click, mouse_scroll without target.
+        let r_move = handle_op(
+            &mut backend,
+            &desk_sess,
+            "mouse_move",
+            &json!({ "x": -1500, "y": -50 }),
+        )
+        .unwrap();
+        assert_eq!(r_move["screen_px"]["x"], -1500);
+        assert_eq!(r_move["screen_px"]["y"], -50);
+
+        let r_click = handle_op(
+            &mut backend,
+            &desk_sess,
+            "mouse_click",
+            &json!({ "x": -1200, "y": 300, "button": "left", "clicks": 1 }),
+        )
+        .unwrap();
+        assert_eq!(r_click["screen_px"]["x"], -1200);
+        assert_eq!(r_click["events_dispatched"], 3);
+
+        let r_scroll = handle_op(
+            &mut backend,
+            &desk_sess,
+            "mouse_scroll",
+            &json!({ "x": -1200, "y": 300, "delta_y": -120 }),
+        )
+        .unwrap();
+        assert_eq!(r_scroll["delta_y"], -120);
+
+        // Out-of-virtual-desktop coordinates fail closed.
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "mouse_move",
+            &json!({ "x": -5000, "y": 0 }),
+        )
+        .unwrap_err()
+        .contains("outside virtual desktop bounds"));
+
+        // Alt+Tab and Alt+F4 are allowed in Desktop scope, while Ctrl+Alt+Delete and Win stay blocked.
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "key_press",
+            &json!({ "key": "tab", "modifiers": ["alt"] }),
+        )
+        .is_ok());
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "key_press",
+            &json!({ "key": "f4", "modifiers": ["alt"] }),
+        )
+        .is_ok());
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "key_press",
+            &json!({ "key": "delete", "modifiers": ["ctrl", "alt"] }),
+        )
+        .unwrap_err()
+        .contains("blocked"));
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "key_press",
+            &json!({ "key": "l", "modifiers": ["win"] }),
+        )
+        .unwrap_err()
+        .contains("blocked"));
+
+        // focus_window switches foreground to another ordinary window (1002), then type_text without target succeeds.
+        let r_focus = handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1002, "expected_pid": 4343 }),
+        )
+        .unwrap();
+        assert_eq!(r_focus["hwnd"], 1002);
+        assert_eq!(r_focus["pid"], 4343);
+
+        let r_type = handle_op(
+            &mut backend,
+            &desk_sess,
+            "type_text",
+            &json!({ "text": "ok" }),
+        )
+        .unwrap();
+        assert_eq!(r_type["hwnd"], 1002);
+        assert_eq!(r_type["chars_typed"], 2);
+
+        // focus_window rejects elevated window (1008).
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1008 }),
+        )
+        .unwrap_err()
+        .contains("elevated"));
+
+        // Elevated foreground window blocks desktop keyboard input.
+        for w in &mut backend.windows {
+            w.is_foreground = w.hwnd == 1008;
+        }
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "type_text",
+            &json!({ "text": "blocked" }),
+        )
+        .unwrap_err()
+        .contains("elevated"));
     }
 }

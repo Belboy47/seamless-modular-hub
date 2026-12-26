@@ -33,6 +33,9 @@ param(
     [uint32]$TargetPid = 0,
 
     [Parameter(ParameterSetName = 'Start')]
+    [switch]$Desktop,
+
+    [Parameter(ParameterSetName = 'Start')]
     [switch]$Terminal,
 
     [Parameter(ParameterSetName = 'Start')]
@@ -142,8 +145,12 @@ if ($runningClients.Count -gt 0) {
 if ($NoGui -and -not $Terminal) {
     throw "-NoGui requires -Terminal (at least one capability must be selected)."
 }
+if ($Desktop -and $NoGui) {
+    throw "-Desktop cannot be combined with -NoGui."
+}
 
 $guiEnabled = -not $NoGui
+$guiScope = if ($Desktop) { 'desktop' } else { 'window' }
 $clientExe = Join-Path $repoRoot 'target\debug\smh-client.exe'
 $readExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-read.exe'
 $inputExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-input.exe'
@@ -195,17 +202,17 @@ if ($tlsFields.Count -lt 2 -or $tlsFields[0] -ne 'TLSv1.3' -or $tlsFields[1] -ne
     throw "Pinned TLS verification failed. Got: '$tlsCheck', expected TLSv1.3 $($ExpectedHubSha256.ToLowerInvariant())"
 }
 
-# Select and verify exactly ONE visible target window when GUI is enabled (no content inspection)
+# Select and verify exactly ONE visible target window when GUI is enabled in window mode (no content inspection)
 [uint32]$targetPidVal = 0
 [uint64]$targetHwndVal = 0
 $targetTitle = ''
-if ($guiEnabled) {
+if ($guiEnabled -and $guiScope -eq 'window') {
     $candidates = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
     if ($TargetPid -gt 0) {
         $candidates = @($candidates | Where-Object { $_.Id -eq $TargetPid })
     }
     if ($candidates.Count -eq 0) {
-        throw "No visible '$ProcessName' window found$(if ($TargetPid -gt 0) { " for PID $TargetPid" }). Open one target window and retry (or pass -Terminal -NoGui for terminal-only)."
+        throw "No visible '$ProcessName' window found$(if ($TargetPid -gt 0) { " for PID $TargetPid" }). Open one target window and retry (or pass -Desktop for full desktop mode, or -Terminal -NoGui for terminal-only)."
     }
     if ($candidates.Count -gt 1) {
         $list = ($candidates | ForEach-Object { "PID=$($_.Id) HWND=$($_.MainWindowHandle.ToInt64()) Title='$($_.MainWindowTitle)'" }) -join '; '
@@ -248,7 +255,12 @@ Write-Host " Device ID    : $DeviceId"
 Write-Host " Device key   : $keyStatus"
 Write-Host " Plugins      : $($enabledPluginNames -join ', ') (isolated dir)"
 if ($guiEnabled) {
-    Write-Host " Pinned Target: PID=$targetPidVal | HWND=$targetHwndVal | Title='$targetTitle'"
+    if ($guiScope -eq 'desktop') {
+        Write-Host " GUI Scope    : DESKTOP (full interactive Windows desktop: screen capture + mouse/keyboard across ordinary apps; elevated/secure desktop blocked)" -ForegroundColor Cyan
+    } else {
+        Write-Host " GUI Scope    : WINDOW (pinned target)"
+        Write-Host " Pinned Target: PID=$targetPidVal | HWND=$targetHwndVal | Title='$targetTitle'"
+    }
     Write-Host " Initial Lease: $TtlSeconds s (UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))"
 } else {
     Write-Host " GUI Plugins  : disabled (-NoGui)"
@@ -267,7 +279,11 @@ Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Stop   (or press Ctr
 Write-Host "==================================================================" -ForegroundColor Yellow
 Write-Host ""
 
-$consentPrompt = if ($Terminal -and $guiEnabled) {
+$consentPrompt = if ($Terminal -and $guiEnabled -and $guiScope -eq 'desktop') {
+    "Confirm FULL INTERACTIVE DESKTOP capture/input (ordinary apps; elevated/secure desktop blocked) AND local-user terminal execution in '$resolvedTerminalRoot' are approved. Type YES-CONSENT to start (anything else aborts)"
+} elseif ($guiEnabled -and $guiScope -eq 'desktop') {
+    "Confirm FULL INTERACTIVE DESKTOP capture/input (ordinary apps; elevated/secure desktop blocked) is approved. Type YES-CONSENT to start (anything else aborts)"
+} elseif ($Terminal -and $guiEnabled) {
     "Confirm GUI target is benign AND local-user terminal execution in '$resolvedTerminalRoot' is approved. Type YES-CONSENT to start (anything else aborts)"
 } elseif ($Terminal) {
     "Confirm local-user terminal execution in '$resolvedTerminalRoot' (canonical cwd guard is NOT a sandbox) is approved. Type YES-CONSENT to start (anything else aborts)"
@@ -287,6 +303,7 @@ if (@(Get-Process -Name 'smh-client' -ErrorAction SilentlyContinue).Count -gt 0)
 
 $plugRoot = Join-Path $env:TEMP ("smh-stage-gui-input-$PID")
 $consentVars = @(
+    'SMH_GUI_INPUT_SCOPE',
     'SMH_GUI_INPUT_CONSENT',
     'SMH_GUI_INPUT_ALLOW_NATIVE',
     'SMH_GUI_INPUT_ALLOWED_HWND',
@@ -321,7 +338,7 @@ try {
             id = 'windows_gui_input'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
             description = 'Windows-first interactive mouse/keyboard input plugin (staging isolated)'
             default_enabled = $false
-            operations = @('session_status', 'mouse_move', 'mouse_click', 'mouse_scroll', 'key_press', 'type_text')
+            operations = @('session_status', 'focus_window', 'mouse_move', 'mouse_click', 'mouse_scroll', 'key_press', 'type_text')
             command = @($inputExe)
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)
@@ -330,10 +347,16 @@ try {
         $startExpUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
         [System.IO.File]::WriteAllText($ExpiresFile, "$([int64]$startExpUtc.ToUnixTimeSeconds())`n", $utf8NoBom)
 
+        $env:SMH_GUI_INPUT_SCOPE = $guiScope
         $env:SMH_GUI_INPUT_CONSENT = '1'
         $env:SMH_GUI_INPUT_ALLOW_NATIVE = '1'
-        $env:SMH_GUI_INPUT_ALLOWED_HWND = [string]$targetHwndVal
-        $env:SMH_GUI_INPUT_ALLOWED_PID = [string]$targetPidVal
+        if ($guiScope -eq 'window') {
+            $env:SMH_GUI_INPUT_ALLOWED_HWND = [string]$targetHwndVal
+            $env:SMH_GUI_INPUT_ALLOWED_PID = [string]$targetPidVal
+        } else {
+            Remove-Item 'Env:SMH_GUI_INPUT_ALLOWED_HWND' -ErrorAction SilentlyContinue
+            Remove-Item 'Env:SMH_GUI_INPUT_ALLOWED_PID' -ErrorAction SilentlyContinue
+        }
         $env:SMH_GUI_INPUT_EXPIRES_FILE = $ExpiresFile
         $env:SMH_GUI_INPUT_STOP_FILE = $StopFile
     }

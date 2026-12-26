@@ -105,6 +105,7 @@ pub trait GuiBackend {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, String>;
     fn capture_display(&self, display_id: &str) -> Result<CapturedFrame, String>;
+    fn capture_desktop(&self) -> Result<CapturedFrame, String>;
     fn capture_window(&self, hwnd: u64) -> Result<CapturedFrame, String>;
 }
 
@@ -125,6 +126,10 @@ impl GuiBackend for RealWindowsBackend {
     }
 
     fn capture_display(&self, _display_id: &str) -> Result<CapturedFrame, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn capture_desktop(&self) -> Result<CapturedFrame, String> {
         Err("unsupported platform: windows_gui_read requires Windows".to_string())
     }
 
@@ -161,6 +166,10 @@ mod win_impl {
     const DIB_RGB_COLORS: UINT = 0;
     const PW_RENDERFULLCONTENT: UINT = 0x0000_0002;
     const MDT_EFFECTIVE_DPI: i32 = 0;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -225,6 +234,7 @@ mod win_impl {
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
         fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: UINT) -> BOOL;
+        fn GetSystemMetrics(n_index: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -592,6 +602,42 @@ mod win_impl {
                 dpi_y: d.dpi_y,
                 scale_factor: d.scale_factor,
                 display_id: Some(d.id),
+                hwnd: None,
+            })
+        }
+
+        fn capture_desktop(&self) -> Result<CapturedFrame, String> {
+            set_per_monitor_dpi_aware();
+            let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if w <= 0 || h <= 0 {
+                return Err(format!(
+                    "virtual desktop has non-positive dimensions ({w}x{h})"
+                ));
+            }
+            let bounds_px = RectPx {
+                x,
+                y,
+                width: w as u32,
+                height: h as u32,
+            };
+            let image = capture_rect_gdi(None, &bounds_px)?;
+            let displays = self.list_displays().unwrap_or_default();
+            let (dpi_x, dpi_y, scale_factor) = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .map(|d| (d.dpi_x, d.dpi_y, d.scale_factor))
+                .unwrap_or((96, 96, 1.0));
+            Ok(CapturedFrame {
+                image,
+                target_bounds_px: bounds_px,
+                dpi_x,
+                dpi_y,
+                scale_factor,
+                display_id: None,
                 hwnd: None,
             })
         }

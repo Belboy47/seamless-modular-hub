@@ -65,6 +65,20 @@ pub trait InputBackend {
     fn backend_kind(&self) -> &'static str;
     fn is_mock(&self) -> bool;
     fn is_native_gated(&self) -> bool;
+    fn virtual_desktop_bounds(&self) -> Result<RectPx, String>;
+    fn verify_desktop_session(&self) -> Result<(), String>;
+    fn verify_desktop_pointer_point(
+        &self,
+        expected_abs_x: i32,
+        expected_abs_y: i32,
+    ) -> Result<(), String>;
+    fn verify_desktop_foreground(&self) -> Result<Option<VerifiedTarget>, String>;
+    fn focus_window(
+        &mut self,
+        hwnd: u64,
+        expected_pid: Option<u32>,
+        restore_if_minimized: bool,
+    ) -> Result<VerifiedTarget, String>;
     fn verify_session_and_target(
         &self,
         target: &TargetWindowSpec,

@@ -7,6 +7,7 @@
   "default_enabled": false,
   "operations": [
     "session_status",
+    "focus_window",
     "mouse_move",
     "mouse_click",
     "mouse_scroll",

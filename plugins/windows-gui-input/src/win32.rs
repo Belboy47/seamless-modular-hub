@@ -37,6 +37,35 @@ impl InputBackend for RealWindowsInputBackend {
         !self.native_execution_allowed
     }
 
+    fn virtual_desktop_bounds(&self) -> Result<RectPx, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn verify_desktop_session(&self) -> Result<(), String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn verify_desktop_pointer_point(
+        &self,
+        _expected_abs_x: i32,
+        _expected_abs_y: i32,
+    ) -> Result<(), String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn verify_desktop_foreground(&self) -> Result<Option<VerifiedTarget>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn focus_window(
+        &mut self,
+        _hwnd: u64,
+        _expected_pid: Option<u32>,
+        _restore_if_minimized: bool,
+    ) -> Result<VerifiedTarget, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
     fn verify_session_and_target(
         &self,
         _target: &TargetWindowSpec,
@@ -122,6 +151,7 @@ mod win_impl {
     const SM_CXVIRTUALSCREEN: i32 = 78;
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const GA_ROOT: UINT = 2;
+    const SW_RESTORE: i32 = 9;
 
     const NATIVE_GATE_MSG: &str = "native Win32 SendInput execution is gated off by default (Win32 SendInput targets the shared desktop input queue and cannot prevent microsecond focus-change races; set SMH_GUI_INPUT_ALLOW_NATIVE=1 locally only for operator-supervised benign-window staging)";
 
@@ -200,6 +230,9 @@ mod win_impl {
         fn IsIconic(hwnd: HWND) -> BOOL;
         fn IsWindowEnabled(hwnd: HWND) -> BOOL;
         fn GetForegroundWindow() -> HWND;
+        fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
+        fn BringWindowToTop(hwnd: HWND) -> BOOL;
+        fn SetForegroundWindow(hwnd: HWND) -> BOOL;
         fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
@@ -324,6 +357,63 @@ mod win_impl {
         Ok(())
     }
 
+    fn verify_interactive_desktop() -> Result<(), String> {
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desk.is_null() {
+                return Err(
+                    "interactive desktop is unavailable, locked, or on a secure desktop"
+                        .to_string(),
+                );
+            }
+            CloseDesktop(desk);
+        }
+        Ok(())
+    }
+
+    fn read_window_metadata(hwnd: HWND, hwnd_val: u64, pid: DWORD) -> Result<VerifiedTarget, String> {
+        unsafe {
+            let mut title_buf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if tlen > 0 {
+                utf16_to_string(&title_buf[..tlen as usize])
+            } else {
+                String::new()
+            };
+            let mut cls_buf = [0u16; 256];
+            let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let class_name = if clen > 0 {
+                utf16_to_string(&cls_buf[..clen as usize])
+            } else {
+                String::new()
+            };
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
+            }
+            let w_i32 = rect
+                .right
+                .checked_sub(rect.left)
+                .ok_or_else(|| "target window width overflow".to_string())?;
+            let h_i32 = rect
+                .bottom
+                .checked_sub(rect.top)
+                .ok_or_else(|| "target window height overflow".to_string())?;
+            Ok(VerifiedTarget {
+                hwnd: hwnd_val,
+                pid,
+                title,
+                class_name,
+                bounds_px: RectPx {
+                    x: rect.left,
+                    y: rect.top,
+                    width: w_i32.max(0) as u32,
+                    height: h_i32.max(0) as u32,
+                },
+            })
+        }
+    }
+
     impl InputBackend for RealWindowsInputBackend {
         fn backend_kind(&self) -> &'static str {
             "windows_win32_sendinput"
@@ -335,6 +425,146 @@ mod win_impl {
 
         fn is_native_gated(&self) -> bool {
             !self.native_execution_allowed
+        }
+
+        fn virtual_desktop_bounds(&self) -> Result<RectPx, String> {
+            set_per_monitor_dpi_aware();
+            unsafe {
+                let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if w <= 0 || h <= 0 {
+                    return Err(format!(
+                        "virtual desktop has non-positive dimensions ({w}x{h})"
+                    ));
+                }
+                Ok(RectPx {
+                    x,
+                    y,
+                    width: w as u32,
+                    height: h as u32,
+                })
+            }
+        }
+
+        fn verify_desktop_session(&self) -> Result<(), String> {
+            set_per_monitor_dpi_aware();
+            verify_interactive_desktop()
+        }
+
+        fn verify_desktop_pointer_point(
+            &self,
+            expected_abs_x: i32,
+            expected_abs_y: i32,
+        ) -> Result<(), String> {
+            self.verify_desktop_session()?;
+            let bounds = self.virtual_desktop_bounds()?;
+            unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt) == 0 {
+                    return Err(
+                        "GetCursorPos failed before pointer dispatch (failing closed)".to_string(),
+                    );
+                }
+                if pt.x.abs_diff(expected_abs_x) > 1 || pt.y.abs_diff(expected_abs_y) > 1 {
+                    return Err(format!(
+                        "actual cursor position ({}, {}) does not match expected desktop point ({expected_abs_x}, {expected_abs_y})",
+                        pt.x, pt.y
+                    ));
+                }
+                crate::policy::resolve_desktop_point(&bounds, "screen_physical", pt.x, pt.y)?;
+                let hit = WindowFromPoint(pt);
+                if !hit.is_null() {
+                    let mut hit_pid: DWORD = 0;
+                    GetWindowThreadProcessId(hit, &mut hit_pid);
+                    if hit_pid != 0 {
+                        ensure_target_not_elevated(hit_pid)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn verify_desktop_foreground(&self) -> Result<Option<VerifiedTarget>, String> {
+            self.verify_desktop_session()?;
+            unsafe {
+                let fg = GetForegroundWindow();
+                if fg.is_null() {
+                    return Ok(None);
+                }
+                let mut fg_pid: DWORD = 0;
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+                if fg_pid != 0 {
+                    ensure_target_not_elevated(fg_pid)?;
+                }
+                let meta = read_window_metadata(fg, fg as usize as u64, fg_pid)?;
+                Ok(Some(meta))
+            }
+        }
+
+        fn focus_window(
+            &mut self,
+            hwnd_val: u64,
+            expected_pid: Option<u32>,
+            restore_if_minimized: bool,
+        ) -> Result<VerifiedTarget, String> {
+            if !self.native_execution_allowed {
+                return Err(NATIVE_GATE_MSG.to_string());
+            }
+            self.verify_desktop_session()?;
+            if hwnd_val == 0 {
+                return Err("focus_window requires non-zero hwnd".to_string());
+            }
+            unsafe {
+                let hwnd = hwnd_val as usize as HWND;
+                if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                    return Err(format!(
+                        "unknown or inaccessible target window hwnd: {hwnd_val}"
+                    ));
+                }
+                if IsWindowVisible(hwnd) == 0 {
+                    return Err(format!(
+                        "target window hwnd {hwnd_val} is hidden and cannot be focused"
+                    ));
+                }
+                if IsWindowEnabled(hwnd) == 0 {
+                    return Err(format!(
+                        "target window hwnd {hwnd_val} is disabled and cannot be focused"
+                    ));
+                }
+                let mut actual_pid: DWORD = 0;
+                GetWindowThreadProcessId(hwnd, &mut actual_pid);
+                if actual_pid == 0 {
+                    return Err(format!(
+                        "unable to resolve process id for window hwnd {hwnd_val}"
+                    ));
+                }
+                if let Some(exp_pid) = expected_pid {
+                    if actual_pid != exp_pid {
+                        return Err(format!(
+                            "target window hwnd {hwnd_val} pid mismatch (expected {exp_pid}, actual {actual_pid})"
+                        ));
+                    }
+                }
+                ensure_target_not_elevated(actual_pid)?;
+                if IsIconic(hwnd) != 0 {
+                    if !restore_if_minimized {
+                        return Err(format!(
+                            "target window hwnd {hwnd_val} is minimized (set restore_if_minimized=true to restore)"
+                        ));
+                    }
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = BringWindowToTop(hwnd);
+                let ok = SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd;
+                if !ok {
+                    return Err(format!(
+                        "Windows denied SetForegroundWindow for hwnd {hwnd_val} (foreground lock active; click window or use Alt+Tab)"
+                    ));
+                }
+                read_window_metadata(hwnd, hwnd_val, actual_pid)
+            }
         }
 
         fn verify_session_and_target(

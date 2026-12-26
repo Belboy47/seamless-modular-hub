@@ -242,8 +242,31 @@ pub fn parse_key(raw: &str) -> Result<KeySpec, String> {
     Ok(spec)
 }
 
-/// Rejects dangerous OS/session/window-switching shortcuts.
-pub fn check_blocked_shortcut(key: KeySpec, modifiers: &[ModifierKey]) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    Window,
+    Desktop,
+}
+
+impl SessionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Desktop => "desktop",
+        }
+    }
+}
+
+/// Rejects dangerous OS/session shortcuts.
+/// In `Window` scope, `Alt+Tab` and `Alt+F4` are also blocked to prevent escaping the pinned window;
+/// in explicit `Desktop` scope, ordinary window switching (`Alt+Tab`) and closing (`Alt+F4`) are allowed
+/// while SAS / Task Manager / Start / Win-key escapes remain blocked.
+pub fn check_blocked_shortcut(
+    key: KeySpec,
+    modifiers: &[ModifierKey],
+    scope: SessionScope,
+) -> Result<(), String> {
     let has_ctrl = modifiers.contains(&ModifierKey::Ctrl);
     let has_alt = modifiers.contains(&ModifierKey::Alt);
     let has_shift = modifiers.contains(&ModifierKey::Shift);
@@ -253,11 +276,13 @@ pub fn check_blocked_shortcut(key: KeySpec, modifiers: &[ModifierKey]) -> Result
     if has_ctrl && has_shift && key.canonical == "escape" {
         return Err("shortcut Ctrl+Shift+Escape is blocked".to_string());
     }
-    if has_alt && key.canonical == "tab" {
-        return Err("shortcut Alt+Tab is blocked (focus switching is disallowed)".to_string());
-    }
-    if has_alt && key.canonical == "f4" {
-        return Err("shortcut Alt+F4 is blocked".to_string());
+    if scope == SessionScope::Window {
+        if has_alt && key.canonical == "tab" {
+            return Err("shortcut Alt+Tab is blocked (focus switching is disallowed)".to_string());
+        }
+        if has_alt && key.canonical == "f4" {
+            return Err("shortcut Alt+F4 is blocked".to_string());
+        }
     }
     if has_ctrl && key.canonical == "escape" {
         return Err("shortcut Ctrl+Escape is blocked".to_string());
@@ -429,6 +454,37 @@ pub fn resolve_target_point(
     Ok((abs_x, abs_y, rel_x, rel_y))
 }
 
+/// Resolves physical screen coordinates inside the virtual desktop bounds (supporting
+/// multi-monitor negative origins) when operating in explicit `Desktop` scope without a pinned target.
+pub fn resolve_desktop_point(
+    virtual_bounds: &RectPx,
+    coordinate_mode: &str,
+    x: i32,
+    y: i32,
+) -> Result<(i32, i32), String> {
+    if coordinate_mode != "screen_physical" {
+        return Err(format!(
+            "desktop-wide pointer operations without 'target' require coordinate_mode='screen_physical' (got '{coordinate_mode}')"
+        ));
+    }
+    if virtual_bounds.width == 0 || virtual_bounds.height == 0 {
+        return Err("virtual desktop has zero dimensions".to_string());
+    }
+    let min_x = virtual_bounds.x as i64;
+    let min_y = virtual_bounds.y as i64;
+    let max_x = min_x + virtual_bounds.width as i64;
+    let max_y = min_y + virtual_bounds.height as i64;
+    let px = x as i64;
+    let py = y as i64;
+    if px < min_x || px >= max_x || py < min_y || py >= max_y {
+        return Err(format!(
+            "screen-physical coordinate ({x}, {y}) is outside virtual desktop bounds (x={}, y={}, {}x{})",
+            virtual_bounds.x, virtual_bounds.y, virtual_bounds.width, virtual_bounds.height
+        ));
+    }
+    Ok((x, y))
+}
+
 /// Validates signed scroll deltas using safe range checks (never `.abs()`, avoiding `i64::MIN` overflow).
 pub fn validate_scroll_deltas(delta_x: i64, delta_y: i64) -> Result<(i32, i32), String> {
     if delta_x == 0 && delta_y == 0 {
@@ -444,6 +500,7 @@ pub fn validate_scroll_deltas(delta_x: i64, delta_y: i64) -> Result<(i32, i32), 
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalOperatorSession {
+    pub scope: SessionScope,
     pub consent_granted: bool,
     pub stop_engaged: bool,
     pub stop_file_path: Option<String>,
@@ -455,6 +512,19 @@ pub struct LocalOperatorSession {
     pub native_execution_allowed: bool,
     pub config_errors: Vec<String>,
     pub now_secs: u64,
+}
+
+fn parse_scope_env(raw: Option<&str>, errors: &mut Vec<String>) -> SessionScope {
+    match raw.map(str::trim) {
+        None | Some("") | Some("window") => SessionScope::Window,
+        Some("desktop") => SessionScope::Desktop,
+        Some(_) => {
+            errors.push(
+                "malformed SMH_GUI_INPUT_SCOPE (expected 'window' or 'desktop')".to_string(),
+            );
+            SessionScope::Window
+        }
+    }
 }
 
 fn parse_bool_env(name: &str, raw: Option<&str>, errors: &mut Vec<String>) -> bool {
@@ -641,7 +711,8 @@ impl LocalOperatorSession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        Self::from_raw_with_expires_file(
+        Self::from_raw_with_scope(
+            env::var("SMH_GUI_INPUT_SCOPE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_CONSENT").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP_FILE").ok().as_deref(),
@@ -666,7 +737,8 @@ impl LocalOperatorSession {
         allow_native_raw: Option<&str>,
         now_secs: u64,
     ) -> Self {
-        Self::from_raw_with_expires_file(
+        Self::from_raw_with_scope(
+            None,
             consent_raw,
             stop_raw,
             stop_file_raw,
@@ -679,6 +751,7 @@ impl LocalOperatorSession {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw_with_expires_file(
         consent_raw: Option<&str>,
@@ -691,7 +764,35 @@ impl LocalOperatorSession {
         allow_native_raw: Option<&str>,
         now_secs: u64,
     ) -> Self {
+        Self::from_raw_with_scope(
+            None,
+            consent_raw,
+            stop_raw,
+            stop_file_raw,
+            expires_raw,
+            expires_file_raw,
+            allowed_hwnd_raw,
+            allowed_pid_raw,
+            allow_native_raw,
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw_with_scope(
+        scope_raw: Option<&str>,
+        consent_raw: Option<&str>,
+        stop_raw: Option<&str>,
+        stop_file_raw: Option<&str>,
+        expires_raw: Option<&str>,
+        expires_file_raw: Option<&str>,
+        allowed_hwnd_raw: Option<&str>,
+        allowed_pid_raw: Option<&str>,
+        allow_native_raw: Option<&str>,
+        now_secs: u64,
+    ) -> Self {
         let mut config_errors = Vec::new();
+        let scope = parse_scope_env(scope_raw, &mut config_errors);
         let consent_granted =
             parse_bool_env("SMH_GUI_INPUT_CONSENT", consent_raw, &mut config_errors);
         let stop_env = parse_bool_env("SMH_GUI_INPUT_STOP", stop_raw, &mut config_errors);
@@ -726,6 +827,7 @@ impl LocalOperatorSession {
             &mut config_errors,
         );
         Self {
+            scope,
             consent_granted,
             stop_engaged: stop_env || stop_file_present,
             stop_file_path,
@@ -761,9 +863,11 @@ impl LocalOperatorSession {
                     .to_string(),
             );
         }
-        if self.allowed_hwnd.is_none() || self.allowed_pid.is_none() {
+        if self.scope == SessionScope::Window
+            && (self.allowed_hwnd.is_none() || self.allowed_pid.is_none())
+        {
             return Err(
-                "native input requires BOTH nonzero SMH_GUI_INPUT_ALLOWED_HWND and SMH_GUI_INPUT_ALLOWED_PID"
+                "native input in window scope requires BOTH nonzero SMH_GUI_INPUT_ALLOWED_HWND and SMH_GUI_INPUT_ALLOWED_PID"
                     .to_string(),
             );
         }
@@ -784,6 +888,38 @@ impl LocalOperatorSession {
                 "native input requires a usable local SMH_GUI_INPUT_STOP_FILE path (existing accessible parent directory)"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    pub fn check_authorized_for_desktop(&self, require_native_session: bool) -> Result<(), String> {
+        if !self.config_errors.is_empty() {
+            return Err(format!(
+                "invalid local operator session configuration (failing closed): {}",
+                self.config_errors.join("; ")
+            ));
+        }
+        if self.stop_engaged {
+            return Err("input session stopped by local operator emergency stop".to_string());
+        }
+        if !self.consent_granted {
+            return Err(
+                "local operator consent is not active (set SMH_GUI_INPUT_CONSENT=1 on local device)"
+                    .to_string(),
+            );
+        }
+        if self.scope != SessionScope::Desktop {
+            return Err(
+                "desktop-wide operations without 'target' require desktop session scope (SMH_GUI_INPUT_SCOPE=desktop)"
+                    .to_string(),
+            );
+        }
+        if require_native_session {
+            self.validate_native_session_controls()?;
+        } else if let Some(exp) = self.expires_at {
+            if self.now_secs >= exp {
+                return Err("local operator input session has expired".to_string());
+            }
         }
         Ok(())
     }
@@ -815,20 +951,22 @@ impl LocalOperatorSession {
                 return Err("local operator input session has expired".to_string());
             }
         }
-        if let Some(allowed) = self.allowed_hwnd {
-            if target.hwnd != allowed {
-                return Err(format!(
-                    "target hwnd {} is not permitted by local operator window fence (allowed_hwnd={allowed})",
-                    target.hwnd
-                ));
+        if self.scope == SessionScope::Window {
+            if let Some(allowed) = self.allowed_hwnd {
+                if target.hwnd != allowed {
+                    return Err(format!(
+                        "target hwnd {} is not permitted by local operator window fence (allowed_hwnd={allowed})",
+                        target.hwnd
+                    ));
+                }
             }
-        }
-        if let Some(allowed_pid) = self.allowed_pid {
-            if target.expected_pid != allowed_pid {
-                return Err(format!(
-                    "target pid {} is not permitted by local operator process fence (allowed_pid={allowed_pid})",
-                    target.expected_pid
-                ));
+            if let Some(allowed_pid) = self.allowed_pid {
+                if target.expected_pid != allowed_pid {
+                    return Err(format!(
+                        "target pid {} is not permitted by local operator process fence (allowed_pid={allowed_pid})",
+                        target.expected_pid
+                    ));
+                }
             }
         }
         Ok(())
