@@ -43,18 +43,121 @@ pub struct UiaElementInfo {
     pub bounds_px: RectPx,
 }
 
+pub const UIA_TRAVERSAL_VIEW: &str = "FindAll(TreeScope_Descendants, TrueCondition)";
+pub const UIA_DPI_AWARENESS: &str = "per_monitor_v2";
+pub const MAX_DIAGNOSTIC_CANDIDATES: usize = 3;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UiaCandidateSummary {
+    pub role: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub automation_id: String,
+    pub bounds_px: RectPx,
+    pub offscreen_hr: String,
+    pub is_offscreen: bool,
+    pub password_hr: String,
+    pub is_password: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_pattern_supported: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UiaResolutionDiagnostics {
+    pub traversal_view: String,
+    pub dpi_awareness: String,
+    pub total_descendants: usize,
+    pub role_matches: usize,
+    pub offscreen_or_hr_skipped: usize,
+    pub password_or_hr_skipped: usize,
+    pub name_matches: usize,
+    pub automation_id_matches: usize,
+    pub bounds_matches: usize,
+    pub final_matches: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sample_candidates: Vec<UiaCandidateSummary>,
+}
+
+impl UiaResolutionDiagnostics {
+    pub fn compact_summary(&self) -> String {
+        let mut s = format!(
+            "view={} dpi={} descendants={} role_matches={} offscreen_skipped={} password_skipped={} name_matches={} id_matches={} bounds_matches={} final_matches={}",
+            self.traversal_view,
+            self.dpi_awareness,
+            self.total_descendants,
+            self.role_matches,
+            self.offscreen_or_hr_skipped,
+            self.password_or_hr_skipped,
+            self.name_matches,
+            self.automation_id_matches,
+            self.bounds_matches,
+            self.final_matches,
+        );
+        if !self.sample_candidates.is_empty() {
+            s.push_str(" candidates=[");
+            for (i, c) in self.sample_candidates.iter().enumerate() {
+                if i > 0 {
+                    s.push_str("; ");
+                }
+                let pat = match c.target_pattern_supported {
+                    Some(true) => "pat=yes",
+                    Some(false) => "pat=no",
+                    None => "pat=n/a",
+                };
+                s.push_str(&format!(
+                    "{} name={:?} id={:?} bounds=({},{},{}x{}) off_hr={} off={} pw_hr={} pw={} {}",
+                    c.role,
+                    c.name,
+                    c.automation_id,
+                    c.bounds_px.x,
+                    c.bounds_px.y,
+                    c.bounds_px.width,
+                    c.bounds_px.height,
+                    c.offscreen_hr,
+                    c.is_offscreen,
+                    c.password_hr,
+                    c.is_password,
+                    pat
+                ));
+            }
+            s.push(']');
+        }
+        s
+    }
+}
+
+pub fn truncate_diag_label(input: &str, max_chars: usize) -> String {
+    let mut out: String = input.chars().take(max_chars).collect();
+    if input.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UiaSetValueOutcome {
     pub element: UiaElementInfo,
     pub written_utf8_bytes: usize,
     pub readback_utf8_bytes: usize,
     pub verified_value_matches: bool,
+    pub immediate_readback_matches: bool,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
     pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiaInvokeOutcome {
     pub element: UiaElementInfo,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
     pub elapsed_ms: u64,
 }
 
@@ -238,11 +341,28 @@ mod win_uia {
             50039 => "SemanticZoom", 50040 => "AppBar", _ => "Unknown",
         }
     }
+    fn probe_pattern_supported(elem: &ComPtr, pattern_id: i32, iid: &GUID) -> bool {
+        let mut pat_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(14));
+            f(elem.as_ptr(), pattern_id, iid, &mut pat_raw)
+        };
+        if hr >= 0 {
+            let _ = ComPtr::new(pat_raw);
+            !pat_raw.is_null()
+        } else {
+            false
+        }
+    }
+
     fn resolve_unique_element(
         hwnd: u64,
         selector: &UiaControlSelector,
+        target_pattern_id: i32,
+        target_pattern_iid: &GUID,
         deadline: Instant,
-    ) -> Result<(ComGuard, ComPtr, UiaElementInfo), String> {
+    ) -> Result<(ComGuard, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
         let com_guard = if hr_init >= 0 {
             ComGuard(true)
@@ -324,12 +444,27 @@ mod win_uia {
             }
         }
 
+        let mut diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            total_descendants: count as usize,
+            role_matches: 0,
+            offscreen_or_hr_skipped: 0,
+            password_or_hr_skipped: 0,
+            name_matches: 0,
+            automation_id_matches: 0,
+            bounds_matches: 0,
+            final_matches: 0,
+            sample_candidates: Vec::new(),
+        };
         let mut matched: Option<(ComPtr, UiaElementInfo)> = None;
-        let mut match_count: usize = 0;
 
         for i in 0..count {
             if i % 16 == 0 && Instant::now() >= deadline {
-                return Err("UIA control resolution timed out".to_string());
+                return Err(format!(
+                    "UIA control resolution timed out ({})",
+                    diag.compact_summary()
+                ));
             }
             let mut elem_raw: *mut c_void = ptr::null_mut();
             let hr_get = unsafe {
@@ -351,6 +486,7 @@ mod win_uia {
             if !role.eq_ignore_ascii_case(selector.role.trim()) {
                 continue;
             }
+            diag.role_matches += 1;
 
             let mut is_offscreen: BOOL = 1;
             let hr_off = unsafe {
@@ -358,9 +494,7 @@ mod win_uia {
                     std::mem::transmute(elem.vtbl_fn(38));
                 f(elem.as_ptr(), &mut is_offscreen)
             };
-            if is_offscreen_probe_hidden(hr_off, is_offscreen) {
-                continue;
-            }
+            let offscreen_hidden = is_offscreen_probe_hidden(hr_off, is_offscreen);
 
             let mut is_password: BOOL = 0;
             let hr_pw = unsafe {
@@ -368,41 +502,7 @@ mod win_uia {
                     std::mem::transmute(elem.vtbl_fn(35));
                 f(elem.as_ptr(), &mut is_password)
             };
-            if is_password_probe_redacted(hr_pw, is_password) {
-                continue;
-            }
-
-            let mut name_bstr: BSTR = ptr::null_mut();
-            let name = unsafe {
-                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(23));
-                if f(elem.as_ptr(), &mut name_bstr) >= 0 {
-                    bstr_to_string_and_free(name_bstr)
-                } else {
-                    String::new()
-                }
-            };
-            if let Some(ref exp_name) = selector.name {
-                if &name != exp_name {
-                    continue;
-                }
-            }
-
-            let mut auto_bstr: BSTR = ptr::null_mut();
-            let automation_id = unsafe {
-                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(29));
-                if f(elem.as_ptr(), &mut auto_bstr) >= 0 {
-                    bstr_to_string_and_free(auto_bstr)
-                } else {
-                    String::new()
-                }
-            };
-            if let Some(ref exp_id) = selector.automation_id {
-                if &automation_id != exp_id {
-                    continue;
-                }
-            }
+            let pw_redacted = is_password_probe_redacted(hr_pw, is_password);
 
             let mut rect = RECT::default();
             let hr_rect = unsafe {
@@ -420,14 +520,90 @@ mod win_uia {
             } else {
                 RectPx { x: 0, y: 0, width: 0, height: 0 }
             };
+
+            let name = if pw_redacted {
+                String::new()
+            } else {
+                let mut name_bstr: BSTR = ptr::null_mut();
+                unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                        std::mem::transmute(elem.vtbl_fn(23));
+                    if f(elem.as_ptr(), &mut name_bstr) >= 0 {
+                        bstr_to_string_and_free(name_bstr)
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            let automation_id = if pw_redacted {
+                String::new()
+            } else {
+                let mut auto_bstr: BSTR = ptr::null_mut();
+                unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                        std::mem::transmute(elem.vtbl_fn(29));
+                    if f(elem.as_ptr(), &mut auto_bstr) >= 0 {
+                        bstr_to_string_and_free(auto_bstr)
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+
+            let safe_diag_name = if pw_redacted || is_password_like_control(role, &name) {
+                String::new()
+            } else {
+                truncate_diag_label(&name, 48)
+            };
+
+            if diag.sample_candidates.len() < MAX_DIAGNOSTIC_CANDIDATES {
+                let pat_ok = if pw_redacted {
+                    None
+                } else {
+                    Some(probe_pattern_supported(&elem, target_pattern_id, target_pattern_iid))
+                };
+                diag.sample_candidates.push(UiaCandidateSummary {
+                    role: role.to_string(),
+                    name: safe_diag_name,
+                    automation_id: truncate_diag_label(&automation_id, 48),
+                    bounds_px,
+                    offscreen_hr: format!("0x{:08x}", hr_off as u32),
+                    is_offscreen: offscreen_hidden,
+                    password_hr: format!("0x{:08x}", hr_pw as u32),
+                    is_password: pw_redacted,
+                    target_pattern_supported: pat_ok,
+                });
+            }
+
+            if offscreen_hidden {
+                diag.offscreen_or_hr_skipped += 1;
+                continue;
+            }
+            if pw_redacted {
+                diag.password_or_hr_skipped += 1;
+                continue;
+            }
+            if let Some(ref exp_name) = selector.name {
+                if &name != exp_name {
+                    continue;
+                }
+                diag.name_matches += 1;
+            }
+            if let Some(ref exp_id) = selector.automation_id {
+                if &automation_id != exp_id {
+                    continue;
+                }
+                diag.automation_id_matches += 1;
+            }
             if let Some(exp_bounds) = selector.expected_bounds_px {
                 if bounds_px != exp_bounds {
                     continue;
                 }
+                diag.bounds_matches += 1;
             }
 
-            match_count += 1;
-            if match_count == 1 {
+            diag.final_matches += 1;
+            if diag.final_matches == 1 {
                 matched = Some((
                     elem,
                     UiaElementInfo {
@@ -439,18 +615,21 @@ mod win_uia {
                 ));
             } else {
                 return Err(format!(
-                    "ambiguous UIA selector matched multiple controls (at least {match_count}) in hwnd {hwnd}; narrow with automation_id, name, or expected_bounds_px"
+                    "ambiguous UIA selector matched multiple controls (at least {}) in hwnd {hwnd}; narrow with automation_id, name, or expected_bounds_px ({})",
+                    diag.final_matches,
+                    diag.compact_summary()
                 ));
             }
         }
 
         let Some((elem, info)) = matched else {
             return Err(format!(
-                "no matching visible non-password UIA control found in hwnd {hwnd} for role='{}'",
-                selector.role
+                "no matching visible non-password UIA control found in hwnd {hwnd} for role='{}' ({})",
+                selector.role,
+                diag.compact_summary()
             ));
         };
-        Ok((com_guard, elem, info))
+        Ok((com_guard, elem, info, diag))
     }
 
     pub fn uia_set_value_native(
@@ -462,7 +641,7 @@ mod win_uia {
     ) -> Result<UiaSetValueOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
-        let (_com, elem, info) = resolve_unique_element(hwnd, selector, deadline)?;
+        let (_com, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, deadline)?;
 
         if is_password_like_control(&info.role, &info.name) {
             return Err("refused uia_set_value on password-like control".to_string());
@@ -528,6 +707,13 @@ mod win_uia {
             written_utf8_bytes: value.len(),
             readback_utf8_bytes: readback.len(),
             verified_value_matches,
+            immediate_readback_matches: verified_value_matches,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
@@ -540,7 +726,7 @@ mod win_uia {
     ) -> Result<UiaInvokeOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
-        let (_com, elem, info) = resolve_unique_element(hwnd, selector, deadline)?;
+        let (_com, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_INVOKE_PATTERN_ID, &IID_IUI_AUTOMATION_INVOKE_PATTERN, deadline)?;
 
         let mut is_enabled: BOOL = 0;
         let hr_en = unsafe {
@@ -576,6 +762,10 @@ mod win_uia {
 
         Ok(UiaInvokeOutcome {
             element: info,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }

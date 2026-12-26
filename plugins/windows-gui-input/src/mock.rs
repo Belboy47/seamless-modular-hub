@@ -2,9 +2,9 @@
 //! Never injects real mouse/keyboard events or touches real Windows desktops.
 //! Never logs or returns raw typed Unicode text.
 
-use crate::backend::{InputBackend, VerifiedTarget};
+use crate::backend::{FocusOutcome, InputBackend, VerifiedTarget};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{is_password_like_control, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaSetValueOutcome};
+use crate::uia::{is_password_like_control, truncate_diag_label, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaResolutionDiagnostics, UiaSetValueOutcome, MAX_DIAGNOSTIC_CANDIDATES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -63,6 +63,7 @@ pub struct MockInputBackend {
     pub occluding_hit_target: Option<(u64, u32)>,
     pub permitted_child_hwnd: Option<u64>,
     pub shift_bounds_after_move: Option<(i32, i32)>,
+    pub simulate_focus_denied_with_true_return: bool,
     pub clipboard_text: Option<String>,
     pub clipboard_error: Option<String>,
     pub uia_controls: Vec<MockUiaControl>,
@@ -210,6 +211,7 @@ impl MockInputBackend {
             occluding_hit_target: None,
             permitted_child_hwnd: None,
             shift_bounds_after_move: None,
+            simulate_focus_denied_with_true_return: false,
             clipboard_text: None,
             clipboard_error: None,
             uia_controls: vec![
@@ -397,7 +399,7 @@ impl InputBackend for MockInputBackend {
         hwnd: u64,
         expected_pid: Option<u32>,
         restore_if_minimized: bool,
-    ) -> Result<VerifiedTarget, String> {
+    ) -> Result<FocusOutcome, String> {
         self.verify_desktop_session()?;
         if hwnd == 0 {
             return Err("focus_window requires non-zero hwnd".to_string());
@@ -434,6 +436,15 @@ impl InputBackend for MockInputBackend {
                 "target window hwnd {hwnd} is minimized (set restore_if_minimized=true to restore)"
             ));
         }
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        if self.simulate_focus_denied_with_true_return {
+            let fg_after = fg_before;
+            if !crate::win32::focus_promotion_succeeded(hwnd, fg_after) {
+                return Err(format!(
+                    "Windows did not promote hwnd {hwnd} to foreground (set_foreground_returned=true, foreground_before_hwnd={fg_before}, foreground_after_hwnd={fg_after}; foreground lock active)"
+                ));
+            }
+        }
         for (i, win) in self.windows.iter_mut().enumerate() {
             win.is_foreground = i == idx;
             if i == idx && win.is_minimized && restore_if_minimized {
@@ -449,12 +460,18 @@ impl InputBackend for MockInputBackend {
             }
         }
         let focused = &self.windows[idx];
-        Ok(VerifiedTarget {
-            hwnd: focused.hwnd,
-            pid: focused.pid,
-            title: focused.title.clone(),
-            class_name: focused.class_name.clone(),
-            bounds_px: focused.bounds_px,
+        Ok(FocusOutcome {
+            target: VerifiedTarget {
+                hwnd: focused.hwnd,
+                pid: focused.pid,
+                title: focused.title.clone(),
+                class_name: focused.class_name.clone(),
+                bounds_px: focused.bounds_px,
+            },
+            foreground_before_hwnd: fg_before,
+            foreground_after_hwnd: focused.hwnd,
+            set_foreground_returned: true,
+            foreground_verified: true,
         })
     }
 
@@ -704,7 +721,35 @@ impl InputBackend for MockInputBackend {
             .map(|(i, _)| i)
             .collect();
         if matching_indices.is_empty() {
-            return Err(format!("no matching visible non-password UIA control found in hwnd {}", target.hwnd));
+            let role_candidates: Vec<UiaCandidateSummary> = self.uia_controls.iter()
+                .filter(|c| c.hwnd == target.hwnd && c.role.eq_ignore_ascii_case(selector.role.trim()))
+                .take(MAX_DIAGNOSTIC_CANDIDATES)
+                .map(|c| UiaCandidateSummary {
+                    role: c.role.clone(),
+                    name: if c.is_password || is_password_like_control(&c.role, &c.name) { String::new() } else { truncate_diag_label(&c.name, 48) },
+                    automation_id: if c.is_password { String::new() } else { truncate_diag_label(&c.automation_id, 48) },
+                    bounds_px: c.bounds_px,
+                    offscreen_hr: "0x00000000".to_string(),
+                    is_offscreen: c.is_offscreen,
+                    password_hr: "0x00000000".to_string(),
+                    is_password: c.is_password,
+                    target_pattern_supported: Some(c.supports_value || c.supports_invoke),
+                })
+                .collect();
+            let diag = UiaResolutionDiagnostics {
+                traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+                dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+                total_descendants: self.uia_controls.iter().filter(|c| c.hwnd == target.hwnd).count(),
+                role_matches: role_candidates.len(),
+                offscreen_or_hr_skipped: role_candidates.iter().filter(|c| c.is_offscreen).count(),
+                password_or_hr_skipped: role_candidates.iter().filter(|c| c.is_password).count(),
+                name_matches: 0,
+                automation_id_matches: 0,
+                bounds_matches: 0,
+                final_matches: 0,
+                sample_candidates: role_candidates,
+            };
+            return Err(format!("no matching visible non-password UIA control found in hwnd {} ({})", target.hwnd, diag.compact_summary()));
         }
         if matching_indices.len() > 1 {
             return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
@@ -738,6 +783,31 @@ impl InputBackend for MockInputBackend {
         };
         let auto_id = ctrl.automation_id.clone();
         self.events.push(MockEvent::UiaSetValue { hwnd: target.hwnd, automation_id: auto_id, utf8_bytes: value.len() });
+        let fg_hwnd = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            total_descendants: self.uia_controls.iter().filter(|c| c.hwnd == target.hwnd).count(),
+            role_matches: 1,
+            offscreen_or_hr_skipped: 0,
+            password_or_hr_skipped: 0,
+            name_matches: usize::from(selector.name.is_some()),
+            automation_id_matches: usize::from(selector.automation_id.is_some()),
+            bounds_matches: usize::from(selector.expected_bounds_px.is_some()),
+            final_matches: 1,
+            sample_candidates: vec![UiaCandidateSummary {
+                role: info.role.clone(),
+                name: truncate_diag_label(&info.name, 48),
+                automation_id: truncate_diag_label(&info.automation_id, 48),
+                bounds_px: info.bounds_px,
+                offscreen_hr: "0x00000000".to_string(),
+                is_offscreen: false,
+                password_hr: "0x00000000".to_string(),
+                is_password: false,
+                target_pattern_supported: Some(true),
+            }],
+        };
+        let matches = stored == value;
         Ok((
             VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
             win.is_foreground,
@@ -745,7 +815,14 @@ impl InputBackend for MockInputBackend {
                 element: info,
                 written_utf8_bytes: value.len(),
                 readback_utf8_bytes: stored.len(),
-                verified_value_matches: stored == value,
+                verified_value_matches: matches,
+                immediate_readback_matches: matches,
+                readback_scope: "same_com_element_immediate",
+                independent_verification_required: true,
+                foreground_before_hwnd: fg_hwnd,
+                foreground_after_hwnd: fg_hwnd,
+                foreground_changed: false,
+                diagnostics: diag,
                 elapsed_ms: 1,
             },
         ))
@@ -783,7 +860,35 @@ impl InputBackend for MockInputBackend {
             .map(|(i, _)| i)
             .collect();
         if matching_indices.is_empty() {
-            return Err(format!("no matching visible non-password UIA control found in hwnd {}", target.hwnd));
+            let role_candidates: Vec<UiaCandidateSummary> = self.uia_controls.iter()
+                .filter(|c| c.hwnd == target.hwnd && c.role.eq_ignore_ascii_case(selector.role.trim()))
+                .take(MAX_DIAGNOSTIC_CANDIDATES)
+                .map(|c| UiaCandidateSummary {
+                    role: c.role.clone(),
+                    name: if c.is_password || is_password_like_control(&c.role, &c.name) { String::new() } else { truncate_diag_label(&c.name, 48) },
+                    automation_id: if c.is_password { String::new() } else { truncate_diag_label(&c.automation_id, 48) },
+                    bounds_px: c.bounds_px,
+                    offscreen_hr: "0x00000000".to_string(),
+                    is_offscreen: c.is_offscreen,
+                    password_hr: "0x00000000".to_string(),
+                    is_password: c.is_password,
+                    target_pattern_supported: Some(c.supports_value || c.supports_invoke),
+                })
+                .collect();
+            let diag = UiaResolutionDiagnostics {
+                traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+                dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+                total_descendants: self.uia_controls.iter().filter(|c| c.hwnd == target.hwnd).count(),
+                role_matches: role_candidates.len(),
+                offscreen_or_hr_skipped: role_candidates.iter().filter(|c| c.is_offscreen).count(),
+                password_or_hr_skipped: role_candidates.iter().filter(|c| c.is_password).count(),
+                name_matches: 0,
+                automation_id_matches: 0,
+                bounds_matches: 0,
+                final_matches: 0,
+                sample_candidates: role_candidates,
+            };
+            return Err(format!("no matching visible non-password UIA control found in hwnd {} ({})", target.hwnd, diag.compact_summary()));
         }
         if matching_indices.len() > 1 {
             return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
@@ -804,10 +909,41 @@ impl InputBackend for MockInputBackend {
         let auto_id = ctrl.automation_id.clone();
         pre_mutate_recheck()?;
         self.events.push(MockEvent::UiaInvoke { hwnd: target.hwnd, automation_id: auto_id });
+        let fg_hwnd = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            total_descendants: self.uia_controls.iter().filter(|c| c.hwnd == target.hwnd).count(),
+            role_matches: 1,
+            offscreen_or_hr_skipped: 0,
+            password_or_hr_skipped: 0,
+            name_matches: usize::from(selector.name.is_some()),
+            automation_id_matches: usize::from(selector.automation_id.is_some()),
+            bounds_matches: usize::from(selector.expected_bounds_px.is_some()),
+            final_matches: 1,
+            sample_candidates: vec![UiaCandidateSummary {
+                role: info.role.clone(),
+                name: truncate_diag_label(&info.name, 48),
+                automation_id: truncate_diag_label(&info.automation_id, 48),
+                bounds_px: info.bounds_px,
+                offscreen_hr: "0x00000000".to_string(),
+                is_offscreen: false,
+                password_hr: "0x00000000".to_string(),
+                is_password: false,
+                target_pattern_supported: Some(true),
+            }],
+        };
         Ok((
             VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
             win.is_foreground,
-            UiaInvokeOutcome { element: info, elapsed_ms: 1 },
+            UiaInvokeOutcome {
+                element: info,
+                foreground_before_hwnd: fg_hwnd,
+                foreground_after_hwnd: fg_hwnd,
+                foreground_changed: false,
+                diagnostics: diag,
+                elapsed_ms: 1,
+            },
         ))
     }
 }

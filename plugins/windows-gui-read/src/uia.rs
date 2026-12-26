@@ -98,6 +98,12 @@ pub fn is_password_probe_redacted(hr: i32, is_password: i32) -> bool {
     hr < 0 || is_password != 0
 }
 
+/// Fail-closed check for UIA `get_CurrentIsOffscreen`, aligned with `windows_gui_input`:
+/// any failing HRESULT (`hr < 0`) or non-zero `BOOL` treats the control as offscreen.
+pub fn is_offscreen_probe_hidden(hr: i32, is_offscreen: i32) -> bool {
+    hr < 0 || is_offscreen != 0
+}
+
 pub fn is_password_like_control(role: &str, name: &str, is_password: bool) -> bool {
     if is_password {
         return true;
@@ -534,12 +540,13 @@ pub fn inspect_window_uia(
         if hr_get < 0 { continue; }
         let Some(elem) = ComPtr::new(elem_raw) else { continue; };
 
-        let mut is_offscreen: BOOL = 0;
-        unsafe {
+        let mut is_offscreen: BOOL = 1;
+        let hr_off: HRESULT = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
                 std::mem::transmute(elem.vtbl_fn(38));
-            let _ = f(elem.as_ptr(), &mut is_offscreen);
-        }
+            f(elem.as_ptr(), &mut is_offscreen)
+        };
+        let offscreen_hidden = is_offscreen_probe_hidden(hr_off, is_offscreen);
 
         let mut rect = RECT::default();
         let hr_rect = unsafe {
@@ -553,7 +560,7 @@ pub fn inspect_window_uia(
             (0, 0)
         };
 
-        if !opts.include_offscreen && (is_offscreen != 0 || width == 0 || height == 0) {
+        if !opts.include_offscreen && (offscreen_hidden || width == 0 || height == 0) {
             continue;
         }
 
@@ -576,7 +583,7 @@ pub fn inspect_window_uia(
             raw_nodes.push(RawUiNode {
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
-                enabled: false, focused: false, is_offscreen: is_offscreen != 0, is_password: true,
+                enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
             });
             continue;
         }
@@ -592,7 +599,7 @@ pub fn inspect_window_uia(
             raw_nodes.push(RawUiNode {
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
-                enabled: false, focused: false, is_offscreen: is_offscreen != 0, is_password: true,
+                enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
             });
             continue;
         }
@@ -638,7 +645,7 @@ pub fn inspect_window_uia(
             role, name, value,
             bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
             enabled: is_enabled != 0, focused: has_focus != 0,
-            is_offscreen: is_offscreen != 0, is_password: false,
+            is_offscreen: offscreen_hidden, is_password: false,
         });
     }
 
@@ -654,7 +661,10 @@ mod tests {
     #[test]
     fn is_password_hresult_failure_fails_closed_and_omits_name_and_value() {
         // Failing HRESULT must fail closed even when output BOOL stayed 0.
-        assert!(is_password_probe_redacted(-2147467259, 0)); // E_FAIL
+        assert!(is_password_probe_redacted(-2147467259, 0));
+        assert!(is_offscreen_probe_hidden(-2147467259, 0));
+        assert!(is_offscreen_probe_hidden(0, 1));
+        assert!(!is_offscreen_probe_hidden(0, 0)); // E_FAIL
         assert!(is_password_probe_redacted(-2147220991, 0)); // UIA_E_ELEMENTNOTAVAILABLE
         assert!(is_password_probe_redacted(0, 1));
         assert!(!is_password_probe_redacted(0, 0));

@@ -271,11 +271,15 @@ fn handle_focus_window(
         "backend": backend.backend_kind(),
         "op": "focus_window",
         "scope": session.scope.as_str(),
-        "hwnd": focused.hwnd,
-        "pid": focused.pid,
-        "title": focused.title,
-        "class_name": focused.class_name,
-        "bounds_px": focused.bounds_px
+        "hwnd": focused.target.hwnd,
+        "pid": focused.target.pid,
+        "title": focused.target.title,
+        "class_name": focused.target.class_name,
+        "bounds_px": focused.target.bounds_px,
+        "foreground_before_hwnd": focused.foreground_before_hwnd,
+        "foreground_after_hwnd": focused.foreground_after_hwnd,
+        "set_foreground_returned": focused.set_foreground_returned,
+        "foreground_verified": focused.foreground_verified
     }))
 }
 
@@ -1169,10 +1173,17 @@ fn handle_uia_set_value(
         "hwnd": verified.hwnd,
         "pid": verified.pid,
         "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
         "element": outcome.element,
         "written_utf8_bytes": outcome.written_utf8_bytes,
         "readback_utf8_bytes": outcome.readback_utf8_bytes,
         "verified_value_matches": outcome.verified_value_matches,
+        "immediate_readback_matches": outcome.immediate_readback_matches,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
     }))
 }
@@ -1209,8 +1220,12 @@ fn handle_uia_invoke(
         "hwnd": verified.hwnd,
         "pid": verified.pid,
         "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
         "element": outcome.element,
         "invoked": true,
+        "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
     }))
 }
@@ -3161,5 +3176,87 @@ mod tests {
         .unwrap_err();
         assert!(stop_err.contains("stop"), "err={stop_err}");
         assert!(backend2.events.is_empty());
+    }
+
+    #[test]
+    fn focus_window_fails_closed_on_denied_promotion_even_when_api_returns_true() {
+        assert!(crate::win32::focus_promotion_succeeded(1002, 1002));
+        assert!(!crate::win32::focus_promotion_succeeded(1002, 1001));
+        assert!(!crate::win32::focus_promotion_succeeded(0, 0));
+
+        let mut backend = MockInputBackend::new(false, None);
+        backend.simulate_focus_denied_with_true_return = true;
+        let desk_sess = || desktop_consented_session();
+        let err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1002, "expected_pid": 4343 }),
+        )
+        .unwrap_err();
+        assert!(err.contains("set_foreground_returned=true"), "err={err}");
+        assert!(err.contains("foreground_before_hwnd=1001"), "err={err}");
+        assert!(err.contains("foreground_after_hwnd=1001"), "err={err}");
+
+        // When promotion actually succeeds, before/after foreground and verified flag are reported.
+        backend.simulate_focus_denied_with_true_return = false;
+        let ok = handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1002, "expected_pid": 4343 }),
+        )
+        .unwrap();
+        assert_eq!(ok["foreground_before_hwnd"], 1001);
+        assert_eq!(ok["foreground_after_hwnd"], 1002);
+        assert_eq!(ok["set_foreground_returned"], true);
+        assert_eq!(ok["foreground_verified"], true);
+    }
+
+    #[test]
+    fn uia_diagnostics_and_readback_scope_are_bounded_and_redact_sensitive_values() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+
+        // Successful write exposes readback_scope, independent_verification_required, before/after fg, and diagnostics.
+        let ok = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "draft_box" },
+                "value": "fresh draft check"
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["immediate_readback_matches"], true);
+        assert_eq!(ok["readback_scope"], "same_com_element_immediate");
+        assert_eq!(ok["independent_verification_required"], true);
+        assert_eq!(ok["foreground_before_hwnd"], 1001);
+        assert_eq!(ok["foreground_after_hwnd"], 1001);
+        assert_eq!(ok["foreground_changed"], false);
+        assert_eq!(ok["diagnostics"]["dpi_awareness"], "per_monitor_v2");
+        assert_eq!(ok["diagnostics"]["final_matches"], 1);
+
+        // Mismatch error includes bounded diagnostics (view/dpi/bounds) and never leaks raw password/value text.
+        let miss = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": {
+                    "role": "Edit",
+                    "name": "Draft",
+                    "expected_bounds_px": { "x": 1, "y": 1, "width": 10, "height": 10 }
+                },
+                "value": "TOP_SECRET_NEVER_LOG"
+            }),
+        )
+        .unwrap_err();
+        assert!(miss.contains("dpi=per_monitor_v2"), "miss={miss}");
+        assert!(miss.contains("role_matches="), "miss={miss}");
+        assert!(!miss.contains("TOP_SECRET_NEVER_LOG"), "miss={miss}");
     }
 }

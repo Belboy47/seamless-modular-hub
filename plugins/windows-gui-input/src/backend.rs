@@ -13,6 +13,15 @@ pub struct VerifiedTarget {
     pub bounds_px: RectPx,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FocusOutcome {
+    pub target: VerifiedTarget,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub set_foreground_returned: bool,
+    pub foreground_verified: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveHold {
     MouseButton(MouseButton),
@@ -79,7 +88,7 @@ pub trait InputBackend {
         hwnd: u64,
         expected_pid: Option<u32>,
         restore_if_minimized: bool,
-    ) -> Result<VerifiedTarget, String>;
+    ) -> Result<FocusOutcome, String>;
     fn verify_session_and_target(
         &self,
         target: &TargetWindowSpec,

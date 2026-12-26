@@ -8,9 +8,15 @@
 //! be eliminated at the Win32 API level. Therefore, native `SendInput` execution is
 //! **gated off by default** (`SMH_GUI_INPUT_ALLOW_NATIVE=1` required locally).
 
-use crate::backend::{InputBackend, VerifiedTarget};
+use crate::backend::{FocusOutcome, InputBackend, VerifiedTarget};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
 use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSetValueOutcome};
+
+/// Verifies that `focus_window` actually promoted `target_hwnd` to foreground.
+/// Never accepts a nonzero `SetForegroundWindow` return alone when `GetForegroundWindow()` disagrees.
+pub fn focus_promotion_succeeded(target_hwnd: u64, fg_after_hwnd: u64) -> bool {
+    target_hwnd != 0 && fg_after_hwnd == target_hwnd
+}
 
 pub struct RealWindowsInputBackend {
     native_execution_allowed: bool,
@@ -63,7 +69,7 @@ impl InputBackend for RealWindowsInputBackend {
         _hwnd: u64,
         _expected_pid: Option<u32>,
         _restore_if_minimized: bool,
-    ) -> Result<VerifiedTarget, String> {
+    ) -> Result<FocusOutcome, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 
@@ -570,10 +576,11 @@ mod win_impl {
             hwnd_val: u64,
             expected_pid: Option<u32>,
             restore_if_minimized: bool,
-        ) -> Result<VerifiedTarget, String> {
+        ) -> Result<FocusOutcome, String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
+            set_per_monitor_dpi_aware();
             self.verify_desktop_session()?;
             if hwnd_val == 0 {
                 return Err("focus_window requires non-zero hwnd".to_string());
@@ -618,14 +625,23 @@ mod win_impl {
                     }
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
+                let fg_before = GetForegroundWindow() as usize as u64;
                 let _ = BringWindowToTop(hwnd);
-                let ok = SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd;
-                if !ok {
+                let set_fg_returned = SetForegroundWindow(hwnd) != 0;
+                let fg_after = GetForegroundWindow() as usize as u64;
+                if !crate::win32::focus_promotion_succeeded(hwnd_val, fg_after) {
                     return Err(format!(
-                        "Windows denied SetForegroundWindow for hwnd {hwnd_val} (foreground lock active; click window or use Alt+Tab)"
+                        "Windows did not promote hwnd {hwnd_val} to foreground (set_foreground_returned={set_fg_returned}, foreground_before_hwnd={fg_before}, foreground_after_hwnd={fg_after}; foreground lock active ? click window or use Alt+Tab)"
                     ));
                 }
-                read_window_metadata(hwnd, hwnd_val, actual_pid)
+                let target = read_window_metadata(hwnd, hwnd_val, actual_pid)?;
+                Ok(FocusOutcome {
+                    target,
+                    foreground_before_hwnd: fg_before,
+                    foreground_after_hwnd: fg_after,
+                    set_foreground_returned: set_fg_returned,
+                    foreground_verified: true,
+                })
             }
         }
 
@@ -1061,7 +1077,12 @@ mod win_impl {
                 let _ = verify_target_identity_no_fg(target)?;
                 Ok(())
             };
-            let outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck)?;
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let mut outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck)?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
             Ok((verified, was_fg, outcome))
         }
 
@@ -1081,12 +1102,18 @@ mod win_impl {
                 let _ = verify_target_identity_no_fg(target)?;
                 Ok(())
             };
-            let outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms, &combined_recheck)?;
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let mut outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms, &combined_recheck)?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
             Ok((verified, was_fg, outcome))
         }
     }
 
     fn verify_target_identity_no_fg(target: &TargetWindowSpec) -> Result<(VerifiedTarget, bool), String> {
+        set_per_monitor_dpi_aware();
         unsafe {
             let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
             if desk.is_null() {
