@@ -329,7 +329,7 @@ try {
             id = 'windows_gui_read'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
             description = 'Windows-first read-only GUI inspection plugin (staging isolated)'
             default_enabled = $false
-            operations = @('list_displays', 'list_windows', 'capture_screen')
+            operations = @('list_displays', 'list_windows', 'capture_screen', 'inspect_window_text')
             command = @($readExe)
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $readDir 'plugin.json'), $readManifest, $utf8NoBom)

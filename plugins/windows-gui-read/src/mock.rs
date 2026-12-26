@@ -2,6 +2,7 @@
 //! Never accesses real Windows desktops, monitors, or user windows.
 
 use crate::codec::RawRgbImage;
+use crate::uia::{filter_and_bound_nodes, InspectWindowOptions, RawUiNode, WindowTextInspection};
 use crate::win32::{
     validate_capture_bounds, CapturedFrame, DisplayInfo, GuiBackend, RectPx, WindowInfo,
 };
@@ -283,6 +284,114 @@ impl GuiBackend for MockGuiBackend {
             scale_factor: w.scale_factor,
             display_id: w.display_id,
             hwnd: Some(w.hwnd),
+        })
+    }
+
+    fn inspect_window_text(
+        &self,
+        hwnd: u64,
+        opts: &InspectWindowOptions,
+    ) -> Result<WindowTextInspection, String> {
+        let windows = self.list_windows()?;
+        let Some(w) = windows.into_iter().find(|w| w.hwnd == hwnd) else {
+            return Err(format!("unknown or inaccessible window hwnd: {hwnd}"));
+        };
+        if !w.is_visible {
+            return Err(format!(
+                "window hwnd {hwnd} is hidden and cannot be inspected"
+            ));
+        }
+        if w.is_minimized {
+            return Err(format!(
+                "window hwnd {hwnd} is minimized and cannot be inspected"
+            ));
+        }
+        if let Some(expected_pid) = opts.expected_pid {
+            if w.pid != expected_pid {
+                return Err(format!(
+                    "window hwnd {hwnd} pid mismatch: expected {expected_pid}, actual {}",
+                    w.pid
+                ));
+            }
+        }
+        let raw_nodes = vec![
+            RawUiNode {
+                role: "Document".into(),
+                name: "Synthetic Conversation".into(),
+                value: None,
+                bounds_px: RectPx { x: w.bounds_px.x + 10, y: w.bounds_px.y + 10, width: 280, height: 140 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+            },
+            RawUiNode {
+                role: "Text".into(),
+                name: "Latest visible message text".into(),
+                value: None,
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 40, width: 260, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+            },
+            RawUiNode {
+                role: "Edit".into(),
+                name: "Composer".into(),
+                value: Some("Draft message body".into()),
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 160, width: 220, height: 32 },
+                enabled: true,
+                focused: true,
+                is_offscreen: false,
+                is_password: false,
+            },
+            RawUiNode {
+                role: "Button".into(),
+                name: "Send".into(),
+                value: None,
+                bounds_px: RectPx { x: w.bounds_px.x + 244, y: w.bounds_px.y + 160, width: 48, height: 32 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+            },
+            RawUiNode {
+                role: "Edit".into(),
+                name: "Secret Token".into(),
+                value: Some("top-secret-password-123".into()),
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 200, width: 120, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: true,
+            },
+            RawUiNode {
+                role: "Edit".into(),
+                name: "Account Password".into(),
+                value: Some("another-secret-456".into()),
+                bounds_px: RectPx { x: w.bounds_px.x + 140, y: w.bounds_px.y + 200, width: 120, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+            },
+            RawUiNode {
+                role: "Text".into(),
+                name: "Offscreen scrolled item".into(),
+                value: None,
+                bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 900, width: 200, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: true,
+                is_password: false,
+            },
+        ];
+        let total_descendants = raw_nodes.len();
+        let (nodes, stats) = filter_and_bound_nodes(raw_nodes, opts, total_descendants, false, 1);
+        Ok(WindowTextInspection {
+            window: w,
+            stats,
+            nodes,
         })
     }
 }

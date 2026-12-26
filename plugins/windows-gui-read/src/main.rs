@@ -11,6 +11,7 @@
 
 mod codec;
 mod mock;
+mod uia;
 mod win32;
 
 use serde_json::{json, Value};
@@ -60,6 +61,7 @@ fn handle_op(
             }))
         }
         "capture_screen" => handle_capture(backend, args, staging_dir),
+        "inspect_window_text" => handle_inspect_window_text(backend, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -188,6 +190,166 @@ fn handle_capture(
             "file": filename,
             "mime_type": mime_type
         }
+    }))
+}
+
+fn enforce_window_scope_with_env(
+    hwnd: u64,
+    scope_env: Option<&str>,
+    allowed_hwnd_env: Option<&str>,
+    allowed_pid_env: Option<&str>,
+) -> Result<Option<u32>, String> {
+    let scope = scope_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop")
+        .to_ascii_lowercase();
+    match scope.as_str() {
+        "desktop" => Ok(None),
+        "window" | "single_window" => {
+            let allowed_hwnd = allowed_hwnd_env
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&h| h > 0)
+                .ok_or_else(|| {
+                    "single-window scope active but SMH_GUI_INPUT_ALLOWED_HWND is missing or invalid"
+                        .to_string()
+                })?;
+            if hwnd != allowed_hwnd {
+                return Err(format!(
+                    "hwnd {hwnd} is outside pinned single-window scope (allowed hwnd: {allowed_hwnd})"
+                ));
+            }
+            let allowed_pid = match allowed_pid_env.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let pid = raw.parse::<u32>().map_err(|_| {
+                        "single-window scope active but SMH_GUI_INPUT_ALLOWED_PID is invalid"
+                            .to_string()
+                    })?;
+                    Some(pid)
+                }
+                None => None,
+            };
+            Ok(allowed_pid)
+        }
+        other => Err(format!(
+            "unsupported SMH_GUI_INPUT_SCOPE '{other}' (expected 'desktop', 'window', or 'single_window')"
+        )),
+    }
+}
+
+fn handle_inspect_window_text(
+    backend: &dyn GuiBackend,
+    args: &Value,
+) -> Result<Value, String> {
+    let Some(hwnd) = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h > 0) else {
+        return Err("inspect_window_text requires positive integer hwnd".into());
+    };
+
+    let scope_env = env::var("SMH_GUI_INPUT_SCOPE").ok();
+    let allowed_hwnd_env = env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok();
+    let allowed_pid_env = env::var("SMH_GUI_INPUT_ALLOWED_PID").ok();
+    let scope_pid = enforce_window_scope_with_env(
+        hwnd,
+        scope_env.as_deref(),
+        allowed_hwnd_env.as_deref(),
+        allowed_pid_env.as_deref(),
+    )?;
+
+    let arg_expected_pid = match args.get("expected_pid") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0) {
+            Some(p) => Some(p),
+            None => return Err("expected_pid must be a positive 32-bit integer".into()),
+        },
+    };
+    if let (Some(sp), Some(ap)) = (scope_pid, arg_expected_pid) {
+        if sp != ap {
+            return Err(format!(
+                "expected_pid {ap} does not match pinned single-window scope pid {sp}"
+            ));
+        }
+    }
+    let expected_pid = arg_expected_pid.or(scope_pid);
+
+    let max_nodes = match args.get("max_nodes") {
+        None | Some(Value::Null) => uia::DEFAULT_MAX_NODES,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=uia::HARD_MAX_NODES as u64).contains(&n) => n as usize,
+            _ => {
+                return Err(format!(
+                    "max_nodes must be an integer between 1 and {}",
+                    uia::HARD_MAX_NODES
+                ));
+            }
+        },
+    };
+    let max_text_chars = match args.get("max_text_chars") {
+        None | Some(Value::Null) => uia::DEFAULT_MAX_TEXT_CHARS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=uia::HARD_MAX_TEXT_CHARS as u64).contains(&n) => n as usize,
+            _ => {
+                return Err(format!(
+                    "max_text_chars must be an integer between 1 and {}",
+                    uia::HARD_MAX_TEXT_CHARS
+                ));
+            }
+        },
+    };
+    let max_total_chars = match args.get("max_total_chars") {
+        None | Some(Value::Null) => uia::DEFAULT_MAX_TOTAL_CHARS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (100..=uia::HARD_MAX_TOTAL_CHARS as u64).contains(&n) => n as usize,
+            _ => {
+                return Err(format!(
+                    "max_total_chars must be an integer between 100 and {}",
+                    uia::HARD_MAX_TOTAL_CHARS
+                ));
+            }
+        },
+    };
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => uia::DEFAULT_TIMEOUT_MS,
+        Some(v) => match v.as_u64() {
+            Some(ms) if (uia::MIN_TIMEOUT_MS..=uia::HARD_TIMEOUT_MS).contains(&ms) => ms,
+            _ => {
+                return Err(format!(
+                    "timeout_ms must be an integer between {} and {}",
+                    uia::MIN_TIMEOUT_MS,
+                    uia::HARD_TIMEOUT_MS
+                ));
+            }
+        },
+    };
+    let include_offscreen = match args.get("include_offscreen") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return Err("include_offscreen must be a boolean".into()),
+        },
+    };
+
+    let opts = uia::InspectWindowOptions {
+        expected_pid,
+        max_nodes,
+        max_text_chars,
+        max_total_chars,
+        timeout_ms,
+        include_offscreen,
+    };
+
+    let result = backend.inspect_window_text(hwnd, &opts)?;
+    let backend_label = if backend.backend_kind() == "windows_win32_gdi" {
+        "windows_win32_uia"
+    } else {
+        backend.backend_kind()
+    };
+
+    Ok(json!({
+        "backend": backend_label,
+        "coordinate_space": "physical_pixels",
+        "window": result.window,
+        "stats": result.stats,
+        "nodes": result.nodes,
     }))
 }
 
@@ -537,6 +699,13 @@ mod tests {
             fn capture_window(&self, _hwnd: u64) -> Result<CapturedFrame, String> {
                 Err("unused".into())
             }
+            fn inspect_window_text(
+                &self,
+                _hwnd: u64,
+                _opts: &crate::uia::InspectWindowOptions,
+            ) -> Result<crate::uia::WindowTextInspection, String> {
+                Err("unused".into())
+            }
         }
 
         let neg_stage = temp_stage_dir("neg_desktop");
@@ -552,5 +721,85 @@ mod tests {
         assert_eq!(neg_res["target_bounds_px"]["width"], 3840);
         assert_eq!(neg_res["target_bounds_px"]["height"], 1280);
         let _ = fs::remove_dir_all(&neg_stage);
+    }
+
+    #[test]
+    fn mock_inspect_window_text_redacts_passwords_and_enforces_bounds_and_pid() {
+        let backend = mock::MockGuiBackend;
+
+        // Default inspection: returns visible non-password nodes, redacts both IsPassword and password-named Edit, omits offscreen.
+        let res = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["window"]["hwnd"], 1001);
+        assert_eq!(res["window"]["pid"], 4242);
+        assert_eq!(res["stats"]["redacted_password_nodes"], 2);
+        assert_eq!(res["stats"]["returned_nodes"], 4);
+        assert_eq!(res["stats"]["truncated"], false);
+        let serialized = res.to_string();
+        assert!(!serialized.contains("top-secret-password-123"));
+        assert!(!serialized.contains("another-secret-456"));
+        assert!(!serialized.contains("Offscreen scrolled item"));
+        assert!(serialized.contains("Draft message body"));
+
+        // Mismatched expected_pid fails closed.
+        let err_pid = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 9999}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_pid.contains("pid mismatch"));
+
+        // Hidden and minimized windows fail closed.
+        assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1003}), None)
+            .unwrap_err()
+            .contains("minimized"));
+        assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1006}), None)
+            .unwrap_err()
+            .contains("hidden"));
+
+        // Tight max_nodes & max_text_chars enforce truncation.
+        let bounded = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "max_nodes": 2, "max_text_chars": 10}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bounded["stats"]["returned_nodes"], 2);
+        assert_eq!(bounded["stats"]["truncated"], true);
+        assert!(bounded["nodes"][0]["name"].as_str().unwrap().chars().count() <= 10);
+
+        // Out-of-range bounds are rejected.
+        assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1001, "max_nodes": 501}), None).is_err());
+        assert!(handle_op(&backend, "inspect_window_text", &json!({"hwnd": 1001, "timeout_ms": 50}), None).is_err());
+    }
+
+    #[test]
+    fn inspect_window_scope_enforcement_blocks_non_pinned_window() {
+        assert_eq!(
+            enforce_window_scope_with_env(1001, Some("desktop"), None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            enforce_window_scope_with_env(1001, Some("window"), Some("1001"), Some("4242")).unwrap(),
+            Some(4242)
+        );
+        assert!(
+            enforce_window_scope_with_env(1002, Some("window"), Some("1001"), Some("4242"))
+                .unwrap_err()
+                .contains("outside pinned single-window scope")
+        );
+        assert!(
+            enforce_window_scope_with_env(1001, Some("single_window"), None, None)
+                .unwrap_err()
+                .contains("SMH_GUI_INPUT_ALLOWED_HWND")
+        );
     }
 }
