@@ -300,18 +300,25 @@ mod win_impl {
         }
     }
 
-    fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    fn dispatch_inputs_count(inputs: &[INPUT]) -> usize {
         if inputs.is_empty() {
-            return Ok(());
+            return 0;
         }
-        let sent = unsafe {
+        unsafe {
             SendInput(
                 inputs.len() as UINT,
                 inputs.as_ptr(),
                 size_of::<INPUT>() as i32,
-            )
-        };
-        if sent as usize != inputs.len() {
+            ) as usize
+        }
+    }
+
+    fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = dispatch_inputs_count(inputs);
+        if sent != inputs.len() {
             return Err("Win32 SendInput failed or was blocked by UIPI/session policy".to_string());
         }
         Ok(())
@@ -643,23 +650,24 @@ mod win_impl {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             let seq = crate::policy::unicode_tap_utf16_sequence(ch);
-            let mut list = Vec::with_capacity(seq.len());
-            unsafe {
-                for &(unit, down) in &seq {
-                    let mut inp: INPUT = zeroed();
-                    inp.r#type = INPUT_KEYBOARD;
-                    inp.u.ki = KEYBDINPUT {
-                        w_vk: 0,
-                        w_scan: unit,
-                        dw_flags: KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP },
-                        time: 0,
-                        dw_extra_info: 0,
-                    };
-                    list.push(inp);
+            crate::policy::dispatch_unicode_tap_with_release(&seq, |batch| {
+                let mut list = Vec::with_capacity(batch.len());
+                unsafe {
+                    for &(unit, down) in batch {
+                        let mut inp: INPUT = zeroed();
+                        inp.r#type = INPUT_KEYBOARD;
+                        inp.u.ki = KEYBDINPUT {
+                            w_vk: 0,
+                            w_scan: unit,
+                            dw_flags: KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP },
+                            time: 0,
+                            dw_extra_info: 0,
+                        };
+                        list.push(inp);
+                    }
                 }
-            }
-            dispatch_inputs(&list)?;
-            Ok(list.len())
+                dispatch_inputs_count(&list)
+            })
         }
     }
 }

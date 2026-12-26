@@ -326,6 +326,54 @@ pub fn unicode_tap_utf16_sequence(ch: char) -> Vec<(u16, bool)> {
     seq
 }
 
+/// Computes the exact unmatched held UTF-16 code units (in LIFO release order) from
+/// a `unicode_tap_utf16_sequence` prefix of length `inserted` reported by `SendInput`.
+pub fn unmatched_unicode_downs_for_prefix(seq: &[(u16, bool)], inserted: usize) -> Vec<u16> {
+    let mut held: Vec<u16> = Vec::new();
+    let prefix_len = inserted.min(seq.len());
+    for &(unit, down) in &seq[..prefix_len] {
+        if down {
+            held.push(unit);
+        } else if let Some(pos) = held.iter().rposition(|&u| u == unit) {
+            held.remove(pos);
+        }
+    }
+    held.reverse();
+    held
+}
+
+/// Dispatches a Unicode tap sequence via `send_batch` (which returns the exact number of
+/// inserted events). If `SendInput` performs a zero or partial insertion, issues a single
+/// bounded best-effort KEYUP-only release for any unmatched prefix down(s) without ever
+/// retrying keydowns or exposing raw text/code units in errors.
+pub fn dispatch_unicode_tap_with_release<F>(
+    seq: &[(u16, bool)],
+    mut send_batch: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&[(u16, bool)]) -> usize,
+{
+    if seq.is_empty() {
+        return Ok(0);
+    }
+    let expected = seq.len();
+    let sent = send_batch(seq);
+    if sent == expected {
+        return Ok(sent);
+    }
+    let unmatched = unmatched_unicode_downs_for_prefix(seq, sent);
+    let release_attempted = unmatched.len();
+    let release_sent = if release_attempted > 0 {
+        let release_seq: Vec<(u16, bool)> = unmatched.into_iter().map(|u| (u, false)).collect();
+        send_batch(&release_seq).min(release_attempted)
+    } else {
+        0
+    };
+    Err(format!(
+        "Win32 SendInput failed or partially inserted Unicode input (inserted {sent}/{expected}; release_attempted={release_attempted}; release_sent={release_sent})"
+    ))
+}
+
 /// Resolves caller coordinates (`window_relative` default or `screen_physical`)
 /// into absolute physical screen coordinates strictly inside the verified target window.
 pub fn resolve_target_point(

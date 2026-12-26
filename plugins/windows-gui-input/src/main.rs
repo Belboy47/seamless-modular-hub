@@ -871,6 +871,167 @@ mod tests {
     }
 
     #[test]
+    fn unicode_partial_sendinput_releases_only_unmatched_prefix_downs_without_leaking_text() {
+        // BMP character ('é' = 0x00E9): seq = [(0x00E9, true), (0x00E9, false)]
+        let bmp = policy::unicode_tap_utf16_sequence('é');
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&bmp, 0),
+            Vec::<u16>::new()
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&bmp, 1),
+            vec![0x00E9]
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&bmp, 2),
+            Vec::<u16>::new()
+        );
+
+        // Surrogate pair ('😀' = [0xD83D, 0xDE00]):
+        // seq = [(0xD83D, true), (0xD83D, false), (0xDE00, true), (0xDE00, false)]
+        let sur = policy::unicode_tap_utf16_sequence('😀');
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&sur, 0),
+            Vec::<u16>::new()
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&sur, 1),
+            vec![0xD83D]
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&sur, 2),
+            Vec::<u16>::new()
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&sur, 3),
+            vec![0xDE00]
+        );
+        assert_eq!(
+            policy::unmatched_unicode_downs_for_prefix(&sur, 4),
+            Vec::<u16>::new()
+        );
+
+        // Case 1: Full insertion (BMP & surrogate) -> Ok(len), single call, no release batch
+        let mut calls = Vec::new();
+        let ok_bmp = policy::dispatch_unicode_tap_with_release(&bmp, |b| {
+            calls.push(b.to_vec());
+            b.len()
+        })
+        .unwrap();
+        assert_eq!(ok_bmp, 2);
+        assert_eq!(calls.len(), 1);
+
+        let mut sur_calls = Vec::new();
+        let ok_sur = policy::dispatch_unicode_tap_with_release(&sur, |b| {
+            sur_calls.push(b.to_vec());
+            b.len()
+        })
+        .unwrap();
+        assert_eq!(ok_sur, 4);
+        assert_eq!(sur_calls.len(), 1);
+
+        // Case 2: Zero insertion (sent=0) -> Err, NO release call attempted
+        let mut zero_calls = Vec::new();
+        let err_zero = policy::dispatch_unicode_tap_with_release(&bmp, |b| {
+            zero_calls.push(b.to_vec());
+            0
+        })
+        .unwrap_err();
+        assert_eq!(zero_calls.len(), 1);
+        assert!(err_zero.contains("inserted 0/2"), "err={err_zero}");
+        assert!(err_zero.contains("release_attempted=0"), "err={err_zero}");
+        assert!(!err_zero.contains('é') && !err_zero.contains("00E9"));
+
+        // Case 3: Partial BMP insertion (sent=1) -> exactly 1 KEYUP-only release of 0x00E9
+        let mut bmp_partial_calls = Vec::new();
+        let err_bmp = policy::dispatch_unicode_tap_with_release(&bmp, |b| {
+            bmp_partial_calls.push(b.to_vec());
+            if bmp_partial_calls.len() == 1 {
+                1
+            } else {
+                b.len()
+            }
+        })
+        .unwrap_err();
+        assert_eq!(bmp_partial_calls.len(), 2);
+        assert_eq!(bmp_partial_calls[1], vec![(0x00E9, false)]);
+        assert!(err_bmp.contains("inserted 1/2"), "err={err_bmp}");
+        assert!(
+            err_bmp.contains("release_attempted=1; release_sent=1"),
+            "err={err_bmp}"
+        );
+        assert!(!err_bmp.contains('é') && !err_bmp.contains("00E9"));
+
+        // Case 4: Partial surrogate insertions: sent=1 -> release 0xD83D only; sent=2 -> no release; sent=3 -> release 0xDE00 only
+        let mut sur1_calls = Vec::new();
+        let err_sur1 = policy::dispatch_unicode_tap_with_release(&sur, |b| {
+            sur1_calls.push(b.to_vec());
+            if sur1_calls.len() == 1 {
+                1
+            } else {
+                b.len()
+            }
+        })
+        .unwrap_err();
+        assert_eq!(sur1_calls.len(), 2);
+        assert_eq!(sur1_calls[1], vec![(0xD83D, false)]);
+        assert!(
+            err_sur1.contains("inserted 1/4; release_attempted=1; release_sent=1"),
+            "err={err_sur1}"
+        );
+        assert!(!err_sur1.contains('😀') && !err_sur1.contains("D83D"));
+
+        let mut sur2_calls = Vec::new();
+        let err_sur2 = policy::dispatch_unicode_tap_with_release(&sur, |b| {
+            sur2_calls.push(b.to_vec());
+            2
+        })
+        .unwrap_err();
+        assert_eq!(sur2_calls.len(), 1); // high surrogate already released, low never pressed
+        assert!(
+            err_sur2.contains("inserted 2/4; release_attempted=0; release_sent=0"),
+            "err={err_sur2}"
+        );
+
+        let mut sur3_calls = Vec::new();
+        let err_sur3 = policy::dispatch_unicode_tap_with_release(&sur, |b| {
+            sur3_calls.push(b.to_vec());
+            if sur3_calls.len() == 1 {
+                3
+            } else {
+                b.len()
+            }
+        })
+        .unwrap_err();
+        assert_eq!(sur3_calls.len(), 2);
+        assert_eq!(sur3_calls[1], vec![(0xDE00, false)]);
+        assert!(
+            err_sur3.contains("inserted 3/4; release_attempted=1; release_sent=1"),
+            "err={err_sur3}"
+        );
+        assert!(!err_sur3.contains('😀') && !err_sur3.contains("DE00"));
+
+        // Case 5: Release failure (partial insert sent=1, then KEYUP release returns 0) -> single bounded attempt, fails closed
+        let mut rel_fail_calls = Vec::new();
+        let err_rel_fail = policy::dispatch_unicode_tap_with_release(&bmp, |b| {
+            rel_fail_calls.push(b.to_vec());
+            if rel_fail_calls.len() == 1 {
+                1
+            } else {
+                0
+            }
+        })
+        .unwrap_err();
+        assert_eq!(rel_fail_calls.len(), 2);
+        assert!(rel_fail_calls[1].iter().all(|&(_, down)| !down)); // strictly KEYUP-only
+        assert!(
+            err_rel_fail.contains("inserted 1/2; release_attempted=1; release_sent=0"),
+            "err={err_rel_fail}"
+        );
+        assert!(!err_rel_fail.contains('é'));
+    }
+
+    #[test]
     fn rejects_extreme_scroll_deltas_including_i64_min_without_overflow() {
         let mut backend = MockInputBackend::new(false, None);
         let sess = consented_session;
