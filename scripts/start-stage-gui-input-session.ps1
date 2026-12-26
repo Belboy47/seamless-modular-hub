@@ -118,6 +118,14 @@ if ($Status) {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+
+# Guard against duplicate local launches clobbering active lease/stop files
+$runningClients = @(Get-Process -Name 'smh-client' -ErrorAction SilentlyContinue)
+if ($runningClients.Count -gt 0) {
+    $runningPids = ($runningClients | ForEach-Object { $_.Id }) -join ','
+    throw "smh-client is already running (PID(s): $runningPids). Use -Renew to extend the active lease, -Status to inspect, or -Stop / Ctrl+C to end it before starting a new launch."
+}
+
 $clientExe = Join-Path $repoRoot 'target\debug\smh-client.exe'
 $readExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-read.exe'
 $inputExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-input.exe'
@@ -201,6 +209,11 @@ $reply = Read-Host "Verify target window is benign. Type YES-CONSENT to start (a
 if ($reply -cne 'YES-CONSENT') {
     Write-Host "Aborted. No consent variables set and no client started." -ForegroundColor Cyan
     exit 1
+}
+
+# Re-check immediately before entering try/finally so a concurrent launch cannot clobber active files
+if (@(Get-Process -Name 'smh-client' -ErrorAction SilentlyContinue).Count -gt 0) {
+    throw "Another smh-client instance started concurrently. Aborting without touching active lease/stop files."
 }
 
 $plugRoot = Join-Path $env:TEMP ("smh-stage-gui-input-$PID")

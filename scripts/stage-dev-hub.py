@@ -119,15 +119,70 @@ def print_status(db_path, server_bin, pw):
         print("CTL_PLUGINS:", run_ctl(server_bin, pw, "plugins"))
 
 
+def validate_fixed_scope(args):
+    if args.device != DEFAULT_DEVICE:
+        raise RuntimeError(
+            "this dedicated staging helper only permits device '{}' (got '{}')".format(
+                DEFAULT_DEVICE, args.device
+            )
+        )
+    if args.integration != DEFAULT_INTEGRATION:
+        raise RuntimeError(
+            "this dedicated staging helper only permits integration '{}' (got '{}')".format(
+                DEFAULT_INTEGRATION, args.integration
+            )
+        )
+
+
+def read_paired_devices(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+        return [r[0] for r in cur.execute("SELECT name FROM paired ORDER BY name").fetchall()]
+    finally:
+        conn.close()
+
+
 def cmd_setup(args):
+    validate_fixed_scope(args)
     db_path = os.path.join(args.data_dir, "smh.sqlite3")
     pw = read_admin_password(args.data_dir)
     plugins_csv = ",".join(APPROVED_GUI_PLUGINS)
 
+    paired = read_paired_devices(db_path)
+    newly_paired = False
+    if args.device in paired:
+        print("PAIRING: '{}' already paired (reusing persistent identity).".format(args.device))
+    else:
+        code = (args.pair_code or "").strip().upper()
+        if not code:
+            raise RuntimeError(
+                "'{}' is not paired yet; supply --pair-code <10-hex> (ACL and plugin toggles left unchanged)".format(
+                    args.device
+                )
+            )
+        if len(code) != 10 or not all(c in "0123456789ABCDEF" for c in code):
+            raise RuntimeError("pair code must be 10 hex characters (ACL and plugin toggles left unchanged)")
+        status, loc = dashboard_post(args.dashboard_port, "/approve", {"code": code}, pw)
+        if status != 303 or "err=" in loc:
+            raise RuntimeError(
+                "pairing approval failed (status={}; ACL and plugin toggles left unchanged)".format(
+                    status
+                )
+            )
+        paired_after = read_paired_devices(db_path)
+        if args.device not in paired_after:
+            raise RuntimeError(
+                "pairing approval did not register expected device '{}' (ACL and plugin toggles left unchanged)".format(
+                    args.device
+                )
+            )
+        print("PAIRING: approved and verified one-time pairing for '{}'.".format(args.device))
+        newly_paired = True
+
     conn = sqlite3.connect(db_path)
     try:
         cur = conn.cursor()
-        paired = [r[0] for r in cur.execute("SELECT name FROM paired").fetchall()]
         cur.execute(
             "UPDATE integration_acls SET allowed_devices=?, allowed_plugins=? WHERE name=?",
             (args.device, plugins_csv, args.integration),
@@ -145,28 +200,14 @@ def cmd_setup(args):
     finally:
         conn.close()
 
-    if args.device in paired:
-        print("PAIRING: '{}' already paired (reusing persistent identity).".format(args.device))
-    elif args.pair_code:
-        code = args.pair_code.strip().upper()
-        if len(code) != 10 or not all(c in "0123456789ABCDEF" for c in code):
-            raise RuntimeError("pair code must be 10 hex characters")
-        status, loc = dashboard_post(args.dashboard_port, "/approve", {"code": code}, pw)
-        if status != 303 or "err=" in loc:
-            raise RuntimeError("pairing approval failed (status={})".format(status))
-        print("PAIRING: approved one-time pairing for '{}'.".format(args.device))
+    if newly_paired:
         time.sleep(2.0)
-    else:
-        print(
-            "PAIRING: '{}' is not paired yet. Start local launcher once and re-run with --pair-code <10-hex>.".format(
-                args.device
-            )
-        )
 
     print_status(db_path, args.server_bin, pw)
 
 
 def cmd_teardown(args):
+    validate_fixed_scope(args)
     db_path = os.path.join(args.data_dir, "smh.sqlite3")
     pw = read_admin_password(args.data_dir)
 
@@ -199,6 +240,7 @@ def cmd_teardown(args):
 
 
 def cmd_status(args):
+    validate_fixed_scope(args)
     db_path = os.path.join(args.data_dir, "smh.sqlite3")
     pw = read_admin_password(args.data_dir)
     print_status(db_path, args.server_bin, pw)
