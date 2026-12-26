@@ -92,6 +92,12 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+/// Fail-closed check for UIA `get_CurrentIsPassword`: any failing HRESULT (`hr < 0`)
+/// or non-zero `BOOL` treats the control as sensitive so its name/value are never read.
+pub fn is_password_probe_redacted(hr: i32, is_password: i32) -> bool {
+    hr < 0 || is_password != 0
+}
+
 pub fn is_password_like_control(role: &str, name: &str, is_password: bool) -> bool {
     if is_password {
         return true;
@@ -513,11 +519,11 @@ pub fn inspect_window_uia(
         }
 
         let mut is_password: BOOL = 0;
-        unsafe {
+        let hr_pw: HRESULT = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
                 std::mem::transmute(elem.vtbl_fn(35));
-            let _ = f(elem.as_ptr(), &mut is_password);
-        }
+            f(elem.as_ptr(), &mut is_password)
+        };
 
         let mut ctrl_type: i32 = 0;
         unsafe {
@@ -527,7 +533,7 @@ pub fn inspect_window_uia(
         }
         let role = control_type_name(ctrl_type).to_string();
 
-        if is_password != 0 {
+        if is_password_probe_redacted(hr_pw, is_password) {
             raw_nodes.push(RawUiNode {
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
@@ -600,4 +606,48 @@ pub fn inspect_window_uia(
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let (nodes, stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
     Ok(WindowTextInspection { window, stats, nodes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_password_hresult_failure_fails_closed_and_omits_name_and_value() {
+        // Failing HRESULT must fail closed even when output BOOL stayed 0.
+        assert!(is_password_probe_redacted(-2147467259, 0)); // E_FAIL
+        assert!(is_password_probe_redacted(-2147220991, 0)); // UIA_E_ELEMENTNOTAVAILABLE
+        assert!(is_password_probe_redacted(0, 1));
+        assert!(!is_password_probe_redacted(0, 0));
+
+        // When a node is flagged via failed IsPassword probe, filter_and_bound_nodes
+        // omits it completely (never emitting name or value) and counts it as redacted.
+        let raw = vec![
+            RawUiNode {
+                role: "Edit".into(),
+                name: "UnverifiedField".into(),
+                value: Some("must-not-leak".into()),
+                bounds_px: RectPx { x: 10, y: 10, width: 100, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: is_password_probe_redacted(-2147467259, 0),
+            },
+            RawUiNode {
+                role: "Button".into(),
+                name: "Send".into(),
+                value: None,
+                bounds_px: RectPx { x: 120, y: 10, width: 50, height: 24 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: is_password_probe_redacted(0, 0),
+            },
+        ];
+        let (nodes, stats) = filter_and_bound_nodes(raw, &InspectWindowOptions::default(), 2, false, 1);
+        assert_eq!(stats.redacted_password_nodes, 1);
+        assert_eq!(stats.returned_nodes, 1);
+        assert_eq!(nodes[0].role, "Button");
+        assert_eq!(nodes[0].name, "Send");
+    }
 }
