@@ -88,7 +88,6 @@ pub fn uia_set_value_native(
     _selector: &UiaControlSelector,
     _value: &str,
     _timeout_ms: u64,
-        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
 ) -> Result<UiaSetValueOutcome, String> {
     Err("unsupported platform: windows_gui_input UIA actions require Windows".to_string())
@@ -99,7 +98,6 @@ pub fn uia_invoke_native(
     _hwnd: u64,
     _selector: &UiaControlSelector,
     _timeout_ms: u64,
-        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
 ) -> Result<UiaInvokeOutcome, String> {
     Err("unsupported platform: windows_gui_input UIA actions require Windows".to_string())

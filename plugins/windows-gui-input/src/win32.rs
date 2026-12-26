@@ -118,7 +118,6 @@ impl InputBackend for RealWindowsInputBackend {
         _selector: &UiaControlSelector,
         _value: &str,
         _timeout_ms: u64,
-            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
         _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
@@ -129,7 +128,6 @@ impl InputBackend for RealWindowsInputBackend {
         _target: &TargetWindowSpec,
         _selector: &UiaControlSelector,
         _timeout_ms: u64,
-            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
         _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())

@@ -260,9 +260,9 @@ fn handle_capture(
     let scale_x = pre_scale_width_px as f64 / scaled.width as f64;
     let scale_y = pre_scale_height_px as f64 / scaled.height as f64;
     let encoded = if ext == "png" {
-        codec::encode_png(&scaled)
+        codec::encode_png(&scaled)?
     } else {
-        codec::encode_jpeg(&scaled, quality)
+        codec::encode_jpeg(&scaled, quality)?
     };
 
     if encoded.len() > max_bytes {
@@ -1067,12 +1067,12 @@ mod tests {
         let full = codec::RawRgbImage { width: w, height: h, rgb };
 
         let t0 = std::time::Instant::now();
-        let full_jpeg = codec::encode_jpeg(&full, 80);
+        let full_jpeg = codec::encode_jpeg(&full, 80).unwrap();
         let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = std::time::Instant::now();
         let cropped = full.crop(660, 820, 600, 200).unwrap();
-        let crop_jpeg = codec::encode_jpeg(&cropped, 80);
+        let crop_jpeg = codec::encode_jpeg(&cropped, 80).unwrap();
         let crop_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let full_chunks = full_jpeg.len().div_ceil(32768);
