@@ -118,6 +118,8 @@ impl InputBackend for RealWindowsInputBackend {
         _selector: &UiaControlSelector,
         _value: &str,
         _timeout_ms: u64,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
@@ -127,6 +129,8 @@ impl InputBackend for RealWindowsInputBackend {
         _target: &TargetWindowSpec,
         _selector: &UiaControlSelector,
         _timeout_ms: u64,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
@@ -1048,12 +1052,18 @@ mod win_impl {
             selector: &UiaControlSelector,
             value: &str,
             timeout_ms: u64,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
         ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             let (verified, was_fg) = verify_target_identity_no_fg(target)?;
-            let outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms)?;
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let _ = verify_target_identity_no_fg(target)?;
+                Ok(())
+            };
+            let outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck)?;
             Ok((verified, was_fg, outcome))
         }
 
@@ -1062,12 +1072,18 @@ mod win_impl {
             target: &TargetWindowSpec,
             selector: &UiaControlSelector,
             timeout_ms: u64,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
         ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             let (verified, was_fg) = verify_target_identity_no_fg(target)?;
-            let outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms)?;
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let _ = verify_target_identity_no_fg(target)?;
+                Ok(())
+            };
+            let outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms, &combined_recheck)?;
             Ok((verified, was_fg, outcome))
         }
     }

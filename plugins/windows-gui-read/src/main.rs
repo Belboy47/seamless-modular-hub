@@ -66,6 +66,91 @@ fn handle_op(
     }
 }
 
+fn parse_optional_crop_rect(args: &Value) -> Result<Option<win32::RectPx>, String> {
+    let Some(val) = args.get("crop_rect_px") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err("crop_rect_px must be a JSON object {x, y, width, height}".into());
+    };
+    let x = obj
+        .get("x")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "crop_rect_px.x must be a valid 32-bit integer".to_string())?;
+    let y = obj
+        .get("y")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "crop_rect_px.y must be a valid 32-bit integer".to_string())?;
+    let width = obj
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "crop_rect_px.width must be a positive 32-bit integer".to_string())?;
+    let height = obj
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "crop_rect_px.height must be a positive 32-bit integer".to_string())?;
+    let _ = (x as i64)
+        .checked_add(width as i64)
+        .ok_or_else(|| "crop_rect_px x + width overflow".to_string())?;
+    let _ = (y as i64)
+        .checked_add(height as i64)
+        .ok_or_else(|| "crop_rect_px y + height overflow".to_string())?;
+    Ok(Some(win32::RectPx { x, y, width, height }))
+}
+
+fn translate_crop_rect_to_target(
+    crop: &win32::RectPx,
+    target_bounds: &win32::RectPx,
+    image_w: u32,
+    image_h: u32,
+) -> Result<(u32, u32, u32, u32), String> {
+    if crop.width == 0 || crop.height == 0 {
+        return Err("crop_rect_px width and height must be positive".into());
+    }
+    let rel_x_i64 = (crop.x as i64) - (target_bounds.x as i64);
+    let rel_y_i64 = (crop.y as i64) - (target_bounds.y as i64);
+    let crop_right = (crop.x as i64)
+        .checked_add(crop.width as i64)
+        .ok_or_else(|| "crop_rect_px x + width overflow".to_string())?;
+    let crop_bottom = (crop.y as i64)
+        .checked_add(crop.height as i64)
+        .ok_or_else(|| "crop_rect_px y + height overflow".to_string())?;
+    let target_right = (target_bounds.x as i64)
+        .checked_add(target_bounds.width as i64)
+        .ok_or_else(|| "target_bounds_px x + width overflow".to_string())?;
+    let target_bottom = (target_bounds.y as i64)
+        .checked_add(target_bounds.height as i64)
+        .ok_or_else(|| "target_bounds_px y + height overflow".to_string())?;
+
+    if rel_x_i64 < 0 || rel_y_i64 < 0 || crop_right > target_right || crop_bottom > target_bottom {
+        return Err(format!(
+            "crop_rect_px ({},{} {}x{}) is outside target bounds ({},{} {}x{})",
+            crop.x, crop.y, crop.width, crop.height,
+            target_bounds.x, target_bounds.y, target_bounds.width, target_bounds.height
+        ));
+    }
+    let rel_x = u32::try_from(rel_x_i64).map_err(|_| "crop relative x overflow".to_string())?;
+    let rel_y = u32::try_from(rel_y_i64).map_err(|_| "crop relative y overflow".to_string())?;
+    if rel_x.checked_add(crop.width).is_none_or(|e| e > image_w)
+        || rel_y.checked_add(crop.height).is_none_or(|e| e > image_h)
+    {
+        return Err(format!(
+            "crop_rect_px relative region ({rel_x},{rel_y} {}x{}) exceeds captured buffer ({image_w}x{image_h})",
+            crop.width, crop.height
+        ));
+    }
+    Ok((rel_x, rel_y, crop.width, crop.height))
+}
+
 fn handle_capture(
     backend: &dyn GuiBackend,
     args: &Value,
@@ -117,6 +202,7 @@ fn handle_capture(
         },
     };
 
+    let crop_rect_px = parse_optional_crop_rect(args)?;
     let max_bytes = match args.get("max_bytes") {
         None | Some(Value::Null) => DEFAULT_MAX_CAPTURE_BYTES,
         Some(v) => match v.as_u64() {
@@ -154,7 +240,25 @@ fn handle_capture(
         }
     };
 
-    let scaled = frame.image.downscale_if_needed(max_width, max_height);
+        let source_width_px = frame.image.width;
+    let source_height_px = frame.image.height;
+    let (cropped_img, origin_x, origin_y) = if let Some(ref crop) = crop_rect_px {
+        let (rx, ry, cw, ch) = translate_crop_rect_to_target(
+            crop,
+            &frame.target_bounds_px,
+            source_width_px,
+            source_height_px,
+        )?;
+        let cropped = frame.image.crop(rx, ry, cw, ch)?;
+        (cropped, crop.x, crop.y)
+    } else {
+        (frame.image, frame.target_bounds_px.x, frame.target_bounds_px.y)
+    };
+    let pre_scale_width_px = cropped_img.width;
+    let pre_scale_height_px = cropped_img.height;
+    let scaled = cropped_img.downscale_if_needed(max_width, max_height);
+    let scale_x = pre_scale_width_px as f64 / scaled.width as f64;
+    let scale_y = pre_scale_height_px as f64 / scaled.height as f64;
     let encoded = if ext == "png" {
         codec::encode_png(&scaled)
     } else {
@@ -178,9 +282,20 @@ fn handle_capture(
         "display_id": frame.display_id,
         "hwnd": frame.hwnd,
         "coordinate_space": "physical_pixels",
-        "target_bounds_px": frame.target_bounds_px,
+                "target_bounds_px": frame.target_bounds_px,
+        "source_bounds_px": frame.target_bounds_px,
+        "source_width_px": source_width_px,
+        "source_height_px": source_height_px,
+        "crop_rect_px": crop_rect_px,
         "capture_width_px": scaled.width,
         "capture_height_px": scaled.height,
+        "encoded_width_px": scaled.width,
+        "encoded_height_px": scaled.height,
+        "coordinate_mapping": {
+            "origin_screen_px": { "x": origin_x, "y": origin_y },
+            "scale_x": scale_x,
+            "scale_y": scale_y
+        },
         "dpi_x": frame.dpi_x,
         "dpi_y": frame.dpi_y,
         "scale_factor": frame.scale_factor,
@@ -844,5 +959,134 @@ mod tests {
                 .unwrap_err()
                 .contains("SMH_GUI_INPUT_ALLOWED_HWND")
         );
+    }
+    #[test]
+    fn capture_screen_crop_rect_supports_negative_origins_mixed_dpi_and_fails_closed_out_of_bounds() {
+        let dir = temp_stage_dir("crop");
+        let backend = mock::MockGuiBackend;
+
+        // 1a. Negative monitor origin translation (-1920, -200) -> checked relative (120, 100).
+        let neg_target = win32::RectPx { x: -1920, y: -200, width: 6400, height: 1640 };
+        let neg_crop = win32::RectPx { x: -1800, y: -100, width: 400, height: 200 };
+        let (rx, ry, cw, ch) = translate_crop_rect_to_target(&neg_crop, &neg_target, 6400, 1640).unwrap();
+        assert_eq!((rx, ry, cw, ch), (120, 100, 400, 200));
+
+        // 1b. Desktop capture crop-before-resize with exact coordinate mapping.
+        // MockGuiBackend desktop buffer is 480x180; crop 200x100 at (40, 20) and downscale to max_width 100.
+        let res_desk = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "desktop",
+                "format": "jpeg",
+                "quality": 75,
+                "crop_rect_px": { "x": 40, "y": 20, "width": 200, "height": 100 },
+                "max_width": 100
+            }),
+            Some(&dir),
+        )
+        .unwrap();
+        assert_eq!(res_desk["crop_rect_px"]["x"], 40);
+        assert_eq!(res_desk["crop_rect_px"]["y"], 20);
+        assert_eq!(res_desk["encoded_width_px"], 100);
+        assert_eq!(res_desk["encoded_height_px"], 50);
+        assert_eq!(res_desk["coordinate_mapping"]["origin_screen_px"]["x"], 40);
+        assert_eq!(res_desk["coordinate_mapping"]["origin_screen_px"]["y"], 20);
+        assert_eq!(res_desk["coordinate_mapping"]["scale_x"], 2.0);
+        assert_eq!(res_desk["coordinate_mapping"]["scale_y"], 2.0);
+
+        // 2. Window capture on mixed-DPI window (hwnd 1002: x=2000, y=100, 480x320, scale 1.5).
+        let res_win = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1002,
+                "format": "jpeg",
+                "quality": 80,
+                "crop_rect_px": { "x": 2040, "y": 150, "width": 200, "height": 100 }
+            }),
+            Some(&dir),
+        )
+        .unwrap();
+        assert_eq!(res_win["source_width_px"], 480);
+        assert_eq!(res_win["source_height_px"], 320);
+        assert_eq!(res_win["encoded_width_px"], 200);
+        assert_eq!(res_win["encoded_height_px"], 100);
+        assert_eq!(res_win["coordinate_mapping"]["origin_screen_px"]["x"], 2040);
+        assert_eq!(res_win["coordinate_mapping"]["origin_screen_px"]["y"], 150);
+
+        // 3. Out-of-target crop fails closed (no silent clamping).
+        let oob = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1002,
+                "format": "jpeg",
+                "crop_rect_px": { "x": 1990, "y": 150, "width": 200, "height": 100 }
+            }),
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(oob.contains("outside target bounds"), "err={oob}");
+
+        // 4. Zero-width crop fails closed.
+        let zero = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1002,
+                "format": "jpeg",
+                "crop_rect_px": { "x": 2040, "y": 150, "width": 0, "height": 100 }
+            }),
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(zero.contains("positive"), "err={zero}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crop_reduces_jpeg_payload_and_chunk_count_on_synthetic_frame() {
+        let w: u32 = 1920;
+        let h: u32 = 1080;
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 3;
+                let checker = ((x / 16) ^ (y / 16)) & 1;
+                let fine = ((x * 7 + y * 13) & 0xFF) as u8;
+                rgb[idx] = if checker == 0 { fine } else { 255 - fine };
+                rgb[idx + 1] = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 0xFF) as u8;
+                rgb[idx + 2] = (((x + y) / 2) & 0xFF) as u8;
+            }
+        }
+        let full = codec::RawRgbImage { width: w, height: h, rgb };
+
+        let t0 = std::time::Instant::now();
+        let full_jpeg = codec::encode_jpeg(&full, 80);
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let cropped = full.crop(660, 820, 600, 200).unwrap();
+        let crop_jpeg = codec::encode_jpeg(&cropped, 80);
+        let crop_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let full_chunks = full_jpeg.len().div_ceil(32768);
+        let crop_chunks = crop_jpeg.len().div_ceil(32768);
+        println!(
+            "SYNTHETIC_CROP_BENCH full_1920x1080_bytes={} full_chunks_32k={} full_encode_ms={:.2} crop_600x200_bytes={} crop_chunks_32k={} crop_encode_ms={:.2}",
+            full_jpeg.len(),
+            full_chunks,
+            full_ms,
+            crop_jpeg.len(),
+            crop_chunks,
+            crop_ms,
+        );
+        assert!(crop_jpeg.len() < full_jpeg.len());
+        assert!(crop_chunks < full_chunks);
     }
 }

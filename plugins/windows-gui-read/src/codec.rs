@@ -9,6 +9,45 @@ pub struct RawRgbImage {
 }
 
 impl RawRgbImage {
+    /// Extracts an exact pixel sub-rectangle `(rel_x, rel_y, width, height)` using checked arithmetic.
+    pub fn crop(&self, rel_x: u32, rel_y: u32, width: u32, height: u32) -> Result<RawRgbImage, String> {
+        if width == 0 || height == 0 {
+            return Err("crop width and height must be positive".to_string());
+        }
+        let end_x = rel_x
+            .checked_add(width)
+            .ok_or_else(|| "crop x + width overflow".to_string())?;
+        let end_y = rel_y
+            .checked_add(height)
+            .ok_or_else(|| "crop y + height overflow".to_string())?;
+        if end_x > self.width || end_y > self.height {
+            return Err(format!(
+                "crop rectangle ({rel_x},{rel_y} {width}x{height}) exceeds image bounds ({}x{})",
+                self.width, self.height
+            ));
+        }
+        let expected_src = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| "source image byte size overflow".to_string())?;
+        if self.rgb.len() < expected_src {
+            return Err("source image RGB buffer is smaller than declared dimensions".to_string());
+        }
+        let out_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| "cropped image byte size overflow".to_string())?;
+        let mut out = Vec::with_capacity(out_bytes);
+        let src_stride = self.width as usize * 3;
+        let row_bytes = width as usize * 3;
+        let x_off = rel_x as usize * 3;
+        for row in 0..height as usize {
+            let src_start = (rel_y as usize + row) * src_stride + x_off;
+            out.extend_from_slice(&self.rgb[src_start..src_start + row_bytes]);
+        }
+        Ok(RawRgbImage { width, height, rgb: out })
+    }
+
     pub fn downscale_if_needed(
         self,
         max_width: Option<u32>,

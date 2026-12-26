@@ -62,6 +62,12 @@ pub fn is_password_probe_redacted(hr: i32, is_password: i32) -> bool {
     hr < 0 || is_password != 0
 }
 
+/// Fail-closed check for UIA `get_CurrentIsOffscreen`: any failing HRESULT (`hr < 0`)
+/// or non-zero `BOOL` treats the control as offscreen/unavailable.
+pub fn is_offscreen_probe_hidden(hr: i32, is_offscreen: i32) -> bool {
+    hr < 0 || is_offscreen != 0
+}
+
 pub fn is_password_like_control(role: &str, name: &str) -> bool {
     if role.eq_ignore_ascii_case("Edit") {
         let lower = name.to_ascii_lowercase();
@@ -82,6 +88,8 @@ pub fn uia_set_value_native(
     _selector: &UiaControlSelector,
     _value: &str,
     _timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
 ) -> Result<UiaSetValueOutcome, String> {
     Err("unsupported platform: windows_gui_input UIA actions require Windows".to_string())
 }
@@ -91,6 +99,8 @@ pub fn uia_invoke_native(
     _hwnd: u64,
     _selector: &UiaControlSelector,
     _timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
 ) -> Result<UiaInvokeOutcome, String> {
     Err("unsupported platform: windows_gui_input UIA actions require Windows".to_string())
 }
@@ -344,13 +354,13 @@ mod win_uia {
                 continue;
             }
 
-            let mut is_offscreen: BOOL = 0;
-            unsafe {
+            let mut is_offscreen: BOOL = 1;
+            let hr_off = unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
                     std::mem::transmute(elem.vtbl_fn(38));
-                let _ = f(elem.as_ptr(), &mut is_offscreen);
-            }
-            if is_offscreen != 0 {
+                f(elem.as_ptr(), &mut is_offscreen)
+            };
+            if is_offscreen_probe_hidden(hr_off, is_offscreen) {
                 continue;
             }
 
@@ -450,6 +460,7 @@ mod win_uia {
         selector: &UiaControlSelector,
         value: &str,
         timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<UiaSetValueOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
@@ -491,6 +502,7 @@ mod win_uia {
             return Err("target UIA control ValuePattern is read-only or IsReadOnly query failed".to_string());
         }
 
+        pre_mutate_recheck()?;
         let bstr = BstrGuard::from_str(value)?;
         let hr_set = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, BSTR) -> HRESULT =
@@ -526,6 +538,7 @@ mod win_uia {
         hwnd: u64,
         selector: &UiaControlSelector,
         timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<UiaInvokeOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
@@ -553,6 +566,7 @@ mod win_uia {
         let pat = ComPtr::new(pat_raw)
             .ok_or_else(|| "target UIA control does not expose IUIAutomationInvokePattern".to_string())?;
 
+        pre_mutate_recheck()?;
         let hr_inv = unsafe {
             let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
                 std::mem::transmute(pat.vtbl_fn(3));

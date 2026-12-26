@@ -677,6 +677,7 @@ impl InputBackend for MockInputBackend {
         selector: &UiaControlSelector,
         value: &str,
         _timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
         if self.locked_desktop {
             return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
@@ -721,12 +722,14 @@ impl InputBackend for MockInputBackend {
         if ctrl.is_read_only {
             return Err("target UIA control ValuePattern is read-only".to_string());
         }
+        pre_mutate_recheck()?;
         let stored = if ctrl.simulate_readback_mismatch {
             value.chars().take(value.chars().count().saturating_sub(1)).collect::<String>()
         } else {
             value.to_string()
         };
         ctrl.value = stored.clone();
+        pre_mutate_recheck()?;
         let info = UiaElementInfo {
             role: ctrl.role.clone(),
             name: ctrl.name.clone(),
@@ -753,6 +756,7 @@ impl InputBackend for MockInputBackend {
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,
         _timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
         if self.locked_desktop {
             return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
@@ -798,6 +802,7 @@ impl InputBackend for MockInputBackend {
             bounds_px: ctrl.bounds_px,
         };
         let auto_id = ctrl.automation_id.clone();
+        pre_mutate_recheck()?;
         self.events.push(MockEvent::UiaInvoke { hwnd: target.hwnd, automation_id: auto_id });
         Ok((
             VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },

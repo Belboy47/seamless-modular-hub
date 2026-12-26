@@ -114,6 +114,7 @@ pub trait InputBackend {
         selector: &UiaControlSelector,
         value: &str,
         timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String>;
     /// Control-directed UIA InvokePattern.Invoke on an explicit enabled control.
     /// Returns `(verified_window, was_foreground, outcome)`. Never auto-focuses or retries.
@@ -122,5 +123,6 @@ pub trait InputBackend {
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,
         timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String>;
 }

@@ -1154,8 +1154,13 @@ fn handle_uia_set_value(
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
     session.check_authorized_for_target(&target, require_native_session)?;
 
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
     let (verified, was_foreground, outcome) =
-        backend.uia_set_value(&target, &selector, value, timeout_ms)?;
+        backend.uia_set_value(&target, &selector, value, timeout_ms, &pre_mutate_recheck)?;
 
     Ok(json!({
         "backend": backend.backend_kind(),
@@ -1189,8 +1194,13 @@ fn handle_uia_invoke(
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
     session.check_authorized_for_target(&target, require_native_session)?;
 
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
     let (verified, was_foreground, outcome) =
-        backend.uia_invoke(&target, &selector, timeout_ms)?;
+        backend.uia_invoke(&target, &selector, timeout_ms, &pre_mutate_recheck)?;
 
     Ok(json!({
         "backend": backend.backend_kind(),
@@ -3119,6 +3129,37 @@ mod tests {
             }),
         )
         .unwrap_err();
-        assert!(amb_err.contains("ambiguous"), "err={amb_err}");
+                assert!(amb_err.contains("ambiguous"), "err={amb_err}");
+
+        // Fail-closed helper for get_CurrentIsOffscreen HRESULT failure.
+        assert!(crate::uia::is_offscreen_probe_hidden(-2147467259, 0));
+        assert!(crate::uia::is_offscreen_probe_hidden(0, 1));
+        assert!(!crate::uia::is_offscreen_probe_hidden(0, 0));
+
+        // Pre-mutation recheck aborts if operator stop engages after initial check (before write).
+        let calls = std::cell::Cell::new(0usize);
+        let flip_stop_sess = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            let mut s = desktop_consented_session();
+            if n >= 1 {
+                s.stop_engaged = true;
+            }
+            s
+        };
+        let mut backend2 = MockInputBackend::new(false, None);
+        let stop_err = handle_op(
+            &mut backend2,
+            &flip_stop_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "automation_id": "draft_box" },
+                "value": "blocked"
+            }),
+        )
+        .unwrap_err();
+        assert!(stop_err.contains("stop"), "err={stop_err}");
+        assert!(backend2.events.is_empty());
     }
 }
