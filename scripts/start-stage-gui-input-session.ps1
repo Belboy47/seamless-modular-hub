@@ -32,6 +32,19 @@ param(
     [Parameter(ParameterSetName = 'Start')]
     [uint32]$TargetPid = 0,
 
+    [Parameter(ParameterSetName = 'Start')]
+    [switch]$Terminal,
+
+    [Parameter(ParameterSetName = 'Start')]
+    [switch]$NoGui,
+
+    [Parameter(ParameterSetName = 'Start')]
+    [string]$TerminalRoot = '',
+
+    [Parameter(ParameterSetName = 'Start')]
+    [ValidateRange(1000, 300000)]
+    [int]$PluginTimeoutMs = 55000,
+
     [string]$KeyDir = (Join-Path $env:LOCALAPPDATA '.smh\keys'),
     [string]$StopFile = (Join-Path $env:TEMP 'smh-gui-stop.flag'),
     [string]$ExpiresFile = (Join-Path $env:TEMP 'smh-gui-expires.txt'),
@@ -126,14 +139,39 @@ if ($runningClients.Count -gt 0) {
     throw "smh-client is already running (PID(s): $runningPids). Use -Renew to extend the active lease, -Status to inspect, or -Stop / Ctrl+C to end it before starting a new launch."
 }
 
+if ($NoGui -and -not $Terminal) {
+    throw "-NoGui requires -Terminal (at least one capability must be selected)."
+}
+
+$guiEnabled = -not $NoGui
 $clientExe = Join-Path $repoRoot 'target\debug\smh-client.exe'
 $readExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-read.exe'
 $inputExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-input.exe'
+$terminalExe = Join-Path $repoRoot 'target\debug\smh-plugin-terminal.exe'
 
-foreach ($bin in @($clientExe, $readExe, $inputExe)) {
+$requiredBins = [System.Collections.Generic.List[string]]::new()
+$requiredBins.Add($clientExe)
+if ($guiEnabled) {
+    $requiredBins.Add($readExe)
+    $requiredBins.Add($inputExe)
+}
+if ($Terminal) {
+    $requiredBins.Add($terminalExe)
+}
+
+foreach ($bin in $requiredBins) {
     if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
-        throw "Required binary missing: $bin (build with: cargo build -p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input)"
+        throw "Required binary missing: $bin (build with: cargo build -p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input -p smh-plugin-terminal)"
     }
+}
+
+$resolvedTerminalRoot = $null
+if ($Terminal) {
+    $rawRoot = if ([string]::IsNullOrWhiteSpace($TerminalRoot)) { $repoRoot } else { $TerminalRoot }
+    if (-not (Test-Path -LiteralPath $rawRoot -PathType Container)) {
+        throw "TerminalRoot directory does not exist: $rawRoot"
+    }
+    $resolvedTerminalRoot = (Resolve-Path -LiteralPath $rawRoot).ProviderPath
 }
 
 foreach ($f in @($StopFile, $ExpiresFile)) {
@@ -157,24 +195,38 @@ if ($tlsFields.Count -lt 2 -or $tlsFields[0] -ne 'TLSv1.3' -or $tlsFields[1] -ne
     throw "Pinned TLS verification failed. Got: '$tlsCheck', expected TLSv1.3 $($ExpectedHubSha256.ToLowerInvariant())"
 }
 
-# Select and verify exactly ONE visible target window (no content inspection)
-$candidates = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
-if ($TargetPid -gt 0) {
-    $candidates = @($candidates | Where-Object { $_.Id -eq $TargetPid })
+# Select and verify exactly ONE visible target window when GUI is enabled (no content inspection)
+[uint32]$targetPidVal = 0
+[uint64]$targetHwndVal = 0
+$targetTitle = ''
+if ($guiEnabled) {
+    $candidates = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+    if ($TargetPid -gt 0) {
+        $candidates = @($candidates | Where-Object { $_.Id -eq $TargetPid })
+    }
+    if ($candidates.Count -eq 0) {
+        throw "No visible '$ProcessName' window found$(if ($TargetPid -gt 0) { " for PID $TargetPid" }). Open one target window and retry (or pass -Terminal -NoGui for terminal-only)."
+    }
+    if ($candidates.Count -gt 1) {
+        $list = ($candidates | ForEach-Object { "PID=$($_.Id) HWND=$($_.MainWindowHandle.ToInt64()) Title='$($_.MainWindowTitle)'" }) -join '; '
+        throw "Ambiguous target ($($candidates.Count) visible '$ProcessName' windows): $list. Close extras or pass -TargetPid <pid>."
+    }
+    $target = $candidates[0]
+    $targetPidVal = [uint32]$target.Id
+    $targetHwndVal = [uint64]$target.MainWindowHandle.ToInt64()
+    $targetTitle = [string]$target.MainWindowTitle
+    if ($targetPidVal -eq 0 -or $targetHwndVal -eq 0) {
+        throw "Selected window has invalid zero PID or HWND."
+    }
 }
-if ($candidates.Count -eq 0) {
-    throw "No visible '$ProcessName' window found$(if ($TargetPid -gt 0) { " for PID $TargetPid" }). Open one target window and retry."
+
+$enabledPluginNames = [System.Collections.Generic.List[string]]::new()
+if ($guiEnabled) {
+    $enabledPluginNames.Add('windows_gui_read')
+    $enabledPluginNames.Add('windows_gui_input')
 }
-if ($candidates.Count -gt 1) {
-    $list = ($candidates | ForEach-Object { "PID=$($_.Id) HWND=$($_.MainWindowHandle.ToInt64()) Title='$($_.MainWindowTitle)'" }) -join '; '
-    throw "Ambiguous target ($($candidates.Count) visible '$ProcessName' windows): $list. Close extras or pass -TargetPid <pid>."
-}
-$target = $candidates[0]
-$targetPidVal = [uint32]$target.Id
-$targetHwndVal = [uint64]$target.MainWindowHandle.ToInt64()
-$targetTitle = [string]$target.MainWindowTitle
-if ($targetPidVal -eq 0 -or $targetHwndVal -eq 0) {
-    throw "Selected window has invalid zero PID or HWND."
+if ($Terminal) {
+    $enabledPluginNames.Add('terminal')
 }
 
 $keyPath = Get-DeviceKeyPath -Dir $KeyDir -Addr $HubAddress -Id $DeviceId
@@ -194,18 +246,35 @@ Write-Host " Hub endpoint : $HubAddress (TLSv1.3 pin verified)"
 Write-Host " Hub SHA-256  : $($ExpectedHubSha256.ToLowerInvariant())"
 Write-Host " Device ID    : $DeviceId"
 Write-Host " Device key   : $keyStatus"
-Write-Host " Plugins      : windows_gui_read, windows_gui_input (isolated dir)"
-Write-Host " Pinned Target: PID=$targetPidVal | HWND=$targetHwndVal | Title='$targetTitle'"
-Write-Host " Initial Lease: $TtlSeconds s (UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))"
+Write-Host " Plugins      : $($enabledPluginNames -join ', ') (isolated dir)"
+if ($guiEnabled) {
+    Write-Host " Pinned Target: PID=$targetPidVal | HWND=$targetHwndVal | Title='$targetTitle'"
+    Write-Host " Initial Lease: $TtlSeconds s (UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))"
+} else {
+    Write-Host " GUI Plugins  : disabled (-NoGui)"
+}
+if ($Terminal) {
+    Write-Host " Terminal     : ENABLED (run_command in '$resolvedTerminalRoot' under local user privileges; canonical cwd guard is NOT a sandbox)" -ForegroundColor Magenta
+    Write-Host " PluginTimeout: $PluginTimeoutMs ms (terminal run_command max: 50000 ms; note current staging smh-server RPC_TIMEOUT is 5000 ms until hub updated)"
+}
 Write-Host "------------------------------------------------------------------"
-Write-Host " RENEW (while running, no restart/re-pair):" -ForegroundColor Green
-Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Renew"
+if ($guiEnabled) {
+    Write-Host " RENEW (while running, no restart/re-pair):" -ForegroundColor Green
+    Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Renew"
+}
 Write-Host " STOP (immediate halt):" -ForegroundColor Red
 Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Stop   (or press Ctrl+C here)"
 Write-Host "==================================================================" -ForegroundColor Yellow
 Write-Host ""
 
-$reply = Read-Host "Verify target window is benign. Type YES-CONSENT to start (anything else aborts)"
+$consentPrompt = if ($Terminal -and $guiEnabled) {
+    "Confirm GUI target is benign AND local-user terminal execution in '$resolvedTerminalRoot' is approved. Type YES-CONSENT to start (anything else aborts)"
+} elseif ($Terminal) {
+    "Confirm local-user terminal execution in '$resolvedTerminalRoot' (canonical cwd guard is NOT a sandbox) is approved. Type YES-CONSENT to start (anything else aborts)"
+} else {
+    "Verify target window is benign. Type YES-CONSENT to start (anything else aborts)"
+}
+$reply = Read-Host $consentPrompt
 if ($reply -cne 'YES-CONSENT') {
     Write-Host "Aborted. No consent variables set and no client started." -ForegroundColor Cyan
     exit 1
@@ -224,52 +293,85 @@ $consentVars = @(
     'SMH_GUI_INPUT_ALLOWED_PID',
     'SMH_GUI_INPUT_EXPIRES_FILE',
     'SMH_GUI_INPUT_STOP_FILE',
+    'SMH_TERMINAL_ENABLE',
+    'SMH_TERMINAL_ROOT',
+    'SMH_PLUGIN_TIMEOUT_MS',
     'SMH_KEY_DIR'
 )
 
 try {
     Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue
-    $readDir = Join-Path $plugRoot 'windows-gui-read'
-    $inputDir = Join-Path $plugRoot 'windows-gui-input'
-    New-Item -ItemType Directory -Force -Path $readDir, $inputDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $plugRoot | Out-Null
 
-    $readManifest = @{
-        id = 'windows_gui_read'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
-        description = 'Windows-first read-only GUI inspection plugin (staging isolated)'
-        default_enabled = $false
-        operations = @('list_displays', 'list_windows', 'capture_screen')
-        command = @($readExe)
-    } | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText((Join-Path $readDir 'plugin.json'), $readManifest, $utf8NoBom)
+    if ($guiEnabled) {
+        $readDir = Join-Path $plugRoot 'windows-gui-read'
+        $inputDir = Join-Path $plugRoot 'windows-gui-input'
+        New-Item -ItemType Directory -Force -Path $readDir, $inputDir | Out-Null
 
-    $inputManifest = @{
-        id = 'windows_gui_input'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
-        description = 'Windows-first interactive mouse/keyboard input plugin (staging isolated)'
-        default_enabled = $false
-        operations = @('session_status', 'mouse_move', 'mouse_click', 'mouse_scroll', 'key_press', 'type_text')
-        command = @($inputExe)
-    } | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)
+        $readManifest = @{
+            id = 'windows_gui_read'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
+            description = 'Windows-first read-only GUI inspection plugin (staging isolated)'
+            default_enabled = $false
+            operations = @('list_displays', 'list_windows', 'capture_screen')
+            command = @($readExe)
+        } | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText((Join-Path $readDir 'plugin.json'), $readManifest, $utf8NoBom)
 
-    # Write transient local lease file (re-read live by plugin for frictionless renewal)
-    $startExpUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
-    [System.IO.File]::WriteAllText($ExpiresFile, "$([int64]$startExpUtc.ToUnixTimeSeconds())`n", $utf8NoBom)
+        $inputManifest = @{
+            id = 'windows_gui_input'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
+            description = 'Windows-first interactive mouse/keyboard input plugin (staging isolated)'
+            default_enabled = $false
+            operations = @('session_status', 'mouse_move', 'mouse_click', 'mouse_scroll', 'key_press', 'type_text')
+            command = @($inputExe)
+        } | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)
 
-    # Transient process-only consent variables (never persisted to registry/disk)
+        # Write transient local lease file (re-read live by plugin for frictionless renewal)
+        $startExpUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
+        [System.IO.File]::WriteAllText($ExpiresFile, "$([int64]$startExpUtc.ToUnixTimeSeconds())`n", $utf8NoBom)
+
+        $env:SMH_GUI_INPUT_CONSENT = '1'
+        $env:SMH_GUI_INPUT_ALLOW_NATIVE = '1'
+        $env:SMH_GUI_INPUT_ALLOWED_HWND = [string]$targetHwndVal
+        $env:SMH_GUI_INPUT_ALLOWED_PID = [string]$targetPidVal
+        $env:SMH_GUI_INPUT_EXPIRES_FILE = $ExpiresFile
+        $env:SMH_GUI_INPUT_STOP_FILE = $StopFile
+    }
+
+    if ($Terminal) {
+        $termDir = Join-Path $plugRoot 'terminal'
+        New-Item -ItemType Directory -Force -Path $termDir | Out-Null
+        $termManifest = @{
+            id = 'terminal'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
+            description = 'Cross-platform bounded terminal command runner plugin (staging isolated)'
+            default_enabled = $false
+            operations = @('run_command')
+            command = @($terminalExe)
+        } | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText((Join-Path $termDir 'plugin.json'), $termManifest, $utf8NoBom)
+
+        # Transient process-only terminal opt-in vars (never persisted to registry/disk)
+        $env:SMH_TERMINAL_ENABLE = '1'
+        $env:SMH_TERMINAL_ROOT = $resolvedTerminalRoot
+        $env:SMH_PLUGIN_TIMEOUT_MS = [string]$PluginTimeoutMs
+    }
+
     $env:SMH_KEY_DIR = $KeyDir
-    $env:SMH_GUI_INPUT_CONSENT = '1'
-    $env:SMH_GUI_INPUT_ALLOW_NATIVE = '1'
-    $env:SMH_GUI_INPUT_ALLOWED_HWND = [string]$targetHwndVal
-    $env:SMH_GUI_INPUT_ALLOWED_PID = [string]$targetPidVal
-    $env:SMH_GUI_INPUT_EXPIRES_FILE = $ExpiresFile
-    $env:SMH_GUI_INPUT_STOP_FILE = $StopFile
 
-    Write-Host "Starting smh-client (persistent key dir: $KeyDir)..." -ForegroundColor Green
-    & $clientExe $HubAddress $DeviceId `
-        --hub-fingerprint $ExpectedHubSha256 `
-        --plugin-dir $plugRoot `
-        --enable-plugin windows_gui_read `
-        --enable-plugin windows_gui_input
+    $clientArgs = [System.Collections.Generic.List[string]]::new()
+    $clientArgs.Add($HubAddress)
+    $clientArgs.Add($DeviceId)
+    $clientArgs.Add('--hub-fingerprint')
+    $clientArgs.Add($ExpectedHubSha256)
+    $clientArgs.Add('--plugin-dir')
+    $clientArgs.Add($plugRoot)
+    foreach ($plugName in $enabledPluginNames) {
+        $clientArgs.Add('--enable-plugin')
+        $clientArgs.Add($plugName)
+    }
+
+    Write-Host "Starting smh-client (persistent key dir: $KeyDir; plugins: $($enabledPluginNames -join ', '))..." -ForegroundColor Green
+    & $clientExe @clientArgs
 }
 finally {
     foreach ($v in $consentVars) {

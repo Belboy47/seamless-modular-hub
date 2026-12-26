@@ -14,6 +14,18 @@ use std::{
 };
 
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
+const MAX_RPC_TIMEOUT_MS: u64 = 55_000;
+
+/// Returns the hub-side RPC timeout (defaults to `RPC_TIMEOUT` = 5s; optional
+/// `SMH_RPC_TIMEOUT_MS` allows extending up to 55s, safely below the 60s `IDLE` cap).
+pub fn rpc_timeout() -> Duration {
+    std::env::var("SMH_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)))
+        .unwrap_or(RPC_TIMEOUT)
+}
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct RpcCall {
@@ -297,7 +309,7 @@ pub fn call_device_plugin_op_for(
             None => return Err("device is offline or not paired".to_string()),
         }
     }
-    match rx.recv_timeout(RPC_TIMEOUT) {
+    match rx.recv_timeout(rpc_timeout()) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("device disconnected or timed out".to_string()),

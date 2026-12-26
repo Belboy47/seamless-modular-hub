@@ -24,6 +24,7 @@ import urllib.parse
 DEFAULT_DEVICE = "windows-stage"
 DEFAULT_INTEGRATION = "oauth-chatgpt"
 APPROVED_GUI_PLUGINS = ("windows_gui_read", "windows_gui_input")
+TERMINAL_PLUGIN = "terminal"
 
 
 def read_admin_password(data_dir):
@@ -206,6 +207,47 @@ def cmd_setup(args):
     print_status(db_path, args.server_bin, pw)
 
 
+def cmd_enable_terminal(args):
+    validate_fixed_scope(args)
+    db_path = os.path.join(args.data_dir, "smh.sqlite3")
+    pw = read_admin_password(args.data_dir)
+
+    paired = read_paired_devices(db_path)
+    if args.device not in paired:
+        raise RuntimeError(
+            "'{}' is not paired yet; run 'setup --pair-code <10-hex>' first (ACL and plugin toggles left unchanged)".format(
+                args.device
+            )
+        )
+
+    plugins_csv = ",".join(APPROVED_GUI_PLUGINS + (TERMINAL_PLUGIN,))
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE integration_acls SET allowed_devices=?, allowed_plugins=? WHERE name=?",
+            (args.device, plugins_csv, args.integration),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(
+                "integration '{}' not found in integration_acls".format(args.integration)
+            )
+        cur.execute(
+            "INSERT OR REPLACE INTO device_plugins(device, plugin, enabled) VALUES (?, ?, 1)",
+            (args.device, TERMINAL_PLUGIN),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    print(
+        "TERMINAL: enabled '{}' for already-paired '{}' and '{}' (preserving GUI scope; other integrations unchanged).".format(
+            TERMINAL_PLUGIN, args.device, args.integration
+        )
+    )
+    print_status(db_path, args.server_bin, pw)
+
+
 def cmd_teardown(args):
     validate_fixed_scope(args)
     db_path = os.path.join(args.data_dir, "smh.sqlite3")
@@ -262,6 +304,13 @@ def main():
     add_common(sp_setup)
     sp_setup.add_argument("--pair-code", default="", help="One-time 10-hex pairing code (only needed when device is not yet paired)")
     sp_setup.set_defaults(func=cmd_setup)
+
+    sp_term = sub.add_parser(
+        "enable-terminal",
+        help="Explicit opt-in: enable 'terminal' for already-paired windows-stage and oauth-chatgpt (preserves GUI scope)",
+    )
+    add_common(sp_term)
+    sp_term.set_defaults(func=cmd_enable_terminal)
 
     sp_status = sub.add_parser("status", help="Inspect staging paired devices, ACLs, plugin toggles, and online nodes")
     add_common(sp_status)

@@ -19,12 +19,16 @@ use std::time::{Duration, Instant};
 use std::os::unix::process::CommandExt;
 
 pub const MAX_COMMAND_BYTES: usize = 16_384;
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub const MIN_TIMEOUT_MS: u64 = 100;
-pub const MAX_TIMEOUT_MS: u64 = 240_000;
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16_000;
+/// Bounded below hub `IDLE` (60s) and `SMH_RPC_TIMEOUT_MS` max (55s).
+pub const MAX_TIMEOUT_MS: u64 = 50_000;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 12_000;
 pub const MIN_MAX_OUTPUT_BYTES: usize = 256;
-pub const MAX_MAX_OUTPUT_BYTES: usize = 24_000;
+pub const MAX_MAX_OUTPUT_BYTES: usize = 20_000;
+/// Hard serialized-JSON cap to stay safely below the 64 KiB hub-client `MAX_RPC_BYTES` frame limit
+/// even when stdout/stderr contain heavy JSON escaping (quotes, backslashes, control chars).
+const MAX_SERIALIZED_RESULT_BYTES: usize = 56_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PIPE_JOIN_GRACE: Duration = Duration::from_millis(500);
 const REAP_GRACE: Duration = Duration::from_secs(1);
@@ -479,7 +483,7 @@ fn handle_run_command(cfg: &LocalConfig, args: &Value) -> Result<Value, String> 
         "failed"
     };
 
-    Ok(json!({
+    let mut result = json!({
         "status": status,
         "exit_code": exit_code,
         "timed_out": timed_out,
@@ -492,7 +496,41 @@ fn handle_run_command(cfg: &LocalConfig, args: &Value) -> Result<Value, String> 
         "stderr_truncated": stderr_truncated,
         "stdout_bytes": stdout_bytes,
         "stderr_bytes": stderr_bytes
-    }))
+    });
+    enforce_serialized_budget(&mut result);
+    Ok(result)
+}
+
+fn trim_string_for_json_budget(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let head_end = s.floor_char_boundary(max_bytes / 3);
+    let tail_budget = max_bytes.saturating_sub(head_end).saturating_sub(64);
+    let tail_start = s.ceil_char_boundary(s.len().saturating_sub(tail_budget));
+    format!(
+        "{}\n... [trimmed to fit 64 KiB RPC frame] ...\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
+}
+
+fn enforce_serialized_budget(result: &mut Value) {
+    let serialized_len = serde_json::to_vec(result).map(|v| v.len()).unwrap_or(0);
+    if serialized_len <= MAX_SERIALIZED_RESULT_BYTES {
+        return;
+    }
+    for (field, flag) in [
+        ("stdout", "stdout_truncated"),
+        ("stderr", "stderr_truncated"),
+    ] {
+        if let Some(s) = result.get(field).and_then(Value::as_str).map(str::to_string) {
+            if s.len() > 8_000 {
+                result[field] = Value::String(trim_string_for_json_budget(&s, 8_000));
+                result[flag] = Value::Bool(true);
+            }
+        }
+    }
 }
 
 fn handle_op(cfg: &LocalConfig, op: &str, args: &Value) -> Result<Value, String> {

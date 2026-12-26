@@ -210,7 +210,7 @@ fn handle_client_io<S: BlockingStream>(
         let mut used = 0;
         let mut last = std::time::Instant::now();
         while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
-            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
             if pending.len() < MAX_INFLIGHT_RPC {
                 if let Ok(call) = rx.try_recv() {
                     stream.write_all(CALL)?;
@@ -380,7 +380,7 @@ where
             let mut buf = [0; PING.len()];
             let mut used = 0usize;
             loop {
-                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
                 let can_accept = pending.len() < MAX_INFLIGHT_RPC;
                 let n = tokio::select! {
                     Some(call) = rx_rpc.recv(), if can_accept => {
