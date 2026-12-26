@@ -4,6 +4,8 @@
 //! development sessions. `cwd` / `SMH_TERMINAL_ROOT` guards the initial working
 //! directory only and is NOT an OS sandbox.
 
+mod jobs;
+
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::env;
@@ -28,15 +30,15 @@ pub const MIN_MAX_OUTPUT_BYTES: usize = 256;
 pub const MAX_MAX_OUTPUT_BYTES: usize = 20_000;
 /// Hard serialized-JSON cap to stay safely below the 64 KiB hub-client `MAX_RPC_BYTES` frame limit
 /// even when stdout/stderr contain heavy JSON escaping (quotes, backslashes, control chars).
-const MAX_SERIALIZED_RESULT_BYTES: usize = 56_000;
+pub(crate) const MAX_SERIALIZED_RESULT_BYTES: usize = 56_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const PIPE_JOIN_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const PIPE_JOIN_GRACE: Duration = Duration::from_millis(500);
 const REAP_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
-struct LocalConfig {
-    enabled: bool,
-    root: Option<PathBuf>,
+pub(crate) struct LocalConfig {
+    pub(crate) enabled: bool,
+    pub(crate) root: Option<PathBuf>,
     config_errors: Vec<String>,
 }
 
@@ -48,7 +50,7 @@ impl LocalConfig {
         )
     }
 
-    fn from_raw(enable_raw: Option<&str>, root_raw: Option<&str>) -> Self {
+    pub(crate) fn from_raw(enable_raw: Option<&str>, root_raw: Option<&str>) -> Self {
         let mut config_errors = Vec::new();
         let enabled = match enable_raw.map(str::trim) {
             None | Some("") | Some("0") => false,
@@ -79,7 +81,7 @@ impl LocalConfig {
         }
     }
 
-    fn check_enabled(&self) -> Result<(), String> {
+    pub(crate) fn check_enabled(&self) -> Result<(), String> {
         if !self.config_errors.is_empty() {
             return Err(format!(
                 "invalid local terminal plugin configuration (failing closed): {}",
@@ -97,7 +99,7 @@ impl LocalConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
+pub(crate) enum ShellKind {
     #[cfg(windows)]
     PowerShell,
     #[cfg(windows)]
@@ -111,7 +113,7 @@ enum ShellKind {
 }
 
 impl ShellKind {
-    fn canonical(self) -> &'static str {
+    pub(crate) fn canonical(self) -> &'static str {
         match self {
             #[cfg(windows)]
             Self::PowerShell => "powershell",
@@ -126,7 +128,7 @@ impl ShellKind {
         }
     }
 
-    fn resolve(requested: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn resolve(requested: Option<&str>) -> Result<Self, String> {
         #[cfg(windows)]
         {
             match requested.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -152,7 +154,7 @@ impl ShellKind {
         }
     }
 
-    fn build_command(self, command_str: &str) -> Command {
+    pub(crate) fn build_command(self, command_str: &str) -> Command {
         match self {
             #[cfg(windows)]
             Self::PowerShell => {
@@ -280,7 +282,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     rx
 }
 
-fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = p.to_string_lossy();
@@ -293,7 +295,7 @@ fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn resolve_cwd(requested: Option<&str>, root: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_cwd(requested: Option<&str>, root: Option<&Path>) -> Result<PathBuf, String> {
     let candidate = match requested.map(str::trim).filter(|s| !s.is_empty()) {
         None => match root {
             Some(r) => r.to_path_buf(),
@@ -331,7 +333,7 @@ fn resolve_cwd(requested: Option<&str>, root: Option<&Path>) -> Result<PathBuf, 
     Ok(canon)
 }
 
-fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+pub(crate) fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
@@ -344,7 +346,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitSta
     }
 }
 
-fn terminate_child_tree(child: &mut Child) {
+pub(crate) fn terminate_child_tree(child: &mut Child) {
     let pid = child.id();
     #[cfg(windows)]
     {
@@ -550,11 +552,28 @@ fn handle_op(cfg: &LocalConfig, op: &str, args: &Value) -> Result<Value, String>
         })),
         "shutdown" => Ok(json!({ "shutdown": true })),
         "run_command" => handle_run_command(cfg, args),
+        "start_job" => jobs::handle_start_job(cfg, args, None),
+        "job_status" => jobs::handle_job_status(cfg, args, None),
+        "read_job_output" => jobs::handle_read_job_output(cfg, args, None),
+        "cancel_job" => jobs::handle_cancel_job(cfg, args, None),
+        "list_jobs" => jobs::handle_list_jobs(cfg, args, None),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
 
 fn main() {
+    let mut cli_args = env::args();
+    let _bin = cli_args.next();
+    if cli_args.next().as_deref() == Some("--internal-job-runner") {
+        if let Some(dir) = cli_args.next() {
+            if let Err(e) = jobs::run_job_runner(Path::new(&dir)) {
+                let _ = writeln!(io::stderr(), "terminal job runner error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
         let _ = writeln!(

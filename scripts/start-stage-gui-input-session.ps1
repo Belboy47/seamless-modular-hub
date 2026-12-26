@@ -254,8 +254,8 @@ if ($guiEnabled) {
     Write-Host " GUI Plugins  : disabled (-NoGui)"
 }
 if ($Terminal) {
-    Write-Host " Terminal     : ENABLED (run_command in '$resolvedTerminalRoot' under local user privileges; canonical cwd guard is NOT a sandbox)" -ForegroundColor Magenta
-    Write-Host " PluginTimeout: $PluginTimeoutMs ms (terminal run_command max: 50000 ms; note current staging smh-server RPC_TIMEOUT is 5000 ms until hub updated)"
+    Write-Host " Terminal     : ENABLED (run_command + background jobs in '$resolvedTerminalRoot' under local user privileges; canonical cwd guard is NOT a sandbox)" -ForegroundColor Magenta
+    Write-Host " PluginTimeout: $PluginTimeoutMs ms (run_command max: 50000 ms; use start_job/job_status/read_job_output/cancel_job for long builds)"
 }
 Write-Host "------------------------------------------------------------------"
 if ($guiEnabled) {
@@ -345,7 +345,7 @@ try {
             id = 'terminal'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
             description = 'Cross-platform bounded terminal command runner plugin (staging isolated)'
             default_enabled = $false
-            operations = @('run_command')
+            operations = @('run_command', 'start_job', 'job_status', 'read_job_output', 'cancel_job', 'list_jobs')
             command = @($terminalExe)
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $termDir 'plugin.json'), $termManifest, $utf8NoBom)

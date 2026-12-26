@@ -6,7 +6,12 @@
   "description": "Cross-platform bounded terminal command runner plugin (default-disabled; requires explicit local SMH_TERMINAL_ENABLE=1 opt-in, hub policy, and explicit device+plugin ACL)",
   "default_enabled": false,
   "operations": [
-    "run_command"
+    "run_command",
+    "start_job",
+    "job_status",
+    "read_job_output",
+    "cancel_job",
+    "list_jobs"
   ],
   "command": ["../../target/debug/smh-plugin-terminal"]
 }
