@@ -24,6 +24,9 @@ pub const MIN_NATIVE_TYPE_DELAY_MS: u64 = 8;
 pub const MAX_OP_DURATION_MS: u64 = 5_000;
 pub const MAX_SCROLL_DELTA: i32 = 1_200;
 pub const MAX_EVENTS_PER_OP: usize = 512;
+pub const MAX_DRAG_POINTS: usize = 128;
+pub const MAX_DRAG_STEPS: usize = 64;
+pub const DEFAULT_NATIVE_DRAG_STEP_DELAY_MS: u64 = 4;
 pub const MAX_MODIFIERS: usize = 3;
 /// Maximum allowed future expiry window (seconds) for an operator-supervised native session.
 pub const MAX_NATIVE_SESSION_SECS: u64 = 1_800;
@@ -483,6 +486,43 @@ pub fn resolve_desktop_point(
         ));
     }
     Ok((x, y))
+}
+
+/// Resolves effective per-step pacing for `mouse_drag`.
+pub fn resolve_drag_step_delay_ms(requested: Option<u64>, is_mock: bool) -> Result<u64, String> {
+    if let Some(ms) = requested {
+        if ms > MAX_DELAY_MS {
+            return Err(format!("step_delay_ms must be <= {MAX_DELAY_MS}"));
+        }
+        return Ok(ms);
+    }
+    Ok(if is_mock {
+        0
+    } else {
+        DEFAULT_NATIVE_DRAG_STEP_DELAY_MS
+    })
+}
+
+/// Interpolates a two-point drag into `steps + 1` points (inclusive of start and end).
+pub fn interpolate_drag_points(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    steps: usize,
+) -> Result<Vec<(i32, i32)>, String> {
+    if steps == 0 || steps > MAX_DRAG_STEPS {
+        return Err(format!("steps must be between 1 and {MAX_DRAG_STEPS}"));
+    }
+    let mut pts = Vec::with_capacity(steps + 1);
+    let dx = (to_x as i64) - (from_x as i64);
+    let dy = (to_y as i64) - (from_y as i64);
+    for i in 0..=steps {
+        let px = (from_x as i64) + (dx * (i as i64)) / (steps as i64);
+        let py = (from_y as i64) + (dy * (i as i64)) / (steps as i64);
+        pts.push((px as i32, py as i32));
+    }
+    Ok(pts)
 }
 
 /// Validates signed scroll deltas using safe range checks (never `.abs()`, avoiding `i64::MIN` overflow).

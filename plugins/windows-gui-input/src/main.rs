@@ -10,12 +10,13 @@ mod win32;
 
 use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
 use policy::{
-    check_blocked_shortcut, parse_key, resolve_desktop_point, resolve_target_point,
-    resolve_type_text_delay_ms, validate_scroll_deltas, validate_unicode_text,
-    LocalOperatorSession, ModifierKey, MouseButton, SessionScope, TargetWindowSpec,
-    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP, MAX_HOLD_MS,
-    MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA,
-    MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
+    check_blocked_shortcut, interpolate_drag_points, parse_key, resolve_desktop_point,
+    resolve_drag_step_delay_ms, resolve_target_point, resolve_type_text_delay_ms,
+    validate_scroll_deltas, validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton,
+    SessionScope, TargetWindowSpec, DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
+    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_DRAG_POINTS, MAX_DRAG_STEPS,
+    MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS,
+    MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -138,6 +139,9 @@ fn handle_op(
                     "max_op_duration_ms": MAX_OP_DURATION_MS,
                     "max_scroll_delta": MAX_SCROLL_DELTA,
                     "max_events_per_op": MAX_EVENTS_PER_OP,
+                    "max_drag_points": MAX_DRAG_POINTS,
+                    "max_drag_steps": MAX_DRAG_STEPS,
+                    "default_native_drag_step_delay_ms": DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
                     "max_modifiers": MAX_MODIFIERS,
                     "max_native_session_secs": MAX_NATIVE_SESSION_SECS
                 }
@@ -146,6 +150,7 @@ fn handle_op(
         "focus_window" => handle_focus_window(backend, session_loader, args),
         "mouse_move" => handle_mouse_move(backend, session_loader, args),
         "mouse_click" => handle_mouse_click(backend, session_loader, args),
+        "mouse_drag" => handle_mouse_drag(backend, session_loader, args),
         "mouse_scroll" => handle_mouse_scroll(backend, session_loader, args),
         "key_press" => handle_key_press(backend, session_loader, args),
         "type_text" => handle_type_text(backend, session_loader, args),
@@ -352,6 +357,202 @@ fn handle_mouse_click(
         "screen_px": { "x": abs_x, "y": abs_y },
         "window_relative_px": rel_opt.map(|(rx, ry)| json!({ "x": rx, "y": ry })),
         "clicks": clicks,
+        "events_dispatched": events
+    }))
+}
+
+fn parse_drag_raw_points(args: &Value) -> Result<Vec<(i32, i32)>, String> {
+    if let Some(points_val) = args.get("points") {
+        if args.get("from_x").is_some()
+            || args.get("from_y").is_some()
+            || args.get("to_x").is_some()
+            || args.get("to_y").is_some()
+        {
+            return Err(
+                "mouse_drag accepts either 'points' or 'from_x/from_y/to_x/to_y', not both"
+                    .to_string(),
+            );
+        }
+        let Some(items) = points_val.as_array() else {
+            return Err("mouse_drag 'points' must be an array of {x, y} objects".to_string());
+        };
+        if items.len() < 2 {
+            return Err("mouse_drag 'points' requires at least 2 points".to_string());
+        }
+        if items.len() > MAX_DRAG_POINTS {
+            return Err(format!(
+                "mouse_drag 'points' length ({}) exceeds maximum allowed ({MAX_DRAG_POINTS})",
+                items.len()
+            ));
+        }
+        let mut pts = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let x = item
+                .get("x")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| format!("mouse_drag points[{idx}] missing or invalid integer 'x'"))?;
+            let y = item
+                .get("y")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| format!("mouse_drag points[{idx}] missing or invalid integer 'y'"))?;
+            pts.push((x, y));
+        }
+        return Ok(pts);
+    }
+
+    let from_x = args
+        .get("from_x")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| {
+            "mouse_drag requires either 'points' array or integer 'from_x', 'from_y', 'to_x', 'to_y'"
+                .to_string()
+        })?;
+    let from_y = args
+        .get("from_y")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid integer 'from_y'".to_string())?;
+    let to_x = args
+        .get("to_x")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid integer 'to_x'".to_string())?;
+    let to_y = args
+        .get("to_y")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid integer 'to_y'".to_string())?;
+    let steps = match args.get("steps") {
+        None | Some(Value::Null) => 8usize,
+        Some(v) => v
+            .as_u64()
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or_else(|| "invalid positive integer 'steps'".to_string())?,
+    };
+    interpolate_drag_points(from_x, from_y, to_x, to_y, steps)
+}
+
+fn handle_mouse_drag(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target = parse_optional_target(args)?;
+    let button = MouseButton::parse(args.get("button").and_then(Value::as_str).unwrap_or("left"))?;
+    let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
+    if hold_ms > MAX_HOLD_MS {
+        return Err(format!("hold_ms must be <= {MAX_HOLD_MS}"));
+    }
+    let requested_step_delay_ms = match args.get("step_delay_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "invalid non-negative integer 'step_delay_ms'".to_string())?,
+        ),
+    };
+    let step_delay_ms = resolve_drag_step_delay_ms(requested_step_delay_ms, backend.is_mock())?;
+
+    let raw_points = parse_drag_raw_points(args)?;
+    let total_events = raw_points.len().saturating_add(2);
+    if total_events > MAX_EVENTS_PER_OP {
+        return Err(format!(
+            "mouse_drag exceeds maximum event budget ({MAX_EVENTS_PER_OP})"
+        ));
+    }
+    let estimated_duration_ms = hold_ms
+        .saturating_mul(2)
+        .saturating_add(step_delay_ms.saturating_mul(raw_points.len().saturating_sub(1) as u64));
+    if estimated_duration_ms > MAX_OP_DURATION_MS {
+        return Err(format!(
+            "mouse_drag estimated duration ({estimated_duration_ms} ms) exceeds maximum ({MAX_OP_DURATION_MS} ms)"
+        ));
+    }
+
+    let verified = recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+    let mut abs_points = Vec::with_capacity(raw_points.len());
+    if let Some(v) = verified.as_ref() {
+        let mode = args
+            .get("coordinate_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("window_relative");
+        for &(x, y) in &raw_points {
+            let (ax, ay, _, _) = resolve_target_point(&v.bounds_px, mode, x, y)?;
+            abs_points.push((ax, ay));
+        }
+    } else {
+        let mode = args
+            .get("coordinate_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("screen_physical");
+        let virtual_bounds = backend.virtual_desktop_bounds()?;
+        for &(x, y) in &raw_points {
+            let (ax, ay) = resolve_desktop_point(&virtual_bounds, mode, x, y)?;
+            abs_points.push((ax, ay));
+        }
+    }
+
+    let start_pt = abs_points[0];
+    let end_pt = *abs_points.last().unwrap();
+    let mut holds = HoldTracker::new();
+    let mut events = 0usize;
+
+    let run_res: Result<(), String> = (|| {
+        backend.send_mouse_move(start_pt.0, start_pt.1)?;
+        events += 1;
+        recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+        if let (Some(t), Some(v)) = (target.as_ref(), verified.as_ref()) {
+            backend.verify_pointer_recipient(t, start_pt.0, start_pt.1, &v.bounds_px)?;
+        } else {
+            backend.verify_desktop_pointer_point(start_pt.0, start_pt.1)?;
+        }
+        backend.send_mouse_button(button, true)?;
+        holds.push(ActiveHold::MouseButton(button));
+        events += 1;
+        if hold_ms > 0 {
+            thread::sleep(Duration::from_millis(hold_ms));
+        }
+        for &(px, py) in &abs_points[1..] {
+            recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+            backend.send_mouse_move(px, py)?;
+            events += 1;
+            if step_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(step_delay_ms));
+            }
+        }
+        if hold_ms > 0 {
+            thread::sleep(Duration::from_millis(hold_ms));
+        }
+        recheck_live_pointer(session_loader, backend, target.as_ref(), started)?;
+        if let (Some(t), Some(v)) = (target.as_ref(), verified.as_ref()) {
+            backend.verify_pointer_recipient(t, end_pt.0, end_pt.1, &v.bounds_px)?;
+        } else {
+            backend.verify_desktop_pointer_point(end_pt.0, end_pt.1)?;
+        }
+        backend.send_mouse_button(button, false)?;
+        holds.remove_last(ActiveHold::MouseButton(button));
+        events += 1;
+        Ok(())
+    })();
+
+    if let Err(err) = run_res {
+        let released = holds.release_all(backend);
+        return Err(format!("{err} (released_holds={released})"));
+    }
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "mouse_drag",
+        "hwnd": verified.as_ref().map(|v| v.hwnd),
+        "pid": verified.as_ref().map(|v| v.pid),
+        "coordinate_space": "physical_pixels",
+        "start_px": { "x": start_pt.0, "y": start_pt.1 },
+        "end_px": { "x": end_pt.0, "y": end_pt.1 },
+        "points_count": abs_points.len(),
+        "step_delay_ms": step_delay_ms,
         "events_dispatched": events
     }))
 }
@@ -583,6 +784,7 @@ fn main() {
             "focus_window"
                 | "mouse_move"
                 | "mouse_click"
+                | "mouse_drag"
                 | "mouse_scroll"
                 | "key_press"
                 | "type_text"
@@ -1881,5 +2083,119 @@ mod tests {
         )
         .unwrap_err()
         .contains("elevated"));
+    }
+
+    #[test]
+    fn mouse_drag_supports_two_point_and_multipath_negative_coords_and_releases_on_error() {
+        // 1. Desktop multi-point path with negative monitor origins
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = consented_desktop_session;
+        let r_path = handle_op(
+            &mut backend,
+            &desk_sess,
+            "mouse_drag",
+            &json!({
+                "points": [
+                    { "x": -1500, "y": -100 },
+                    { "x": -1450, "y": -50 },
+                    { "x": -1400, "y": 20 },
+                    { "x": -1350, "y": 80 }
+                ],
+                "button": "left",
+                "step_delay_ms": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_path["points_count"], 4);
+        assert_eq!(r_path["events_dispatched"], 6);
+        assert_eq!(r_path["start_px"]["x"], -1500);
+        assert_eq!(r_path["end_px"]["x"], -1350);
+        assert_eq!(
+            backend.events,
+            vec![
+                MockEvent::MouseMove(-1500, -100),
+                MockEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                },
+                MockEvent::MouseMove(-1450, -50),
+                MockEvent::MouseMove(-1400, 20),
+                MockEvent::MouseMove(-1350, 80),
+                MockEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                },
+            ]
+        );
+
+        // 2. Single-window two-point drag (window_relative) + out-of-bounds rejection
+        let mut win_backend = MockInputBackend::new(false, None);
+        let win_sess = consented_session;
+        let r_two = handle_op(
+            &mut win_backend,
+            &win_sess,
+            "mouse_drag",
+            &json!({
+                "target": target_1001(),
+                "from_x": 10,
+                "from_y": 20,
+                "to_x": 50,
+                "to_y": 60,
+                "steps": 4
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_two["points_count"], 5);
+        assert_eq!(r_two["start_px"]["x"], 110);
+        assert_eq!(r_two["end_px"]["x"], 150);
+
+        assert!(handle_op(
+            &mut win_backend,
+            &win_sess,
+            "mouse_drag",
+            &json!({
+                "target": target_1001(),
+                "from_x": 10,
+                "from_y": 20,
+                "to_x": 999,
+                "to_y": 60
+            }),
+        )
+        .unwrap_err()
+        .contains("outside target window bounds"));
+
+        // 3. Mid-drag emergency stop releases held button deterministically via HoldTracker
+        let mut stop_backend = MockInputBackend::new(false, None);
+        let calls = std::cell::Cell::new(0usize);
+        let stop_mid = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            LocalOperatorSession {
+                stop_engaged: n >= 3,
+                ..consented_desktop_session()
+            }
+        };
+        let err = handle_op(
+            &mut stop_backend,
+            &stop_mid,
+            "mouse_drag",
+            &json!({
+                "points": [
+                    { "x": 100, "y": 100 },
+                    { "x": 150, "y": 150 },
+                    { "x": 200, "y": 200 }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("stopped"), "err={err}");
+        assert!(err.contains("released_holds=1"), "err={err}");
+        assert_eq!(
+            stop_backend.events.last(),
+            Some(&MockEvent::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+            })
+        );
     }
 }

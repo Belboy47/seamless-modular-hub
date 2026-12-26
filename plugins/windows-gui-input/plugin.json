@@ -10,6 +10,7 @@
     "focus_window",
     "mouse_move",
     "mouse_click",
+    "mouse_drag",
     "mouse_scroll",
     "key_press",
     "type_text"
