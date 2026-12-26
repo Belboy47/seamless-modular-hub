@@ -338,7 +338,7 @@ try {
             id = 'windows_gui_input'; version = '0.1.0'; api_version = 1; min_hub_version = '0.1.0'
             description = 'Windows-first interactive mouse/keyboard input plugin (staging isolated)'
             default_enabled = $false
-            operations = @('session_status', 'focus_window', 'mouse_move', 'mouse_click', 'mouse_drag', 'mouse_scroll', 'key_press', 'type_text', 'set_clipboard_text', 'get_clipboard_text')
+            operations = @('session_status', 'focus_window', 'mouse_move', 'mouse_click', 'mouse_drag', 'mouse_scroll', 'key_press', 'type_text', 'set_clipboard_text', 'get_clipboard_text', 'input_batch')
             command = @($inputExe)
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)

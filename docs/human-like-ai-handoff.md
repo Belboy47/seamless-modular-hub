@@ -44,14 +44,24 @@ Prefer **`windows_gui_read/inspect_window_text`** (read-only Windows UI Automati
      - No duplicate of the message being sent already appears in recent visible text.
    - *Fail closed:* If any precondition is not verified, stop and report without pasting or polling.
 4. **Place message on the Windows clipboard:** Compose the message internally, then call `windows_gui_input/set_clipboard_text` with the exact Unicode/multiline text (do not type long messages character by character with `type_text`).
-5. **Focus window, focus composer, and paste:**
-   - Call `windows_gui_input/focus_window` (`hwnd`, `expected_pid`).
-   - Click inside the verified empty composer bounds with `windows_gui_input/mouse_click` (`button: "left"`, physical screen coordinates from UIA `bounds_px`).
-   - Paste with `windows_gui_input/key_press` (`key: "v"`, `modifiers: ["ctrl"]`).
-6. **Verify the pasted draft (UIA-first):** Call `windows_gui_read/inspect_window_text` (`hwnd`, `expected_pid`)—or `capture_screen` if UIA was unavailable—and confirm the intended text appears in the composer (and `Send` is enabled) before submitting.
-7. **Submit once via normal UI:** Send the message once using `windows_gui_input/key_press` (`key: "enter"`) or a single `mouse_click` on the verified `Send` button bounds (depending on the target app's submit behavior).
+5. **Focus window, focus composer, and paste (ALWAYS target-fenced):**
+   - **Required target fencing on individual input calls:** Pass nested `"target": { "hwnd": <hwnd>, "expected_pid": <pid> }` on every `mouse_click` and `key_press` (and `"coordinate_mode": "screen_physical"` on `mouse_click` when passing physical screen coordinates from UIA `bounds_px`, since targeted pointer calls default to `"window_relative"`). When `target` is supplied, SMH verifies `GetForegroundWindow() == hwnd`, PID/title/class/bounds identity, and `WindowFromPoint` hit-target immediately before dispatching input—failing closed if focus shifted rather than silently sending input to another window.
+   - **Preferred single-RPC mechanical batch (`windows_gui_input/input_batch`):** To minimize the shared-desktop focus-race window and turn latency, callers may bundle the explicit mechanical paste sequence (`set_clipboard_text`, `focus_window`, `mouse_click`, `key_press` `Ctrl+V`) in one `input_batch` call with top-level `"target": { "hwnd": <hwnd>, "expected_pid": <pid> }`.
+     - `input_batch` verifies consent, target identity, foreground ownership, and pointer hit-test before each mutating step, reports exact `completed_steps` and failure details on abort, and **never** auto-refocuses, retries, or blocks human input.
+     - `input_batch` **structurally rejects** combining clipboard/paste steps with `enter`—final submission must always remain a separate step after independent draft verification.
+   - **Fallback individual calls (if `input_batch` is not yet reloaded):** Call `set_clipboard_text`, `focus_window` (`hwnd`, `expected_pid`), `mouse_click` (`target`, `coordinate_mode: "screen_physical"`, `button: "left"`, `x`, `y`), and `key_press` (`target`, `key: "v"`, `modifiers: ["ctrl"]`).
+6. **Verify the pasted draft (UIA-first, opt-in `format: "compact"`):** Call `windows_gui_read/inspect_window_text` (`hwnd`, `expected_pid`, `format: "compact"`)—or `capture_screen` if UIA was unavailable—and confirm the intended text appears in the composer (and `Send` is enabled) before submitting.
+7. **Submit once via normal UI (target-fenced):** Send the message once using `windows_gui_input/key_press` (`target: { hwnd, expected_pid }`, `key: "enter"`) or a single target-fenced `mouse_click` on the verified `Send` button bounds.
+
 8. **Verify actual submission once (no polling):** Call `windows_gui_read/inspect_window_text` (`hwnd`, `expected_pid`)—or `capture_screen` fallback—and confirm the submitted message appears in visible conversation text and the composer is cleared (or the receiving AI has begun responding).
 9. **End the sender turn immediately:** Stop all further tool calls and end the turn. Do not poll for the receiving AI's reply, loop, or schedule follow-up checks.
+
+## Shared-Desktop Concurrency Limitations (Win32 `SendInput`)
+
+- On a shared interactive Windows desktop, Win32 `SendInput` injects into the global input stream targeting whichever window currently holds foreground focus, and `SetForegroundWindow` is intentionally restricted by Windows when the user is actively interacting with another window.
+- Pre-dispatch foreground and hit-target checks (`GetForegroundWindow`, `WindowFromPoint`) are **non-atomic (TOCTOU)** and therefore **cannot guarantee zero race** against simultaneous human mouse/keyboard activity or sudden popup windows.
+- SMH never blocks or hooks human input and never auto-refocuses on focus loss; if focus changes, it fails closed and reports partial completion so the calling AI stops cleanly.
+- For zero human-input contention, run the automation in a **separate logged-in unlocked Windows session or dedicated VM** rather than a shared interactive desktop.
 
 ## Screenshot Fallback & Gemini MCP Image-Materialization Workaround
 

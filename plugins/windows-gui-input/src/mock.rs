@@ -35,6 +35,7 @@ pub struct MockInputBackend {
     pub virtual_bounds: RectPx,
     pub locked_desktop: bool,
     pub fail_after_events: Option<usize>,
+    pub drop_foreground_after_events: Option<usize>,
     pub events: Vec<MockEvent>,
     pub injected_down_events: usize,
     pub cursor_pos: Option<(i32, i32)>,
@@ -179,6 +180,8 @@ impl MockInputBackend {
             },
             locked_desktop,
             fail_after_events,
+
+            drop_foreground_after_events: None,
             events: Vec::new(),
             injected_down_events: 0,
             cursor_pos: None,
@@ -204,6 +207,13 @@ impl MockInputBackend {
             }
         }
         self.injected_down_events += 1;
+        if let Some(drop_at) = self.drop_foreground_after_events {
+            if self.injected_down_events >= drop_at {
+                for w in &mut self.windows {
+                    w.is_foreground = false;
+                }
+            }
+        }
         Ok(())
     }
 }

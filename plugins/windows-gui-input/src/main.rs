@@ -14,7 +14,7 @@ use policy::{
     resolve_drag_step_delay_ms, resolve_target_point, resolve_type_text_delay_ms,
     validate_clipboard_text, validate_scroll_deltas, validate_unicode_text, LocalOperatorSession,
     ModifierKey, MouseButton, SessionScope, TargetWindowSpec, DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
-    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_CLIPBOARD_BYTES, MAX_DELAY_MS, MAX_DRAG_POINTS,
+    DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_BATCH_STEPS, MAX_BATCH_STEP_DELAY_MS, MAX_CLICKS, MAX_CLIPBOARD_BYTES, MAX_DELAY_MS, MAX_DRAG_POINTS,
     MAX_DRAG_STEPS, MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS,
     MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
     MIN_NATIVE_TYPE_DELAY_MS,
@@ -145,7 +145,9 @@ fn handle_op(
                     "default_native_drag_step_delay_ms": DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
                     "max_modifiers": MAX_MODIFIERS,
                     "max_native_session_secs": MAX_NATIVE_SESSION_SECS,
-                    "max_clipboard_bytes": MAX_CLIPBOARD_BYTES
+                    "max_clipboard_bytes": MAX_CLIPBOARD_BYTES,
+                    "max_batch_steps": MAX_BATCH_STEPS,
+                    "max_batch_step_delay_ms": MAX_BATCH_STEP_DELAY_MS
                 }
             }))
         }
@@ -158,6 +160,7 @@ fn handle_op(
         "type_text" => handle_type_text(backend, session_loader, args),
         "set_clipboard_text" => handle_set_clipboard_text(backend, session_loader, args),
         "get_clipboard_text" => handle_get_clipboard_text(backend, session_loader, args),
+        "input_batch" => handle_input_batch(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -827,6 +830,254 @@ fn handle_get_clipboard_text(
             "line_count": 0
         })),
     }
+}
+
+struct ValidatedBatchStep {
+    op: String,
+    args: serde_json::Map<String, Value>,
+    delay_ms: u64,
+}
+
+fn is_submit_key_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "enter" | "return" | "kp_enter"
+    )
+}
+
+fn is_paste_key_combo(args: &serde_json::Map<String, Value>) -> bool {
+    let key = args
+        .get("key")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mods: Vec<String> = args
+        .get("modifiers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_ctrl = mods.iter().any(|m| m == "ctrl" || m == "control");
+    let has_shift = mods.iter().any(|m| m == "shift");
+    (key == "v" && has_ctrl) || ((key == "insert" || key == "ins") && has_shift)
+}
+
+fn handle_input_batch(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let target_val = args
+        .get("target")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "input_batch requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let target: TargetWindowSpec = serde_json::from_value(target_val.clone())
+        .map_err(|e| format!("invalid 'target' object: {e}"))?;
+    if target.hwnd == 0 || target.expected_pid == 0 {
+        return Err("target.hwnd and target.expected_pid must be non-zero".to_string());
+    }
+
+    let steps_raw = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "input_batch requires non-empty 'steps' array".to_string())?;
+    if steps_raw.is_empty() || steps_raw.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "input_batch 'steps' must contain between 1 and {MAX_BATCH_STEPS} entries"
+        ));
+    }
+
+    let mut validated = Vec::with_capacity(steps_raw.len());
+    let mut has_clipboard_or_paste = false;
+    let mut has_submit_key = false;
+
+    for (idx, step_val) in steps_raw.iter().enumerate() {
+        let Some(step_obj) = step_val.as_object() else {
+            return Err(format!("input_batch step {idx} must be a JSON object"));
+        };
+        let op = step_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("input_batch step {idx} missing required string 'op'"))?;
+        if !matches!(
+            op,
+            "set_clipboard_text" | "focus_window" | "mouse_click" | "key_press"
+        ) {
+            return Err(format!(
+                "input_batch step {idx} unsupported op '{op}' (allowed: set_clipboard_text, focus_window, mouse_click, key_press)"
+            ));
+        }
+
+        let step_args = match step_obj.get("args") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => {
+                return Err(format!("input_batch step {idx} 'args' must be a JSON object"));
+            }
+        };
+
+        let delay_ms = match step_obj.get("delay_ms") {
+            None | Some(Value::Null) => 0,
+            Some(v) => {
+                let d = v
+                    .as_u64()
+                    .ok_or_else(|| format!("input_batch step {idx} 'delay_ms' must be a non-negative integer"))?;
+                if d > MAX_BATCH_STEP_DELAY_MS {
+                    return Err(format!(
+                        "input_batch step {idx} 'delay_ms' must be <= {MAX_BATCH_STEP_DELAY_MS}"
+                    ));
+                }
+                d
+            }
+        };
+
+        match op {
+            "set_clipboard_text" => {
+                has_clipboard_or_paste = true;
+            }
+            "focus_window" => {
+                if let Some(h) = step_args.get("hwnd").and_then(Value::as_u64) {
+                    if h != target.hwnd {
+                        return Err(format!(
+                            "input_batch step {idx} focus_window hwnd {h} conflicts with batch target.hwnd {}",
+                            target.hwnd
+                        ));
+                    }
+                }
+                if let Some(p) = step_args.get("expected_pid").and_then(Value::as_u64) {
+                    if p != u64::from(target.expected_pid) {
+                        return Err(format!(
+                            "input_batch step {idx} focus_window expected_pid {p} conflicts with batch target.expected_pid {}",
+                            target.expected_pid
+                        ));
+                    }
+                }
+            }
+            "mouse_click" | "key_press" => {
+                if let Some(st) = step_args.get("target").filter(|v| !v.is_null()) {
+                    let parsed: TargetWindowSpec = serde_json::from_value(st.clone())
+                        .map_err(|e| format!("input_batch step {idx} invalid 'target': {e}"))?;
+                    if parsed.hwnd != target.hwnd || parsed.expected_pid != target.expected_pid {
+                        return Err(format!(
+                            "input_batch step {idx} target conflicts with batch target (hwnd={}, expected_pid={})",
+                            target.hwnd, target.expected_pid
+                        ));
+                    }
+                }
+                if op == "key_press" {
+                    if is_paste_key_combo(&step_args) {
+                        has_clipboard_or_paste = true;
+                    }
+                    if step_args
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_submit_key_name)
+                    {
+                        has_submit_key = true;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        validated.push(ValidatedBatchStep {
+            op: op.to_string(),
+            args: step_args,
+            delay_ms,
+        });
+    }
+
+    if has_clipboard_or_paste && has_submit_key {
+        return Err(
+            "input_batch forbids combining clipboard/paste steps with Enter/Return submit keys; verify the pasted draft independently before submitting"
+                .to_string(),
+        );
+    }
+
+    let total_steps = validated.len();
+    let mut completed_steps: Vec<Value> = Vec::with_capacity(total_steps);
+
+    for (idx, step) in validated.into_iter().enumerate() {
+        if let Err(err) = check_deadline(started) {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "input_batch",
+                "completed": false,
+                "target": { "hwnd": target.hwnd, "expected_pid": target.expected_pid },
+                "total_steps": total_steps,
+                "completed_count": completed_steps.len(),
+                "completed_steps": completed_steps,
+                "failed_step_index": idx,
+                "failed_op": step.op,
+                "error": err
+            }));
+        }
+
+        let mut merged = step.args;
+        let step_result = match step.op.as_str() {
+            "set_clipboard_text" => {
+                handle_set_clipboard_text(backend, session_loader, &Value::Object(merged))
+            }
+            "focus_window" => {
+                merged.insert("hwnd".to_string(), json!(target.hwnd));
+                merged.insert("expected_pid".to_string(), json!(target.expected_pid));
+                handle_focus_window(backend, session_loader, &Value::Object(merged))
+            }
+            "mouse_click" => {
+                merged.insert("target".to_string(), target_val.clone());
+                handle_mouse_click(backend, session_loader, &Value::Object(merged))
+            }
+            "key_press" => {
+                merged.insert("target".to_string(), target_val.clone());
+                handle_key_press(backend, session_loader, &Value::Object(merged))
+            }
+            _ => unreachable!(),
+        };
+
+        match step_result {
+            Ok(res) => {
+                completed_steps.push(json!({
+                    "index": idx,
+                    "op": step.op,
+                    "result": res
+                }));
+                if step.delay_ms > 0 && idx + 1 < total_steps {
+                    thread::sleep(Duration::from_millis(step.delay_ms));
+                }
+            }
+            Err(err) => {
+                return Ok(json!({
+                    "backend": backend.backend_kind(),
+                    "op": "input_batch",
+                    "completed": false,
+                    "target": { "hwnd": target.hwnd, "expected_pid": target.expected_pid },
+                    "total_steps": total_steps,
+                    "completed_count": completed_steps.len(),
+                    "completed_steps": completed_steps,
+                    "failed_step_index": idx,
+                    "failed_op": step.op,
+                    "error": err
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "input_batch",
+        "completed": true,
+        "target": { "hwnd": target.hwnd, "expected_pid": target.expected_pid },
+        "total_steps": total_steps,
+        "completed_count": completed_steps.len(),
+        "completed_steps": completed_steps
+    }))
 }
 
 fn main() {
@@ -2450,6 +2701,132 @@ mod tests {
         assert_eq!(policy::decode_clipboard_utf16_nul(&padded).unwrap(), sample);
         let bad_surrogate = [0xD800u16, 0x0000u16];
         let sur_err = policy::decode_clipboard_utf16_nul(&bad_surrogate).unwrap_err();
-        assert!(sur_err.contains("UTF-16"), "err={sur_err}");
+                assert!(sur_err.contains("UTF-16"), "err={sur_err}");
+    }
+
+    #[test]
+    fn input_batch_happy_path_target_fenced_paste() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+        let res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "steps": [
+                    { "op": "set_clipboard_text", "args": { "text": "hello batch" } },
+                    { "op": "focus_window", "args": {} },
+                    { "op": "mouse_click", "args": { "coordinate_mode": "screen_physical", "x": 2050, "y": 150, "button": "left" } },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["completed"], true);
+        assert_eq!(res["completed_count"], 4);
+        assert_eq!(backend.clipboard_text.as_deref(), Some("hello batch"));
+        assert!(backend.events.iter().any(|e| matches!(e, MockEvent::Key { vk: 0x56, down: true })));
+    }
+
+    #[test]
+    fn input_batch_fails_closed_on_focus_loss_before_batch() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+        let res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "steps": [
+                    { "op": "mouse_click", "args": { "coordinate_mode": "screen_physical", "x": 2050, "y": 150, "button": "left" } },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["completed"], false);
+        assert_eq!(res["completed_count"], 0);
+        assert_eq!(res["failed_step_index"], 0);
+        assert_eq!(res["failed_op"], "mouse_click");
+        assert!(res["error"].as_str().unwrap().contains("not the foreground window"));
+        assert!(backend.events.is_empty());
+    }
+
+    #[test]
+    fn input_batch_fails_closed_mid_batch_on_focus_loss_without_refocus() {
+        let mut backend = MockInputBackend::new(false, None);
+        backend.drop_foreground_after_events = Some(1);
+        let desk_sess = || desktop_consented_session();
+        let res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "steps": [
+                    { "op": "set_clipboard_text", "args": { "text": "guarded paste" } },
+                    { "op": "mouse_click", "args": { "coordinate_mode": "screen_physical", "x": 150, "y": 160, "button": "left" } },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["completed"], false);
+        assert_eq!(res["completed_count"], 1);
+        assert_eq!(res["failed_step_index"], 1);
+        assert_eq!(res["failed_op"], "mouse_click");
+        assert!(res["error"].as_str().unwrap().contains("not the foreground window"));
+        assert!(!backend.events.iter().any(|e| matches!(e, MockEvent::Key { .. })));
+        assert!(!backend.windows.iter().find(|w| w.hwnd == 1001).unwrap().is_foreground);
+    }
+
+    #[test]
+    fn input_batch_fails_closed_on_stale_identity() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+        let res = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 9999 },
+                "steps": [
+                    { "op": "focus_window", "args": {} },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["completed"], false);
+        assert_eq!(res["completed_count"], 0);
+        assert_eq!(res["failed_step_index"], 0);
+        assert_eq!(res["failed_op"], "focus_window");
+        assert!(res["error"].as_str().unwrap().contains("pid"));
+        assert!(backend.events.is_empty());
+    }
+
+    #[test]
+    fn input_batch_rejects_bundling_clipboard_or_paste_with_enter_submit() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+        let err = handle_op(
+            &mut backend,
+            &desk_sess,
+            "input_batch",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "steps": [
+                    { "op": "set_clipboard_text", "args": { "text": "do not auto submit" } },
+                    { "op": "key_press", "args": { "key": "v", "modifiers": ["ctrl"] } },
+                    { "op": "key_press", "args": { "key": "enter" } }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("forbids combining clipboard/paste"), "err={err}");
+        assert!(backend.clipboard_text.is_none());
+        assert!(backend.events.is_empty());
     }
 }

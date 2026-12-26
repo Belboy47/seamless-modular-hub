@@ -15,7 +15,8 @@
     "key_press",
     "type_text",
     "set_clipboard_text",
-    "get_clipboard_text"
+    "get_clipboard_text",
+    "input_batch"
   ],
   "command": ["../../target/debug/smh-plugin-windows-gui-input"]
 }

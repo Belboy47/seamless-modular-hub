@@ -36,6 +36,9 @@ pub const MAX_CLIPBOARD_BYTES: usize = 32_768;
 /// Maximum JSON-encoded string length for `get_clipboard_text` responses so even
 /// heavily escaped control-character payloads cannot exceed the 64 KiB RPC frame.
 pub const MAX_CLIPBOARD_JSON_BYTES: usize = 48_000;
+/// Hard bounds for bounded explicit target-fenced mechanical input batches.
+pub const MAX_BATCH_STEPS: usize = 6;
+pub const MAX_BATCH_STEP_DELAY_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RectPx {
