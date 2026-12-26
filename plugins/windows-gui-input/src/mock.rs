@@ -373,9 +373,12 @@ impl InputBackend for MockInputBackend {
         Ok(())
     }
 
-    fn send_unicode_char(&mut self, _ch: char, down: bool) -> Result<(), String> {
-        self.check_fault(!down)?;
-        self.events.push(MockEvent::Unicode { down });
-        Ok(())
+    fn send_unicode_char_tap(&mut self, ch: char) -> Result<usize, String> {
+        let seq = crate::policy::unicode_tap_utf16_sequence(ch);
+        for &(_unit, down) in &seq {
+            self.check_fault(!down)?;
+            self.events.push(MockEvent::Unicode { down });
+        }
+        Ok(seq.len())
     }
 }

@@ -16,6 +16,11 @@ pub const MAX_KEY_REPEAT: u32 = 10;
 pub const MAX_CLICKS: u32 = 2;
 pub const MAX_HOLD_MS: u64 = 500;
 pub const MAX_DELAY_MS: u64 = 50;
+/// Safe default and minimum inter-character pacing (ms) for native Win32 `type_text`
+/// to prevent zero-delay `KEYEVENTF_UNICODE` / `VK_PACKET` queue coalescing in modern
+/// editors such as Windows 11 Notepad.
+pub const DEFAULT_NATIVE_TYPE_DELAY_MS: u64 = 12;
+pub const MIN_NATIVE_TYPE_DELAY_MS: u64 = 8;
 pub const MAX_OP_DURATION_MS: u64 = 5_000;
 pub const MAX_SCROLL_DELTA: i32 = 1_200;
 pub const MAX_EVENTS_PER_OP: usize = 512;
@@ -284,6 +289,41 @@ pub fn validate_unicode_text(text: &str) -> Result<Vec<char>, String> {
         }
     }
     Ok(chars)
+}
+
+/// Resolves effective inter-character pacing for `type_text`.
+/// Native Win32 sessions enforce a bounded minimum floor (`MIN_NATIVE_TYPE_DELAY_MS`)
+/// and default to `DEFAULT_NATIVE_TYPE_DELAY_MS` so zero-delay bursts cannot overwhelm
+/// target message queues; mock sessions preserve explicit/zero delay for deterministic tests.
+pub fn resolve_type_text_delay_ms(requested: Option<u64>, is_mock: bool) -> Result<u64, String> {
+    if let Some(ms) = requested {
+        if ms > MAX_DELAY_MS {
+            return Err(format!("delay_ms must be <= {MAX_DELAY_MS}"));
+        }
+        return Ok(if is_mock {
+            ms
+        } else {
+            ms.max(MIN_NATIVE_TYPE_DELAY_MS)
+        });
+    }
+    Ok(if is_mock {
+        0
+    } else {
+        DEFAULT_NATIVE_TYPE_DELAY_MS
+    })
+}
+
+/// Encodes one Unicode scalar value into an atomic UTF-16 `(code_unit, down)` tap sequence
+/// in exact Win32 `KEYEVENTF_UNICODE` order (2 events for BMP, 4 events for surrogate pairs).
+pub fn unicode_tap_utf16_sequence(ch: char) -> Vec<(u16, bool)> {
+    let mut utf16 = [0u16; 2];
+    let units = ch.encode_utf16(&mut utf16);
+    let mut seq = Vec::with_capacity(units.len() * 2);
+    for &u in units.iter() {
+        seq.push((u, true));
+        seq.push((u, false));
+    }
+    seq
 }
 
 /// Resolves caller coordinates (`window_relative` default or `screen_physical`)

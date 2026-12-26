@@ -16,7 +16,6 @@ pub struct VerifiedTarget {
 pub enum ActiveHold {
     MouseButton(MouseButton),
     VirtualKey(u16),
-    UnicodeChar(char),
 }
 
 /// Tracks every currently pressed mouse button, virtual key, or Unicode keystroke
@@ -55,7 +54,6 @@ impl HoldTracker {
             let _ = match hold {
                 ActiveHold::MouseButton(btn) => backend.send_mouse_button(btn, false),
                 ActiveHold::VirtualKey(vk) => backend.send_key(vk, false),
-                ActiveHold::UnicodeChar(ch) => backend.send_unicode_char(ch, false),
             };
             released += 1;
         }
@@ -85,5 +83,7 @@ pub trait InputBackend {
     fn send_mouse_button(&mut self, button: MouseButton, down: bool) -> Result<(), String>;
     fn send_mouse_scroll(&mut self, delta_x: i32, delta_y: i32) -> Result<(), String>;
     fn send_key(&mut self, vk: u16, down: bool) -> Result<(), String>;
-    fn send_unicode_char(&mut self, ch: char, down: bool) -> Result<(), String>;
+    /// Atomically dispatches the full UTF-16 down+up sequence for one Unicode scalar value
+    /// in a single backend call, returning the exact number of dispatched input events.
+    fn send_unicode_char_tap(&mut self, ch: char) -> Result<usize, String>;
 }

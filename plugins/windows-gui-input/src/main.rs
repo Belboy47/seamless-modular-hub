@@ -10,10 +10,11 @@ mod win32;
 
 use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
 use policy::{
-    check_blocked_shortcut, parse_key, resolve_target_point, validate_scroll_deltas,
-    validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton, TargetWindowSpec,
-    MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP, MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS,
-    MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS, MAX_SCROLL_DELTA, MAX_TEXT_CHARS,
+    check_blocked_shortcut, parse_key, resolve_target_point, resolve_type_text_delay_ms,
+    validate_scroll_deltas, validate_unicode_text, LocalOperatorSession, ModifierKey, MouseButton,
+    TargetWindowSpec, DEFAULT_NATIVE_TYPE_DELAY_MS, MAX_CLICKS, MAX_DELAY_MS, MAX_EVENTS_PER_OP,
+    MAX_HOLD_MS, MAX_KEY_REPEAT, MAX_MODIFIERS, MAX_NATIVE_SESSION_SECS, MAX_OP_DURATION_MS,
+    MAX_SCROLL_DELTA, MAX_TEXT_CHARS, MIN_NATIVE_TYPE_DELAY_MS,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -92,6 +93,8 @@ fn handle_op(
                     "max_clicks": MAX_CLICKS,
                     "max_hold_ms": MAX_HOLD_MS,
                     "max_delay_ms": MAX_DELAY_MS,
+                    "default_native_type_delay_ms": DEFAULT_NATIVE_TYPE_DELAY_MS,
+                    "min_native_type_delay_ms": MIN_NATIVE_TYPE_DELAY_MS,
                     "max_op_duration_ms": MAX_OP_DURATION_MS,
                     "max_scroll_delta": MAX_SCROLL_DELTA,
                     "max_events_per_op": MAX_EVENTS_PER_OP,
@@ -356,45 +359,39 @@ fn handle_type_text(
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required string 'text'".to_string())?;
     let chars = validate_unicode_text(text)?;
-    let delay_ms = args.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
-    if delay_ms > MAX_DELAY_MS {
-        return Err(format!("delay_ms must be <= {MAX_DELAY_MS}"));
-    }
-    let estimated_duration_ms = delay_ms.saturating_mul(chars.len() as u64);
+    let requested_delay_ms = match args.get("delay_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "invalid non-negative integer 'delay_ms'".to_string())?,
+        ),
+    };
+    let effective_delay_ms = resolve_type_text_delay_ms(requested_delay_ms, backend.is_mock())?;
+    let estimated_duration_ms =
+        effective_delay_ms.saturating_mul(chars.len().saturating_sub(1) as u64);
     if estimated_duration_ms > MAX_OP_DURATION_MS {
         return Err(format!(
             "type_text estimated duration ({estimated_duration_ms} ms) exceeds maximum ({MAX_OP_DURATION_MS} ms)"
         ));
     }
-    if chars.len().saturating_mul(2) > MAX_EVENTS_PER_OP {
+    let total_events: usize = chars
+        .iter()
+        .fold(0usize, |acc, c| acc.saturating_add(c.len_utf16().saturating_mul(2)));
+    if total_events > MAX_EVENTS_PER_OP {
         return Err(format!(
             "type_text exceeds maximum event budget ({MAX_EVENTS_PER_OP})"
         ));
     }
 
     let verified = recheck_live(session_loader, backend, &target, started)?;
-    let mut holds = HoldTracker::new();
     let mut events = 0usize;
 
-    let run_res: Result<(), String> = (|| {
-        for &ch in &chars {
-            recheck_live(session_loader, backend, &target, started)?;
-            backend.send_unicode_char(ch, true)?;
-            holds.push(ActiveHold::UnicodeChar(ch));
-            events += 1;
-            backend.send_unicode_char(ch, false)?;
-            holds.remove_last(ActiveHold::UnicodeChar(ch));
-            events += 1;
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
-            }
+    for (idx, &ch) in chars.iter().enumerate() {
+        recheck_live(session_loader, backend, &target, started)?;
+        events += backend.send_unicode_char_tap(ch)?;
+        if effective_delay_ms > 0 && idx + 1 < chars.len() {
+            thread::sleep(Duration::from_millis(effective_delay_ms));
         }
-        Ok(())
-    })();
-
-    if let Err(err) = run_res {
-        let released = holds.release_all(backend);
-        return Err(format!("{err} (released_holds={released})"));
     }
 
     // Never return or log the typed text itself; only return counts and target metadata.
@@ -404,6 +401,7 @@ fn handle_type_text(
         "hwnd": verified.hwnd,
         "pid": verified.pid,
         "chars_typed": chars.len(),
+        "delay_ms": effective_delay_ms,
         "events_dispatched": events
     }))
 }
@@ -764,6 +762,112 @@ mod tests {
         assert!(!native.is_mock());
         assert!(native.send_mouse_move(10, 10).is_err());
         assert!(native.send_key(0x41, true).is_err());
+        assert!(native.send_unicode_char_tap('A').is_err());
+    }
+
+    #[test]
+    fn type_text_atomic_unicode_ordering_surrogates_pacing_and_mid_op_stop() {
+        // 1. Exact UTF-16 down/up ordering for ASCII, BMP accented, CJK, and non-BMP surrogate pair
+        assert_eq!(
+            policy::unicode_tap_utf16_sequence('A'),
+            vec![(0x0041, true), (0x0041, false)]
+        );
+        assert_eq!(
+            policy::unicode_tap_utf16_sequence('é'),
+            vec![(0x00E9, true), (0x00E9, false)]
+        );
+        assert_eq!(
+            policy::unicode_tap_utf16_sequence('日'),
+            vec![(0x65E5, true), (0x65E5, false)]
+        );
+        // U+1F600 (😀) -> UTF-16 surrogate pair [0xD83D, 0xDE00]
+        assert_eq!(
+            policy::unicode_tap_utf16_sequence('😀'),
+            vec![
+                (0xD83D, true),
+                (0xD83D, false),
+                (0xDE00, true),
+                (0xDE00, false),
+            ]
+        );
+
+        // 2. Native vs mock pacing resolution & upper bound enforcement
+        assert_eq!(
+            resolve_type_text_delay_ms(None, false).unwrap(),
+            DEFAULT_NATIVE_TYPE_DELAY_MS
+        );
+        assert_eq!(
+            resolve_type_text_delay_ms(Some(0), false).unwrap(),
+            MIN_NATIVE_TYPE_DELAY_MS
+        );
+        assert_eq!(
+            resolve_type_text_delay_ms(Some(3), false).unwrap(),
+            MIN_NATIVE_TYPE_DELAY_MS
+        );
+        assert_eq!(resolve_type_text_delay_ms(Some(20), false).unwrap(), 20);
+        assert_eq!(resolve_type_text_delay_ms(None, true).unwrap(), 0);
+        assert_eq!(resolve_type_text_delay_ms(Some(0), true).unwrap(), 0);
+        assert_eq!(resolve_type_text_delay_ms(Some(15), true).unwrap(), 15);
+        assert!(resolve_type_text_delay_ms(Some(MAX_DELAY_MS + 1), false).is_err());
+
+        // 3. End-to-end mock type_text with BMP + surrogate pair: exact event count, strict down/up pairing, zero text leakage
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = consented_session;
+        let sample = "SMH café 😀"; // 9 BMP chars (18 events) + 1 surrogate pair (4 events) = 22 events
+        let res = handle_op(
+            &mut backend,
+            &sess,
+            "type_text",
+            &json!({ "target": target_1001(), "text": sample }),
+        )
+        .unwrap();
+        assert_eq!(res["chars_typed"], 10);
+        assert_eq!(res["events_dispatched"], 22);
+        assert_eq!(res["delay_ms"], 0);
+        assert!(!res.to_string().contains("café"));
+        assert!(!res.to_string().contains("😀"));
+        assert_eq!(backend.events.len(), 22);
+        for (i, ev) in backend.events.iter().enumerate() {
+            assert_eq!(
+                *ev,
+                MockEvent::Unicode { down: i % 2 == 0 },
+                "event {i} out of down/up order"
+            );
+        }
+
+        // 4. Surrogate-pair event budget enforcement (129 non-BMP chars = 516 events > 512)
+        let too_many_surrogates: String = std::iter::repeat('😀').take(129).collect();
+        let err = handle_op(
+            &mut backend,
+            &sess,
+            "type_text",
+            &json!({ "target": target_1001(), "text": too_many_surrogates }),
+        )
+        .unwrap_err();
+        assert!(err.contains("event budget"), "err={err}");
+        assert!(!err.contains('😀'));
+
+        // 5. Mid-operation emergency stop halts before remaining characters
+        let mut stop_backend = MockInputBackend::new(false, None);
+        let calls = std::cell::Cell::new(0usize);
+        let stop_mid = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            LocalOperatorSession {
+                // First call is pre-loop check (0), second is char 0 (1), third is char 1 (2) -> stop!
+                stop_engaged: n >= 2,
+                ..consented_session()
+            }
+        };
+        let err = handle_op(
+            &mut stop_backend,
+            &stop_mid,
+            "type_text",
+            &json!({ "target": target_1001(), "text": "abc" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("stopped"), "err={err}");
+        assert_eq!(stop_backend.events.len(), 2); // Only first char ('a') dispatched cleanly as [down, up]
     }
 
     #[test]

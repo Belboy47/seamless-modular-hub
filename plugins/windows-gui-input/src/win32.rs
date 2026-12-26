@@ -70,7 +70,7 @@ impl InputBackend for RealWindowsInputBackend {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 
-    fn send_unicode_char(&mut self, _ch: char, _down: bool) -> Result<(), String> {
+    fn send_unicode_char_tap(&mut self, _ch: char) -> Result<usize, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 }
@@ -638,29 +638,28 @@ mod win_impl {
             }
         }
 
-        fn send_unicode_char(&mut self, ch: char, down: bool) -> Result<(), String> {
+        fn send_unicode_char_tap(&mut self, ch: char) -> Result<usize, String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
-            let mut utf16 = [0u16; 2];
-            let units = ch.encode_utf16(&mut utf16);
-            let mut list = Vec::with_capacity(units.len());
-            let flags = KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP };
+            let seq = crate::policy::unicode_tap_utf16_sequence(ch);
+            let mut list = Vec::with_capacity(seq.len());
             unsafe {
-                for &u in units.iter() {
+                for &(unit, down) in &seq {
                     let mut inp: INPUT = zeroed();
                     inp.r#type = INPUT_KEYBOARD;
                     inp.u.ki = KEYBDINPUT {
                         w_vk: 0,
-                        w_scan: u,
-                        dw_flags: flags,
+                        w_scan: unit,
+                        dw_flags: KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP },
                         time: 0,
                         dw_extra_info: 0,
                     };
                     list.push(inp);
                 }
             }
-            dispatch_inputs(&list)
+            dispatch_inputs(&list)?;
+            Ok(list.len())
         }
     }
 }
