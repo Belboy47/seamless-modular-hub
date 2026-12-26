@@ -83,6 +83,7 @@ fn handle_op(
                 "stop_file_configured": session.stop_file_path.is_some(),
                 "stop_file_usable": session.stop_file_usable,
                 "expires_at": session.expires_at,
+                "expires_file_configured": session.expires_file_path.is_some(),
                 "remaining_secs": session.remaining_secs(),
                 "allowed_hwnd": session.allowed_hwnd,
                 "allowed_pid": session.allowed_pid,
@@ -476,6 +477,7 @@ mod tests {
             stop_file_path: None,
             stop_file_usable: false,
             expires_at: None,
+            expires_file_path: None,
             allowed_hwnd: None,
             allowed_pid: None,
             native_execution_allowed: false,
@@ -836,7 +838,7 @@ mod tests {
         }
 
         // 4. Surrogate-pair event budget enforcement (129 non-BMP chars = 516 events > 512)
-        let too_many_surrogates: String = std::iter::repeat('😀').take(129).collect();
+        let too_many_surrogates: String = "😀".repeat(129);
         let err = handle_op(
             &mut backend,
             &sess,
@@ -1337,5 +1339,151 @@ mod tests {
         )
         .unwrap_err()
         .contains("geometry changed"));
+    }
+
+    #[test]
+    fn expires_file_supports_live_local_renewal_and_fails_closed() {
+        let now = 1_750_000_000u64;
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let stop_path = tmp.join(format!("smh-gui-input-lease-stop-{pid}.flag"));
+        let lease_path = tmp.join(format!("smh-gui-input-lease-{pid}.txt"));
+        let _ = std::fs::remove_file(&stop_path);
+        let _ = std::fs::remove_file(&lease_path);
+        let stop_str = stop_path.to_string_lossy().to_string();
+        let lease_str = lease_path.to_string_lossy().to_string();
+        let target = TargetWindowSpec {
+            hwnd: 1001,
+            expected_pid: 4242,
+            expected_title: None,
+            expected_class: None,
+            expected_bounds_px: None,
+        };
+
+        // 1. Missing lease file fails closed even if env SMH_GUI_INPUT_EXPIRES_AT is valid
+        let env_valid = (now + 600).to_string();
+        let missing = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            Some(&env_valid),
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(missing
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("SMH_GUI_INPUT_EXPIRES_FILE"));
+
+        // 2. Valid 30-minute lease file (MAX_NATIVE_SESSION_SECS = 1800s) is accepted
+        std::fs::write(&lease_path, format!("{}\n", now + MAX_NATIVE_SESSION_SECS)).unwrap();
+        let active = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(active.check_authorized_for_target(&target, true).is_ok());
+        assert_eq!(active.remaining_secs(), Some(MAX_NATIVE_SESSION_SECS));
+
+        // 3. Local renewal extends expiry without restarting process
+        let later = now + 1_200;
+        std::fs::write(&lease_path, format!("{}\n", later + MAX_NATIVE_SESSION_SECS)).unwrap();
+        let renewed = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            later,
+        );
+        assert!(renewed.check_authorized_for_target(&target, true).is_ok());
+        assert_eq!(renewed.remaining_secs(), Some(MAX_NATIVE_SESSION_SECS));
+
+        // 4. Lease exceeding MAX_NATIVE_SESSION_SECS fails closed
+        std::fs::write(
+            &lease_path,
+            format!("{}\n", now + MAX_NATIVE_SESSION_SECS + 1),
+        )
+        .unwrap();
+        let too_far = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(too_far
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("maximum native session horizon"));
+
+        // 5. Malformed or expired lease file fails closed
+        std::fs::write(&lease_path, b"not-a-timestamp\n").unwrap();
+        let malformed = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(malformed
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("malformed or zero SMH_GUI_INPUT_EXPIRES_FILE"));
+
+        std::fs::write(&lease_path, format!("{now}\n")).unwrap();
+        let expired = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(expired
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("expired"));
+
+        // 6. Deleting lease file revokes native input immediately
+        let _ = std::fs::remove_file(&lease_path);
+        let revoked = LocalOperatorSession::from_raw_with_expires_file(
+            Some("1"),
+            None,
+            Some(&stop_str),
+            None,
+            Some(&lease_str),
+            Some("1001"),
+            Some("4242"),
+            Some("1"),
+            now,
+        );
+        assert!(revoked
+            .check_authorized_for_target(&target, true)
+            .unwrap_err()
+            .contains("SMH_GUI_INPUT_EXPIRES_FILE"));
     }
 }

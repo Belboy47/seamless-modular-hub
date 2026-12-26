@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -449,6 +449,7 @@ pub struct LocalOperatorSession {
     pub stop_file_path: Option<String>,
     pub stop_file_usable: bool,
     pub expires_at: Option<u64>,
+    pub expires_file_path: Option<String>,
     pub allowed_hwnd: Option<u64>,
     pub allowed_pid: Option<u32>,
     pub native_execution_allowed: bool,
@@ -561,8 +562,78 @@ fn inspect_stop_file(path_opt: Option<&str>, errors: &mut Vec<String>) -> (bool,
     }
 }
 
+fn inspect_expires_file(path_opt: Option<&str>, errors: &mut Vec<String>) -> Option<u64> {
+    let raw = path_opt?;
+    let p = Path::new(raw);
+    if p.file_name().is_none() {
+        errors.push(
+            "SMH_GUI_INPUT_EXPIRES_FILE must point to a file path, not a directory".to_string(),
+        );
+        return None;
+    }
+    match fs::metadata(p) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                errors.push(
+                    "SMH_GUI_INPUT_EXPIRES_FILE points to a directory, not a lease file"
+                        .to_string(),
+                );
+                return None;
+            }
+            if meta.len() > 64 {
+                errors.push(
+                    "SMH_GUI_INPUT_EXPIRES_FILE exceeds maximum allowed size (64 bytes)"
+                        .to_string(),
+                );
+                return None;
+            }
+        }
+        Err(e) => {
+            errors.push(format!(
+                "SMH_GUI_INPUT_EXPIRES_FILE is missing or inaccessible: {e}"
+            ));
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(65);
+    match fs::File::open(p).and_then(|f| f.take(65).read_to_end(&mut buf)) {
+        Ok(_) => {
+            if buf.len() > 64 {
+                errors.push(
+                    "SMH_GUI_INPUT_EXPIRES_FILE exceeds maximum allowed size (64 bytes)"
+                        .to_string(),
+                );
+                return None;
+            }
+            let text = match std::str::from_utf8(&buf) {
+                Ok(s) => s.trim(),
+                Err(_) => {
+                    errors.push("SMH_GUI_INPUT_EXPIRES_FILE is not valid UTF-8".to_string());
+                    return None;
+                }
+            };
+            match text.parse::<u64>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    errors.push(
+                        "malformed or zero SMH_GUI_INPUT_EXPIRES_FILE (expected positive integer unix epoch)"
+                            .to_string(),
+                    );
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            errors.push(format!(
+                "SMH_GUI_INPUT_EXPIRES_FILE could not be read: {e}"
+            ));
+            None
+        }
+    }
+}
+
 impl LocalOperatorSession {
-    /// Reads operator-controlled local environment and stop-switch file.
+    /// Reads operator-controlled local environment and stop-switch / lease files.
     /// Remote agents cannot set or override these controls via plugin RPC.
     /// Any malformed or inaccessible configured control fails closed.
     pub fn from_env() -> Self {
@@ -570,11 +641,12 @@ impl LocalOperatorSession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        Self::from_raw(
+        Self::from_raw_with_expires_file(
             env::var("SMH_GUI_INPUT_CONSENT").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP_FILE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_EXPIRES_AT").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_EXPIRES_FILE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOWED_PID").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOW_NATIVE").ok().as_deref(),
@@ -582,12 +654,38 @@ impl LocalOperatorSession {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw(
         consent_raw: Option<&str>,
         stop_raw: Option<&str>,
         stop_file_raw: Option<&str>,
         expires_raw: Option<&str>,
+        allowed_hwnd_raw: Option<&str>,
+        allowed_pid_raw: Option<&str>,
+        allow_native_raw: Option<&str>,
+        now_secs: u64,
+    ) -> Self {
+        Self::from_raw_with_expires_file(
+            consent_raw,
+            stop_raw,
+            stop_file_raw,
+            expires_raw,
+            None,
+            allowed_hwnd_raw,
+            allowed_pid_raw,
+            allow_native_raw,
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw_with_expires_file(
+        consent_raw: Option<&str>,
+        stop_raw: Option<&str>,
+        stop_file_raw: Option<&str>,
+        expires_raw: Option<&str>,
+        expires_file_raw: Option<&str>,
         allowed_hwnd_raw: Option<&str>,
         allowed_pid_raw: Option<&str>,
         allow_native_raw: Option<&str>,
@@ -603,8 +701,15 @@ impl LocalOperatorSession {
             .map(ToString::to_string);
         let (stop_file_present, stop_file_usable) =
             inspect_stop_file(stop_file_path.as_deref(), &mut config_errors);
-        let expires_at =
-            parse_nonzero_u64_env("SMH_GUI_INPUT_EXPIRES_AT", expires_raw, &mut config_errors);
+        let expires_file_path = expires_file_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let expires_at = if expires_file_path.is_some() {
+            inspect_expires_file(expires_file_path.as_deref(), &mut config_errors)
+        } else {
+            parse_nonzero_u64_env("SMH_GUI_INPUT_EXPIRES_AT", expires_raw, &mut config_errors)
+        };
         let allowed_hwnd = parse_nonzero_u64_env(
             "SMH_GUI_INPUT_ALLOWED_HWND",
             allowed_hwnd_raw,
@@ -626,6 +731,7 @@ impl LocalOperatorSession {
             stop_file_path,
             stop_file_usable,
             expires_at,
+            expires_file_path,
             allowed_hwnd,
             allowed_pid,
             native_execution_allowed,
