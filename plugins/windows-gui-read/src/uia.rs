@@ -817,7 +817,8 @@ pub struct ControlValueComparison {
     pub exact_match: bool,
     pub normalized_lf_match: Option<bool>,
     pub truncated: bool,
-    pub actual_utf8_bytes: usize,
+    pub actual_utf8_bytes: Option<usize>,
+    pub actual_utf8_bytes_lower_bound: Option<usize>,
     pub actual_sha256: Option<String>,
 }
 
@@ -856,14 +857,16 @@ pub fn evaluate_control_value_match(
     expected_value: Option<&str>,
     expected_sha256: &str,
 ) -> ControlValueComparison {
-    let actual_utf8_bytes = actual.len();
-    let truncated = source_truncated || actual_utf8_bytes > MAX_VERIFY_VALUE_UTF8_BYTES;
+    let len = actual.len();
+    let truncated = source_truncated || len > MAX_VERIFY_VALUE_UTF8_BYTES;
     if truncated {
         return ControlValueComparison {
             exact_match: false,
             normalized_lf_match: expected_value.map(|_| false),
             truncated: true,
-            actual_utf8_bytes,
+            // When source_truncated is true, full UTF-8 byte length is unknown; report lower bound only.
+            actual_utf8_bytes: if source_truncated { None } else { Some(len) },
+            actual_utf8_bytes_lower_bound: Some(len),
             actual_sha256: None,
         };
     }
@@ -879,7 +882,8 @@ pub fn evaluate_control_value_match(
         exact_match,
         normalized_lf_match,
         truncated: false,
-        actual_utf8_bytes,
+        actual_utf8_bytes: Some(len),
+        actual_utf8_bytes_lower_bound: None,
         actual_sha256: Some(actual_sha),
     }
 }
@@ -894,7 +898,11 @@ pub struct ControlValueVerification {
     pub normalized_lf_match: Option<bool>,
     pub truncated: bool,
     pub max_utf8_bytes: usize,
-    pub actual_utf8_bytes: usize,
+    pub actual_utf8_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_utf8_bytes_lower_bound: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_utf16_units: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_utf8_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1401,7 +1409,10 @@ pub fn verify_control_value_uia(
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: cmp.exact_match, normalized_lf_match: cmp.normalized_lf_match,
                 truncated: cmp.truncated, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
-                actual_utf8_bytes: cmp.actual_utf8_bytes, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_utf8_bytes: cmp.actual_utf8_bytes,
+                actual_utf8_bytes_lower_bound: cmp.actual_utf8_bytes_lower_bound,
+                actual_utf16_units: None,
+                expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: cmp.actual_sha256, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
             })
@@ -1415,7 +1426,10 @@ pub fn verify_control_value_uia(
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: true, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
-                actual_utf8_bytes: utf16_units, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_utf8_bytes: None,
+                actual_utf8_bytes_lower_bound: Some(utf16_units),
+                actual_utf16_units: Some(utf16_units),
+                expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
             })
@@ -1429,7 +1443,10 @@ pub fn verify_control_value_uia(
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
-                actual_utf8_bytes: 0, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_utf8_bytes: None,
+                actual_utf8_bytes_lower_bound: None,
+                actual_utf16_units: Some(utf16_units),
+                expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
             })
@@ -1440,7 +1457,10 @@ pub fn verify_control_value_uia(
                 window, element: matched.info, value_source: "none".to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
-                actual_utf8_bytes: 0, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_utf8_bytes: None,
+                actual_utf8_bytes_lower_bound: None,
+                actual_utf16_units: None,
+                expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
             })
@@ -1520,5 +1540,15 @@ mod tests {
             decode_utf16_bounded(&cjk_overflow, MAX_VERIFY_VALUE_UTF8_BYTES),
             BoundedUtf16Decode::Truncated { utf16_units: 12_000 }
         );
+    }
+
+    #[test]
+    fn source_truncated_reports_unknown_utf8_bytes_and_separate_lower_bound() {
+        let cmp = evaluate_control_value_match("prefix", true, Some("prefix"), &sha256_hex(b"prefix"));
+        assert!(cmp.truncated);
+        assert!(!cmp.exact_match);
+        assert_eq!(cmp.actual_utf8_bytes, None);
+        assert_eq!(cmp.actual_utf8_bytes_lower_bound, Some(6));
+        assert_eq!(cmp.actual_sha256, None);
     }
 }

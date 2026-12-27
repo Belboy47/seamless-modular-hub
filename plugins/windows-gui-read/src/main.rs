@@ -656,6 +656,8 @@ fn handle_verify_control_value(
         "truncated": res.truncated,
         "max_utf8_bytes": res.max_utf8_bytes,
         "actual_utf8_bytes": res.actual_utf8_bytes,
+        "actual_utf8_bytes_lower_bound": res.actual_utf8_bytes_lower_bound,
+        "actual_utf16_units": res.actual_utf16_units,
         "expected_utf8_bytes": res.expected_utf8_bytes,
         "actual_sha256": res.actual_sha256,
         "expected_sha256": res.expected_sha256,

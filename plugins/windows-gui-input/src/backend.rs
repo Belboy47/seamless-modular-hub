@@ -71,11 +71,136 @@ impl HoldTracker {
     }
 }
 
+
+/// Maximum caller-requested `min_session_idle_ms` for non-interference preflight (10 minutes).
+pub const MAX_PREFLIGHT_IDLE_MS: u64 = 600_000;
+
+/// Computes elapsed idle milliseconds from 32-bit wrapping `GetTickCount()` and `LASTINPUTINFO::dwTime`.
+/// Uses wrapping subtraction so 49.7-day rollover (`u32::MAX -> 0`) does not underflow.
+pub fn compute_wrapping_tick_idle_ms(now_tick: u32, last_input_tick: u32) -> u64 {
+    now_tick.wrapping_sub(last_input_tick) as u64
+}
+
+/// Read-only foreground and session idle status.
+/// IMPORTANT: `GetLastInputInfo` is session-wide, includes injected (`SendInput`) input,
+/// uses 32-bit wrapping ticks, and is a non-atomic hint (not physical-only or atomic).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionActivityStatus {
+    pub foreground_hwnd: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground_pid: Option<u32>,
+    pub session_idle_ms: Option<u64>,
+    pub idle_source: &'static str,
+    pub idle_includes_injected_input: bool,
+    pub idle_non_atomic_hint: bool,
+}
+
+/// Optional caller-selected non-interference preflight for UIA actions.
+/// Defaults to both disabled (`require_target_foreground = false`, `min_session_idle_ms = None`)
+/// so existing behavior is unchanged unless opted in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NonInterferencePreflight {
+    pub require_target_foreground: bool,
+    pub min_session_idle_ms: Option<u64>,
+}
+
+impl NonInterferencePreflight {
+    pub fn is_enabled(&self) -> bool {
+        self.require_target_foreground || self.min_session_idle_ms.is_some()
+    }
+}
+
+/// Structured denial returned when caller-selected non-interference preflight fails
+/// before UIA traversal or immediately before mutation.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NonInterferenceDenial {
+    pub reason: &'static str,
+    pub stage: &'static str,
+    pub target_hwnd: u64,
+    pub require_target_foreground: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_session_idle_ms: Option<u64>,
+    pub foreground_hwnd: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground_pid: Option<u32>,
+    pub session_idle_ms: Option<u64>,
+    pub idle_source: &'static str,
+    pub idle_includes_injected_input: bool,
+    pub idle_non_atomic_hint: bool,
+}
+
+pub fn evaluate_non_interference_preflight(
+    status: &SessionActivityStatus,
+    target_hwnd: u64,
+    preflight: &NonInterferencePreflight,
+    stage: &'static str,
+) -> Result<(), NonInterferenceDenial> {
+    if preflight.require_target_foreground && status.foreground_hwnd != target_hwnd {
+        return Err(NonInterferenceDenial {
+            reason: "target_not_foreground",
+            stage,
+            target_hwnd,
+            require_target_foreground: preflight.require_target_foreground,
+            min_session_idle_ms: preflight.min_session_idle_ms,
+            foreground_hwnd: status.foreground_hwnd,
+            foreground_pid: status.foreground_pid,
+            session_idle_ms: status.session_idle_ms,
+            idle_source: status.idle_source,
+            idle_includes_injected_input: status.idle_includes_injected_input,
+            idle_non_atomic_hint: status.idle_non_atomic_hint,
+        });
+    }
+    if let Some(min_ms) = preflight.min_session_idle_ms {
+        match status.session_idle_ms {
+            None => {
+                return Err(NonInterferenceDenial {
+                    reason: "session_idle_unavailable",
+                    stage,
+                    target_hwnd,
+                    require_target_foreground: preflight.require_target_foreground,
+                    min_session_idle_ms: preflight.min_session_idle_ms,
+                    foreground_hwnd: status.foreground_hwnd,
+                    foreground_pid: status.foreground_pid,
+                    session_idle_ms: None,
+                    idle_source: status.idle_source,
+                    idle_includes_injected_input: status.idle_includes_injected_input,
+                    idle_non_atomic_hint: status.idle_non_atomic_hint,
+                });
+            }
+            Some(idle_ms) if idle_ms < min_ms => {
+                return Err(NonInterferenceDenial {
+                    reason: "session_idle_below_minimum",
+                    stage,
+                    target_hwnd,
+                    require_target_foreground: preflight.require_target_foreground,
+                    min_session_idle_ms: preflight.min_session_idle_ms,
+                    foreground_hwnd: status.foreground_hwnd,
+                    foreground_pid: status.foreground_pid,
+                    session_idle_ms: Some(idle_ms),
+                    idle_source: status.idle_source,
+                    idle_includes_injected_input: status.idle_includes_injected_input,
+                    idle_non_atomic_hint: status.idle_non_atomic_hint,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+
+#[derive(Debug, Clone)]
+pub enum UiaPreflightOutcome<T> {
+    Executed(T),
+    Denied(NonInterferenceDenial),
+}
+
 pub trait InputBackend {
     fn backend_kind(&self) -> &'static str;
     fn is_mock(&self) -> bool;
     fn is_native_gated(&self) -> bool;
     fn virtual_desktop_bounds(&self) -> Result<RectPx, String>;
+    fn session_activity_status(&self) -> SessionActivityStatus;
     fn verify_desktop_session(&self) -> Result<(), String>;
     fn verify_desktop_pointer_point(
         &self,
@@ -123,8 +248,9 @@ pub trait InputBackend {
         selector: &UiaControlSelector,
         value: &str,
         timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String>;
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetValueOutcome)>, String>;
     /// Control-directed UIA InvokePattern.Invoke on an explicit enabled control.
     /// Returns `(verified_window, was_foreground, outcome)`. Never auto-focuses or retries.
     fn uia_invoke(
@@ -132,6 +258,7 @@ pub trait InputBackend {
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,
         timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String>;
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaInvokeOutcome)>, String>;
 }

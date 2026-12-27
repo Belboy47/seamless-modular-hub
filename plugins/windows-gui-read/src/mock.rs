@@ -606,6 +606,8 @@ impl GuiBackend for MockGuiBackend {
             truncated: cmp.truncated,
             max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
             actual_utf8_bytes: cmp.actual_utf8_bytes,
+            actual_utf8_bytes_lower_bound: cmp.actual_utf8_bytes_lower_bound,
+            actual_utf16_units: None,
             expected_utf8_bytes: req.expected_utf8_bytes,
             actual_sha256: cmp.actual_sha256,
             expected_sha256: req.expected_sha256.clone(),

@@ -8,7 +8,11 @@
 //! be eliminated at the Win32 API level. Therefore, native `SendInput` execution is
 //! **gated off by default** (`SMH_GUI_INPUT_ALLOW_NATIVE=1` required locally).
 
-use crate::backend::{FocusOutcome, InputBackend, VerifiedTarget};
+use crate::backend::{
+    compute_wrapping_tick_idle_ms, evaluate_non_interference_preflight, FocusOutcome,
+    InputBackend, NonInterferenceDenial, NonInterferencePreflight, SessionActivityStatus,
+    UiaPreflightOutcome, VerifiedTarget,
+};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
 use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSetValueOutcome};
 
@@ -46,6 +50,17 @@ impl InputBackend for RealWindowsInputBackend {
 
     fn virtual_desktop_bounds(&self) -> Result<RectPx, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+
+    fn session_activity_status(&self) -> SessionActivityStatus {
+        SessionActivityStatus {
+            foreground_hwnd: 0,
+            foreground_pid: None,
+            session_idle_ms: None,
+            idle_source: "unavailable",
+            idle_includes_injected_input: true,
+            idle_non_atomic_hint: true,
+        }
     }
 
     fn verify_desktop_session(&self) -> Result<(), String> {
@@ -124,8 +139,9 @@ impl InputBackend for RealWindowsInputBackend {
         _selector: &UiaControlSelector,
         _value: &str,
         _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
         _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetValueOutcome)>, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 
@@ -134,8 +150,9 @@ impl InputBackend for RealWindowsInputBackend {
         _target: &TargetWindowSpec,
         _selector: &UiaControlSelector,
         _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
         _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaInvokeOutcome)>, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
 }
@@ -257,6 +274,13 @@ mod win_impl {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct LASTINPUTINFO {
+        cb_size: UINT,
+        dw_time: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct INPUT {
         r#type: DWORD,
         u: INPUT_UNION,
@@ -271,6 +295,7 @@ mod win_impl {
         fn IsIconic(hwnd: HWND) -> BOOL;
         fn IsWindowEnabled(hwnd: HWND) -> BOOL;
         fn GetForegroundWindow() -> HWND;
+        fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> BOOL;
         fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
         fn BringWindowToTop(hwnd: HWND) -> BOOL;
         fn SetForegroundWindow(hwnd: HWND) -> BOOL;
@@ -322,6 +347,7 @@ mod win_impl {
         fn GlobalUnlock(h_mem: HANDLE) -> BOOL;
         fn GlobalSize(h_mem: HANDLE) -> usize;
         fn GetLastError() -> DWORD;
+        fn GetTickCount() -> DWORD;
     }
 
     #[link(name = "advapi32")]
@@ -514,6 +540,10 @@ mod win_impl {
                     height: h as u32,
                 })
             }
+        }
+
+        fn session_activity_status(&self) -> SessionActivityStatus {
+            query_session_activity_status()
         }
 
         fn verify_desktop_session(&self) -> Result<(), String> {
@@ -1066,24 +1096,43 @@ mod win_impl {
             selector: &UiaControlSelector,
             value: &str,
             timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
             pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-        ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetValueOutcome)>, String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
             let combined_recheck = || -> Result<(), String> {
                 pre_mutate_recheck()?;
                 let _ = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(
+                        &activity,
+                        verified.hwnd,
+                        preflight,
+                        "pre_mutation_recheck",
+                    ) {
+                        let reason = denial.reason;
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err(format!("non-interference preflight denied ({reason})"));
+                    }
+                }
                 Ok(())
             };
             let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
-            let mut outcome = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck)?;
+            let res = crate::uia::uia_set_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+            let mut outcome = res?;
             let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
             outcome.foreground_before_hwnd = fg_before;
             outcome.foreground_after_hwnd = fg_after;
             outcome.foreground_changed = fg_before != fg_after;
-            Ok((verified, was_fg, outcome))
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
         }
 
         fn uia_invoke(
@@ -1091,24 +1140,75 @@ mod win_impl {
             target: &TargetWindowSpec,
             selector: &UiaControlSelector,
             timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
             pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-        ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaInvokeOutcome)>, String> {
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
             let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
             let combined_recheck = || -> Result<(), String> {
                 pre_mutate_recheck()?;
                 let _ = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(
+                        &activity,
+                        verified.hwnd,
+                        preflight,
+                        "pre_mutation_recheck",
+                    ) {
+                        let reason = denial.reason;
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err(format!("non-interference preflight denied ({reason})"));
+                    }
+                }
                 Ok(())
             };
             let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
-            let mut outcome = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms, &combined_recheck)?;
+            let res = crate::uia::uia_invoke_native(verified.hwnd, selector, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+            let mut outcome = res?;
             let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
             outcome.foreground_before_hwnd = fg_before;
             outcome.foreground_after_hwnd = fg_after;
             outcome.foreground_changed = fg_before != fg_after;
-            Ok((verified, was_fg, outcome))
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }
+    }
+
+    fn query_session_activity_status() -> SessionActivityStatus {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let foreground_hwnd = fg as usize as u64;
+            let foreground_pid = if !fg.is_null() {
+                let mut pid: DWORD = 0;
+                GetWindowThreadProcessId(fg, &mut pid);
+                if pid > 0 { Some(pid) } else { None }
+            } else {
+                None
+            };
+            let mut lii = LASTINPUTINFO {
+                cb_size: std::mem::size_of::<LASTINPUTINFO>() as UINT,
+                dw_time: 0,
+            };
+            let session_idle_ms = if GetLastInputInfo(&mut lii) != 0 {
+                let now_tick = GetTickCount();
+                Some(compute_wrapping_tick_idle_ms(now_tick, lii.dw_time))
+            } else {
+                None
+            };
+            SessionActivityStatus {
+                foreground_hwnd,
+                foreground_pid,
+                session_idle_ms,
+                idle_source: "win32_get_last_input_info_wrapping_u32",
+                idle_includes_injected_input: true,
+                idle_non_atomic_hint: true,
+            }
         }
     }
 

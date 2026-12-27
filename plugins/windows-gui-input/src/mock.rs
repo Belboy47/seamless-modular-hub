@@ -2,7 +2,10 @@
 //! Never injects real mouse/keyboard events or touches real Windows desktops.
 //! Never logs or returns raw typed Unicode text.
 
-use crate::backend::{FocusOutcome, InputBackend, VerifiedTarget};
+use crate::backend::{
+    evaluate_non_interference_preflight, FocusOutcome, InputBackend, NonInterferencePreflight,
+    SessionActivityStatus, UiaPreflightOutcome, VerifiedTarget,
+};
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
 use crate::uia::{is_password_like_control, truncate_diag_label, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaResolutionDiagnostics, UiaSetValueOutcome, MAX_DIAGNOSTIC_CANDIDATES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
@@ -67,6 +70,8 @@ pub struct MockInputBackend {
     pub clipboard_text: Option<String>,
     pub clipboard_error: Option<String>,
     pub uia_controls: Vec<MockUiaControl>,
+    pub session_idle_ms: Option<u64>,
+    pub pre_mutate_activity_override: Option<SessionActivityStatus>,
 }
 
 fn parse_pair_i32(raw: &str) -> Option<(i32, i32)> {
@@ -214,6 +219,8 @@ impl MockInputBackend {
             simulate_focus_denied_with_true_return: false,
             clipboard_text: None,
             clipboard_error: None,
+            session_idle_ms: Some(5_000),
+            pre_mutate_activity_override: None,
             uia_controls: vec![
                 MockUiaControl {
                     hwnd: 1002,
@@ -329,6 +336,18 @@ impl InputBackend for MockInputBackend {
 
     fn is_native_gated(&self) -> bool {
         false
+    }
+
+    fn session_activity_status(&self) -> SessionActivityStatus {
+        let fg = self.windows.iter().find(|w| w.is_foreground);
+        SessionActivityStatus {
+            foreground_hwnd: fg.map(|w| w.hwnd).unwrap_or(0),
+            foreground_pid: fg.map(|w| w.pid),
+            session_idle_ms: self.session_idle_ms,
+            idle_source: "mock",
+            idle_includes_injected_input: true,
+            idle_non_atomic_hint: true,
+        }
     }
 
     fn virtual_desktop_bounds(&self) -> Result<RectPx, String> {
@@ -694,8 +713,9 @@ impl InputBackend for MockInputBackend {
         selector: &UiaControlSelector,
         value: &str,
         _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaSetValueOutcome), String> {
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetValueOutcome)>, String> {
         if self.locked_desktop {
             return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
         }
@@ -754,20 +774,37 @@ impl InputBackend for MockInputBackend {
         if matching_indices.len() > 1 {
             return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
         }
-        let ctrl = &mut self.uia_controls[matching_indices[0]];
-        if is_password_like_control(&ctrl.role, &ctrl.name) {
-            return Err("refused uia_set_value on password-like control".to_string());
-        }
-        if !ctrl.is_enabled {
-            return Err("target UIA control is disabled".to_string());
-        }
-        if !ctrl.supports_value {
-            return Err("target UIA control does not support ValuePattern".to_string());
-        }
-        if ctrl.is_read_only {
-            return Err("target UIA control ValuePattern is read-only".to_string());
+        {
+            let ctrl = &self.uia_controls[matching_indices[0]];
+            if is_password_like_control(&ctrl.role, &ctrl.name) {
+                return Err("refused uia_set_value on password-like control".to_string());
+            }
+            if !ctrl.is_enabled {
+                return Err("target UIA control is disabled".to_string());
+            }
+            if !ctrl.supports_value {
+                return Err("target UIA control does not support ValuePattern".to_string());
+            }
+            if ctrl.is_read_only {
+                return Err("target UIA control ValuePattern is read-only".to_string());
+            }
         }
         pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self
+                .pre_mutate_activity_override
+                .clone()
+                .unwrap_or_else(|| self.session_activity_status());
+            if let Err(denial) = evaluate_non_interference_preflight(
+                &activity,
+                target.hwnd,
+                preflight,
+                "pre_mutation_recheck",
+            ) {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let ctrl = &mut self.uia_controls[matching_indices[0]];
         let stored = if ctrl.simulate_readback_mismatch {
             value.chars().take(value.chars().count().saturating_sub(1)).collect::<String>()
         } else {
@@ -808,7 +845,7 @@ impl InputBackend for MockInputBackend {
             }],
         };
         let matches = stored == value;
-        Ok((
+        Ok(UiaPreflightOutcome::Executed((
             VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
             win.is_foreground,
             UiaSetValueOutcome {
@@ -825,7 +862,7 @@ impl InputBackend for MockInputBackend {
                 diagnostics: diag,
                 elapsed_ms: 1,
             },
-        ))
+        )))
     }
 
     fn uia_invoke(
@@ -833,8 +870,9 @@ impl InputBackend for MockInputBackend {
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,
         _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(VerifiedTarget, bool, UiaInvokeOutcome), String> {
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaInvokeOutcome)>, String> {
         if self.locked_desktop {
             return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
         }
@@ -908,6 +946,20 @@ impl InputBackend for MockInputBackend {
         };
         let auto_id = ctrl.automation_id.clone();
         pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self
+                .pre_mutate_activity_override
+                .clone()
+                .unwrap_or_else(|| self.session_activity_status());
+            if let Err(denial) = evaluate_non_interference_preflight(
+                &activity,
+                target.hwnd,
+                preflight,
+                "pre_mutation_recheck",
+            ) {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
         self.events.push(MockEvent::UiaInvoke { hwnd: target.hwnd, automation_id: auto_id });
         let fg_hwnd = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
         let diag = UiaResolutionDiagnostics {
@@ -933,7 +985,7 @@ impl InputBackend for MockInputBackend {
                 target_pattern_supported: Some(true),
             }],
         };
-        Ok((
+        Ok(UiaPreflightOutcome::Executed((
             VerifiedTarget { hwnd: win.hwnd, pid: win.pid, title: win.title, class_name: win.class_name, bounds_px: win.bounds_px },
             win.is_foreground,
             UiaInvokeOutcome {
@@ -944,6 +996,6 @@ impl InputBackend for MockInputBackend {
                 diagnostics: diag,
                 elapsed_ms: 1,
             },
-        ))
+        )))
     }
 }

@@ -9,7 +9,10 @@ mod policy;
 mod uia;
 mod win32;
 
-use backend::{ActiveHold, HoldTracker, InputBackend, VerifiedTarget};
+use backend::{
+    evaluate_non_interference_preflight, ActiveHold, HoldTracker, InputBackend,
+    NonInterferencePreflight, UiaPreflightOutcome, VerifiedTarget, MAX_PREFLIGHT_IDLE_MS,
+};
 use policy::{
     check_blocked_shortcut, interpolate_drag_points, parse_key, resolve_desktop_point,
     resolve_drag_step_delay_ms, resolve_target_point, resolve_type_text_delay_ms,
@@ -116,6 +119,7 @@ fn handle_op(
                 "backend": backend.backend_kind(),
                 "scope": session.scope.as_str(),
                 "virtual_desktop_bounds_px": backend.virtual_desktop_bounds().ok(),
+                "foreground_and_idle": backend.session_activity_status(),
                 "native_gated": backend.is_native_gated(),
                 "native_execution_allowed": session.native_execution_allowed,
                 "native_session_valid": native_check.is_ok(),
@@ -148,7 +152,8 @@ fn handle_op(
                     "max_native_session_secs": MAX_NATIVE_SESSION_SECS,
                     "max_clipboard_bytes": MAX_CLIPBOARD_BYTES,
                     "max_batch_steps": MAX_BATCH_STEPS,
-                    "max_batch_step_delay_ms": MAX_BATCH_STEP_DELAY_MS
+                    "max_batch_step_delay_ms": MAX_BATCH_STEP_DELAY_MS,
+                    "max_preflight_idle_ms": MAX_PREFLIGHT_IDLE_MS
                 }
             }))
         }
@@ -1136,6 +1141,32 @@ fn parse_uia_selector(args: &Value) -> Result<crate::uia::UiaControlSelector, St
     Ok(selector)
 }
 
+fn parse_non_interference_preflight(args: &Value) -> Result<NonInterferencePreflight, String> {
+    let require_target_foreground = match args.get("require_target_foreground") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("'require_target_foreground' must be a boolean".to_string()),
+    };
+    let min_session_idle_ms = match args.get("min_session_idle_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let ms = v.as_u64().ok_or_else(|| {
+                "'min_session_idle_ms' must be a positive integer in 1..=600000".to_string()
+            })?;
+            if ms == 0 || ms > MAX_PREFLIGHT_IDLE_MS {
+                return Err(format!(
+                    "'min_session_idle_ms' must be within 1..={MAX_PREFLIGHT_IDLE_MS}"
+                ));
+            }
+            Some(ms)
+        }
+    };
+    Ok(NonInterferencePreflight {
+        require_target_foreground,
+        min_session_idle_ms,
+    })
+}
+
 fn handle_uia_set_value(
     backend: &mut dyn InputBackend,
     session_loader: &dyn Fn() -> LocalOperatorSession,
@@ -1153,18 +1184,59 @@ fn handle_uia_set_value(
         .ok_or_else(|| "uia_set_value requires string 'value'".to_string())?;
     let _metrics = validate_clipboard_text(value)?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
 
     let session = session_loader();
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
     session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) =
+            evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight")
+        {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_set_value",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
         let fresh_sess = session_loader();
         fresh_sess.check_authorized_for_target(&target, require_native_session)
     };
-    let (verified, was_foreground, outcome) =
-        backend.uia_set_value(&target, &selector, value, timeout_ms, &pre_mutate_recheck)?;
+    let (verified, was_foreground, outcome) = match backend.uia_set_value(
+        &target,
+        &selector,
+        value,
+        timeout_ms,
+        &preflight,
+        &pre_mutate_recheck,
+    )? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_set_value",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
 
     Ok(json!({
         "backend": backend.backend_kind(),
@@ -1172,6 +1244,8 @@ fn handle_uia_set_value(
         "scope": session.scope.as_str(),
         "hwnd": verified.hwnd,
         "pid": verified.pid,
+        "denied": false,
+        "mutated": true,
         "was_foreground": was_foreground,
         "foreground_before_hwnd": outcome.foreground_before_hwnd,
         "foreground_after_hwnd": outcome.foreground_after_hwnd,
@@ -1200,18 +1274,60 @@ fn handle_uia_invoke(
         .ok_or_else(|| "uia_invoke requires explicit 'target' object with hwnd and expected_pid".to_string())?;
     let selector = parse_uia_selector(args)?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
 
     let session = session_loader();
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
     session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) =
+            evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight")
+        {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_invoke",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "invoked": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
         let fresh_sess = session_loader();
         fresh_sess.check_authorized_for_target(&target, require_native_session)
     };
-    let (verified, was_foreground, outcome) =
-        backend.uia_invoke(&target, &selector, timeout_ms, &pre_mutate_recheck)?;
+    let (verified, was_foreground, outcome) = match backend.uia_invoke(
+        &target,
+        &selector,
+        timeout_ms,
+        &preflight,
+        &pre_mutate_recheck,
+    )? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_invoke",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "invoked": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
 
     Ok(json!({
         "backend": backend.backend_kind(),
@@ -1219,6 +1335,8 @@ fn handle_uia_invoke(
         "scope": session.scope.as_str(),
         "hwnd": verified.hwnd,
         "pid": verified.pid,
+        "denied": false,
+        "mutated": true,
         "was_foreground": was_foreground,
         "foreground_before_hwnd": outcome.foreground_before_hwnd,
         "foreground_after_hwnd": outcome.foreground_after_hwnd,
@@ -3258,5 +3376,182 @@ mod tests {
         assert!(miss.contains("dpi=per_monitor_v2"), "miss={miss}");
         assert!(miss.contains("role_matches="), "miss={miss}");
         assert!(!miss.contains("TOP_SECRET_NEVER_LOG"), "miss={miss}");
+    }
+
+    #[test]
+    fn uia_non_interference_preflight_and_wrapping_tick_idle() {
+        use crate::backend::{compute_wrapping_tick_idle_ms, SessionActivityStatus};
+
+        // 32-bit GetTickCount wraparound handling (~49.7 day wrap).
+        assert_eq!(compute_wrapping_tick_idle_ms(5_000, 3_500), 1_500);
+        assert_eq!(compute_wrapping_tick_idle_ms(100, u32::MAX - 400), 501);
+        assert_eq!(compute_wrapping_tick_idle_ms(0, u32::MAX), 1);
+
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = || desktop_consented_session();
+
+        // session_status exposes read-only foreground_and_idle and max_preflight_idle_ms bound.
+        let st = handle_op(&mut backend, &desk_sess, "session_status", &json!({})).unwrap();
+        assert_eq!(st["foreground_and_idle"]["foreground_hwnd"], 1001);
+        assert_eq!(st["foreground_and_idle"]["session_idle_ms"], 5_000);
+        assert_eq!(st["foreground_and_idle"]["idle_includes_injected_input"], true);
+        assert_eq!(st["foreground_and_idle"]["idle_non_atomic_hint"], true);
+        assert_eq!(st["bounds"]["max_preflight_idle_ms"], 600_000);
+
+        // Default behavior unchanged: background hwnd 1002 succeeds when preflight omitted.
+        let ok_bg = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "bg ok"
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_bg["denied"], false);
+        assert_eq!(ok_bg["mutated"], true);
+
+        // require_target_foreground denies background hwnd 1002 at preflight without mutating.
+        let events_before = backend.events.len();
+        let denied_fg = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "blocked",
+                "require_target_foreground": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_fg["denied"], true);
+        assert_eq!(denied_fg["mutated"], false);
+        assert_eq!(denied_fg["denial"]["reason"], "target_not_foreground");
+        assert_eq!(denied_fg["denial"]["stage"], "preflight");
+        assert_eq!(denied_fg["denial"]["foreground_hwnd"], 1001);
+        assert_eq!(backend.events.len(), events_before);
+
+        // min_session_idle_ms denies active session at preflight for uia_invoke.
+        backend.session_idle_ms = Some(400);
+        let denied_idle = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "min_session_idle_ms": 2000
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_idle["denied"], true);
+        assert_eq!(denied_idle["mutated"], false);
+        assert_eq!(denied_idle["invoked"], false);
+        assert_eq!(denied_idle["denial"]["reason"], "session_idle_below_minimum");
+        assert_eq!(denied_idle["denial"]["stage"], "preflight");
+        assert_eq!(denied_idle["denial"]["session_idle_ms"], 400);
+        assert_eq!(backend.events.len(), events_before);
+
+        // min_session_idle_ms fails closed when idle probe is unavailable.
+        backend.session_idle_ms = None;
+        let denied_unavail = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "blocked",
+                "min_session_idle_ms": 1000
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_unavail["denied"], true);
+        assert_eq!(denied_unavail["denial"]["reason"], "session_idle_unavailable");
+        assert_eq!(denied_unavail["denial"]["stage"], "preflight");
+        assert_eq!(backend.events.len(), events_before);
+
+        // Mid-flight change caught at pre_mutation_recheck before mutation occurs.
+        backend.session_idle_ms = Some(5_000);
+        let _ = handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1002, "expected_pid": 4343 }),
+        )
+        .unwrap();
+        let events_after_focus = backend.events.len();
+        backend.pre_mutate_activity_override = Some(SessionActivityStatus {
+            foreground_hwnd: 1001,
+            foreground_pid: Some(4242),
+            session_idle_ms: Some(120),
+            idle_source: "mock_get_last_input_info",
+            idle_includes_injected_input: true,
+            idle_non_atomic_hint: true,
+        });
+        let denied_mid = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "blocked midflight",
+                "require_target_foreground": true,
+                "min_session_idle_ms": 1000
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_mid["denied"], true);
+        assert_eq!(denied_mid["mutated"], false);
+        assert_eq!(denied_mid["denial"]["reason"], "target_not_foreground");
+        assert_eq!(denied_mid["denial"]["stage"], "pre_mutation_recheck");
+        assert_eq!(backend.events.len(), events_after_focus);
+        backend.pre_mutate_activity_override = None;
+
+        // With target foreground and session idle, both preflight checks pass and mutate.
+        let ok_preflight = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "require_target_foreground": true,
+                "min_session_idle_ms": 1000
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_preflight["denied"], false);
+        assert_eq!(ok_preflight["mutated"], true);
+        assert_eq!(ok_preflight["invoked"], true);
+
+        // Invalid preflight bounds rejected cleanly.
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "min_session_idle_ms": 0
+            }),
+        )
+        .is_err());
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "min_session_idle_ms": 600_001
+            }),
+        )
+        .is_err());
     }
 }
