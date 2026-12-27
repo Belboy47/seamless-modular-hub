@@ -11,6 +11,7 @@
 
 mod codec;
 mod mock;
+mod ocr;
 mod step50c;
 mod uia;
 mod win32;
@@ -70,11 +71,13 @@ fn handle_op(
         "find_element" => step50c::handle_find_element(backend, args),
         "capture_element" => step50c::handle_capture_element(backend, args, staging_dir),
         "wait_for_ui_state" => step50c::handle_wait_for_ui_state(backend, args),
+        "list_ocr_languages" => ocr::handle_list_ocr_languages(),
+        "ocr_read" => ocr::handle_ocr_read(backend, args, staging_dir),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
 
-fn parse_optional_crop_rect(args: &Value) -> Result<Option<win32::RectPx>, String> {
+pub(crate) fn parse_optional_crop_rect(args: &Value) -> Result<Option<win32::RectPx>, String> {
     let Some(val) = args.get("crop_rect_px") else {
         return Ok(None);
     };
@@ -115,7 +118,7 @@ fn parse_optional_crop_rect(args: &Value) -> Result<Option<win32::RectPx>, Strin
     Ok(Some(win32::RectPx { x, y, width, height }))
 }
 
-fn translate_crop_rect_to_target(
+pub(crate) fn translate_crop_rect_to_target(
     crop: &win32::RectPx,
     target_bounds: &win32::RectPx,
     image_w: u32,

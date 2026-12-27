@@ -455,3 +455,56 @@ Measured directly via stdio JSON-RPC on `windows-stage` (native/worker only; no 
   2. Re-run `.\scripts\start-stage-gui-input-session.ps1 -BuildProfile staging-opt` (this regenerates the staged plugin manifests exposing both STEP-50B's 4 `windows_gui_input` ops — `uia_expand_collapse`, `uia_scroll`, `uia_scroll_into_view`, `uia_set_range_value` — and STEP-50C's 3 `windows_gui_read` ops — `find_element`, `capture_element`, `wait_for_ui_state` — and starts a fresh `owner_bound` staging client).
   3. No hub restart or ACL/config change is required unless plugin ACLs are explicitly customized beyond the staged manifests.
 - **Queued (unchanged)**: OCR (STEP-51), WGC/DXGI (STEP-52), resize/image delivery improvements, remaining legacy/virtualized controls, and final GUI acceptance.
+---
+
+## STEP-51 — Local OCR and Focused Read-Path Correctness (dev/agent-comm-orchestration)
+
+### 1. Research & Own-vs-Reuse Judgment
+
+| Option | Source URL | License | Dependencies / Offline Packaging | Maintenance & Accuracy | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **Windows built-in `Windows.Media.Ocr` (WinRT)** | [OcrEngine](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine?view=winrt-28000), [OcrWord](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrword?view=winrt-28000), [IDL ref](https://github.com/tpn/winsdk-10/blob/master/Include/10.0.16299.0/winrt/windows.media.ocr.idl) | Windows OS component | Zero external models or crates when called via direct WinRT COM FFI (`runtimeobject.lib`). Keeps `cargo --locked --offline` intact. Uses installed Windows OCR language packs (`en-US`, `ja` verified on `windows-stage`, `MaxImageDimension = 10000`). | OS-maintained; solid printed UI text accuracy across installed packs; does **not** expose per-word confidence scores; no built-in preprocessing. | **Selected (own thin WinRT FFI)** |
+| **`screenpipe/uniOCR`** (`uni-ocr` v0.1.5) | [GitHub](https://github.com/screenpipe/uniOCR), [crates.io](https://crates.io/crates/uni-ocr) | MIT OR Apache-2.0 | Pulls `tokio`, `windows`, and multi-backend/cloud wrappers; breaks offline `--locked --offline` workflow. | Actively developed but bundles unneeded async runtime + cloud backends. | Rejected |
+| **`accessware/native-ocr`** | [GitHub](https://github.com/accessware/native-ocr) | MIT | Pulls `windows` crate (breaks `--locked --offline`) and omits explicit caller language listing/validation + bounded async cancellation contract. | Lightweight wrapper over native OS OCR. | Rejected |
+| **`robertknight/ocrs` + `RTen`** (`ocrs` v0.7.0) | [GitHub](https://github.com/robertknight/ocrs), [crates.io](https://crates.io/crates/ocrs/0.7.0) | MIT OR Apache-2.0 (code); CC BY-SA 4.0 (HierText models) | Requires downloading external `.rten`/ONNX model files at runtime; adds heavy ML deps. | Early preview ("Expect more errors than commercial OCR engines"); **Latin alphabet only** (cannot recognize `ja`). | Rejected |
+
+**Decision**: Implement a minimal, audited direct WinRT COM FFI module (`plugins/windows-gui-read/src/ocr.rs`) linked against `runtimeobject.lib` with IIDs and vtable slots verified directly against local Windows SDK `10.0.26100.0` (`windows.media.ocr.h`, `windows.globalization.h`, `windows.graphics.imaging.h`, `asyncinfo.h`, `MemoryBuffer.h`). Zero new crates added; `--locked --offline` remains fully intact; UIA remains primary.
+
+### 2. Focused Read-Path Correctness Fixes (`plugins/windows-gui-read/src/step50c.rs`)
+- **`capture_element` pre-capture target identity & geometry recheck**: Added `verify_capture_target_identity_and_geometry` immediately before `backend.capture_window(hwnd)` to re-verify live `hwnd`, `pid`, `class_name`, `bounds_px`, and `query_process_creation_time_100ns` (when non-mock), failing closed on reused HWND, changed PID/process identity, or shifted window bounds. Response includes `pre_capture_identity_verified: true` and an explicit `non_atomic_race_note` documenting that Win32 window inspection and capture are non-atomic.
+- **`wait_for_ui_state` honest deadline semantics**: Enforces `MIN_NEW_ATTEMPT_BUDGET_MS = 100` so a new UIA poll is skipped if remaining budget is too small to complete cleanly. Reports `elapsed_ms`, `overshoot_ms`, `skipped_due_to_insufficient_budget`, and `deadline_semantics: "best_effort_between_attempts"`. Never claims strict preemptive COM deadline cancellation and never infers element absence from an incomplete/truncated read.
+- **Regression tests**: Added `step51_capture_element_rejects_changed_bounds_and_reused_hwnd_before_capture` and `step51_wait_for_ui_state_skips_insufficient_budget_and_reports_honest_overshoot`.
+
+### 3. Local OCR Contract (`plugins/windows-gui-read/src/ocr.rs`)
+- **`list_ocr_languages`**: Returns installed local `Windows.Media.Ocr` languages (`language_tag`, `display_name`), `max_image_dimension_px`, `local_only: true`, `confidence_supported: false`.
+- **`ocr_read`**: Caller-requested only; requires explicit `target_type` in `{"window", "element", "artifact"}` (explicitly rejects `"desktop"` / implicit desktop fallback).
+  - **`window`**: Target-fenced (`hwnd` + `expected_pid`), pre-capture identity/geometry recheck, optional `crop_rect_px` validated inside target window bounds.
+  - **`element`**: Exact `selector` or snapshot `element_ref` + optional `padding_px`, fresh bounds + pre-capture identity/geometry recheck, target-only window crop.
+  - **`artifact`**: Authorized staged PNG inside `SMH_ARTIFACT_STAGING_DIR` (`staged_file`, path-traversal blocked) or bounded `image_png_base64` (<= 8 MiB), with optional `coordinate_mapping` (`origin_screen_px`, `scale_x`, `scale_y`).
+  - **Language handling**: Validates exact requested BCP-47 `language` against installed packs and returns explicit `unsupported_language` error with available tags when missing.
+  - **Bounds & physical coordinate mapping**: Enforces `max_dimension_px` (<= 4096, also clamped to engine `MaxImageDimension`), `max_chars` (default 8,000 / hard 24,000), `max_lines` (200 / 500), `max_words` (2,000 / 5,000), `timeout_ms` (200..=10,000 with `IAsyncInfo::Cancel()` on timeout). Maps every line and word rect into physical screen coordinates (`bounds_screen_px`) accounting for target/crop origin, DPI, and downscale factors (supporting negative multi-monitor origins).
+  - **Truthful metadata**: Always reports `local_only: true`, `uia_first_policy: "uia_primary_ocr_caller_requested_only"`, `confidence_supported: false`, `not_for_exact_draft_verification: true`, `complete`, `truncated`, and native `timings_ms` (`capture_or_decode_ms`, `downscale_ms`, `ocr_ms`, `total_ms`).
+
+### 4. Benchmark & Comparison (Benign Inaccessible-Text Fixture, `staging-opt`, `windows-stage`)
+Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x374` at `(150, 150)` on 125% DPI display) painting 3 canvas lines via `Graphics.DrawString`: `Invoice #4092 Café Résumé 2026`, `Status: READY 100% OK`, and `日本語テスト 確認 2026`.
+
+| Path | Samples (N) | Native OCR (med / p95) | Plugin Total (med / p95) | Process Wall (med / p95) | Peak Working Set (med / p95) | Output Bytes | Result / Accuracy Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **UIA (`inspect_window_text`)** | 1 | — | — | 129 ms | — | 1,267 B | **0 painted controls exposed** (proves OCR necessity for owner-drawn/canvas text) |
+| **Window Capture PNG (`capture_screen`)** | 1 | — | 12 ms | 33 ms | — | 6,647 B (640x260 PNG) | Full lossless pixels for vision fallback or later artifact OCR |
+| **Window Capture JPEG q80 (`capture_screen`)** | 1 | — | 14 ms | 29 ms | — | — | Compact visual snapshot for Gemini multimodal vision |
+| **OCR Full Window (`en-US`)** | 7 | 17 / 17 ms | 31 / 34 ms | 45 / 50 ms | 16.60 / 17.01 MB | 3,978 B | Read `Invoice #4092 Café Résumé 2026` at `(193,219,290x16)`; `OK` misread as `0K`; includes title-bar chrome noise |
+| **OCR Cropped Region (`en-US`, 460x65)** | 7 | 11 / 11 ms | 26 / 27 ms | 37 / 38 ms | — | 2,250 B | **35% faster OCR, 43% smaller JSON**, zero chrome noise, pixel-identical `(193,219,290x16)` screen mapping |
+| **OCR Cropped Region (`ja`, 460x75)** | 7 | 31 / 32 ms | 46 / 48 ms | 58 / 60 ms | — | 2,365 B | Read `日 本 語 テ ス ト` at `(195,362,107x27)`; WinRT `ja` adds spaces between CJK glyphs and dropped fainter trailing characters |
+| **OCR Staged Artifact (`en-US`)** | 7 | — | — | 46 / 60 ms | 14.50 / 14.51 MB | 3,041 B (full) / 1,941 B (crop) | Reuses staged PNG without re-capturing window |
+
+**Practical guidance (UIA vs. Local OCR vs. Gemini Vision fallback)**:
+- **UIA first**: Always use UIA for standard controls, exact draft verification (`verify_control_value`), selectors, and state patterns.
+- **Local OCR (`ocr_read`)**: Use on explicit caller request for painted/canvas/PDF/remote-desktop text invisible to UIA; prefer `crop_rect_px` or `element` scope to cut latency/noise. Never use OCR output for exact draft verification (`O`/`0`, `I`/`l` confusions occur in real runs; `Windows.Media.Ocr` returns no confidence score).
+- **Gemini vision fallback (`capture_screen` / `capture_element` JPEG/PNG)**: Escalate to vision when layout semantics, icons, color/visual state, low-contrast/stylized fonts, or languages without installed Windows OCR packs are needed.
+
+### 5. Validation, Reload & Queue
+- **Validation**: `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` clean (0 warnings); `cargo test --workspace --locked --offline` **149/149 passed** (including native WinRT OCR test); `debug` and `staging-opt` builds of `smh-plugin-windows-gui-read` succeeded `--locked --offline`.
+- **Manifest & launcher**: Registered `list_ocr_languages` and `ocr_read` in `plugins/windows-gui-read/plugin.json` and `scripts/start-stage-gui-input-session.ps1`.
+- **Reload**: Live staging hub/client was **not** restarted. To activate `list_ocr_languages` and `ocr_read` on `windows-stage`, Sina can stop and relaunch the local staging session via `scripts/start-stage-gui-input-session.ps1` (using `staging-opt` profile).
+- **Queued next**: STEP-52 WGC/DXGI capture path, image resize/delivery ergonomics, legacy/virtualized controls, and final GUI acceptance.

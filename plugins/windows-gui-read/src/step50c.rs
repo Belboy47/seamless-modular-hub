@@ -41,8 +41,10 @@ pub const MIN_WAIT_PER_ATTEMPT_TIMEOUT_MS: u64 = 200;
 pub const HARD_WAIT_PER_ATTEMPT_TIMEOUT_MS: u64 = 3_000;
 
 const WAIT_BLOCKING_CAVEAT: &str = "Individual Win32 UIA COM calls are synchronous and cannot be preempted mid-call; wall-clock timeout is enforced between attempts and bounded externally by the SMH plugin RPC timeout.";
+const CAPTURE_NON_ATOMIC_RACE_NOTE: &str = "Target HWND, PID, process creation time (when available), window class name, and window bounds are rechecked immediately before window-only GDI capture; Win32 has no atomic verify-and-capture syscall, so a sub-millisecond OS move/close race remains theoretically possible.";
+pub const MIN_NEW_ATTEMPT_BUDGET_MS: u64 = uia::MIN_TIMEOUT_MS;
 
-fn parse_target_hwnd_pid(args: &Value, op_name: &str) -> Result<(u64, u32), String> {
+pub(crate) fn parse_target_hwnd_pid(args: &Value, op_name: &str) -> Result<(u64, u32), String> {
     let target_obj = args.get("target").and_then(Value::as_object);
     let hwnd = args
         .get("hwnd")
@@ -592,6 +594,12 @@ pub(crate) fn handle_capture_element(
         }
     };
 
+    let pre_proc_creation = if backend.backend_kind() == "mock_synthetic" {
+        None
+    } else {
+        query_process_creation_time_100ns(expected_pid)
+    };
+
     // Fresh UIA resolution enforces PID match, non-offscreen, non-password/protected,
     // uniqueness (non-ambiguous), stale runtime_id rejection, and fresh physical bounds.
     let resolve_start = Instant::now();
@@ -607,6 +615,16 @@ pub(crate) fn handle_capture_element(
         &state_res.window.bounds_px,
         &state_res.element.bounds_px,
         padding_px,
+    )?;
+
+    // Recheck target HWND, PID, process creation time (when available), class name,
+    // and window bounds immediately before window-only GDI capture.
+    verify_capture_target_identity_and_geometry(
+        backend,
+        hwnd,
+        expected_pid,
+        pre_proc_creation,
+        &state_res.window,
     )?;
 
     // Build explicit window-only capture request (NEVER desktop fallback).
@@ -642,6 +660,11 @@ pub(crate) fn handle_capture_element(
         obj.insert("scale_factor".into(), json!(state_res.window.scale_factor));
         obj.insert("resolve_elapsed_ms".into(), json!(resolve_elapsed_ms));
         obj.insert("total_elapsed_ms".into(), json!(total_elapsed_ms));
+        obj.insert("pre_capture_identity_verified".into(), json!(true));
+        obj.insert(
+            "non_atomic_race_note".into(),
+            json!(CAPTURE_NON_ATOMIC_RACE_NOTE),
+        );
         if let Some(rr) = resolved_ref {
             obj.insert("resolved_ref".into(), rr);
         }
@@ -775,6 +798,51 @@ fn verify_live_target(
     Ok(win)
 }
 
+pub(crate) fn verify_capture_target_identity_and_geometry(
+    backend: &dyn GuiBackend,
+    hwnd: u64,
+    expected_pid: u32,
+    pre_proc_creation: Option<u64>,
+    resolved_window: &WindowInfo,
+) -> Result<WindowInfo, String> {
+    let live_win = verify_live_target(backend, hwnd, expected_pid)?;
+    if !resolved_window.class_name.is_empty() && live_win.class_name != resolved_window.class_name {
+        return Err(format!(
+            "target window hwnd {hwnd} class changed before capture (possible HWND reuse): expected '{}', actual '{}'",
+            resolved_window.class_name, live_win.class_name
+        ));
+    }
+    if live_win.bounds_px != resolved_window.bounds_px {
+        return Err(format!(
+            "target window hwnd {hwnd} bounds changed before capture: resolved [{},{},{},{}], live [{},{},{},{}]",
+            resolved_window.bounds_px.x,
+            resolved_window.bounds_px.y,
+            resolved_window.bounds_px.width,
+            resolved_window.bounds_px.height,
+            live_win.bounds_px.x,
+            live_win.bounds_px.y,
+            live_win.bounds_px.width,
+            live_win.bounds_px.height
+        ));
+    }
+    if let Some(t0) = pre_proc_creation {
+        match query_process_creation_time_100ns(expected_pid) {
+            Some(t1) if t1 == t0 => {}
+            Some(t1) => {
+                return Err(format!(
+                    "target pid {expected_pid} creation time changed before capture (possible PID reuse): expected {t0}, actual {t1}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "target pid {expected_pid} creation time unavailable before capture (process may have exited)"
+                ));
+            }
+        }
+    }
+    Ok(live_win)
+}
+
 fn selector_matches_node_exact(node: &UiTextNode, sel: &UiaControlSelector) -> bool {
     if !node.role.eq_ignore_ascii_case(&sel.role) {
         return false;
@@ -816,11 +884,13 @@ fn build_wait_response(
     attempts: usize,
     elapsed_ms: u64,
     timeout_ms: u64,
+    skipped_due_to_insufficient_budget: bool,
     window: Option<WindowInfo>,
     observed_state: Option<Value>,
     reason: Option<String>,
     resolved_ref: Option<Value>,
 ) -> Value {
+    let overshoot_ms = elapsed_ms.saturating_sub(timeout_ms);
     let mut out = json!({
         "backend": backend_kind,
         "coordinate_space": "physical_pixels",
@@ -830,6 +900,9 @@ fn build_wait_response(
         "attempts": attempts,
         "elapsed_ms": elapsed_ms,
         "timeout_ms": timeout_ms,
+        "overshoot_ms": overshoot_ms,
+        "skipped_due_to_insufficient_budget": skipped_due_to_insufficient_budget,
+        "deadline_semantics": "best_effort_between_attempts",
         "blocking_caveat": WAIT_BLOCKING_CAVEAT,
     });
     if let Some(obj) = out.as_object_mut() {
@@ -919,11 +992,16 @@ pub(crate) fn handle_wait_for_ui_state(
     let mut last_incomplete = false;
     let mut last_read_error: Option<String> = None;
     let mut saw_clean_non_match = false;
+    let mut skipped_due_to_insufficient_budget = false;
 
     while attempts < max_attempts {
         let now = Instant::now();
-        if attempts > 0 && now >= deadline {
-            break;
+        if attempts > 0 {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            if rem_ms < MIN_NEW_ATTEMPT_BUDGET_MS {
+                skipped_due_to_insufficient_budget = true;
+                break;
+            }
         }
         attempts += 1;
 
@@ -938,6 +1016,7 @@ pub(crate) fn handle_wait_for_ui_state(
                     attempts,
                     start.elapsed().as_millis() as u64,
                     timeout_ms,
+                    skipped_due_to_insufficient_budget,
                     last_window,
                     last_observed,
                     Some(reason),
@@ -1009,6 +1088,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                     attempts,
                                     start.elapsed().as_millis() as u64,
                                     timeout_ms,
+                                    skipped_due_to_insufficient_budget,
                                     last_window,
                                     last_observed,
                                     None,
@@ -1030,6 +1110,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                 attempts,
                                 start.elapsed().as_millis() as u64,
                                 timeout_ms,
+                                skipped_due_to_insufficient_budget,
                                 last_window,
                                 last_observed,
                                 Some(err),
@@ -1071,6 +1152,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                 attempts,
                                 start.elapsed().as_millis() as u64,
                                 timeout_ms,
+                                skipped_due_to_insufficient_budget,
                                 last_window,
                                 last_observed,
                                 None,
@@ -1094,6 +1176,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                 attempts,
                                 start.elapsed().as_millis() as u64,
                                 timeout_ms,
+                                skipped_due_to_insufficient_budget,
                                 last_window,
                                 last_observed,
                                 Some(err),
@@ -1154,6 +1237,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                 attempts,
                                 start.elapsed().as_millis() as u64,
                                 timeout_ms,
+                                skipped_due_to_insufficient_budget,
                                 last_window,
                                 last_observed,
                                 None,
@@ -1174,6 +1258,7 @@ pub(crate) fn handle_wait_for_ui_state(
                                 attempts,
                                 start.elapsed().as_millis() as u64,
                                 timeout_ms,
+                                skipped_due_to_insufficient_budget,
                                 last_window,
                                 last_observed,
                                 Some(err),
@@ -1189,11 +1274,13 @@ pub(crate) fn handle_wait_for_ui_state(
             break;
         }
         let now_after = Instant::now();
-        if now_after >= deadline {
+        let rem_after_ms = deadline.saturating_duration_since(now_after).as_millis() as u64;
+        if rem_after_ms < MIN_NEW_ATTEMPT_BUDGET_MS {
+            skipped_due_to_insufficient_budget = true;
             break;
         }
-        let sleep_ms =
-            interval_ms.min(deadline.saturating_duration_since(now_after).as_millis() as u64);
+        let max_sleep = rem_after_ms.saturating_sub(MIN_NEW_ATTEMPT_BUDGET_MS);
+        let sleep_ms = interval_ms.min(max_sleep);
         if sleep_ms > 0 {
             thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -1225,6 +1312,7 @@ pub(crate) fn handle_wait_for_ui_state(
         attempts,
         start.elapsed().as_millis() as u64,
         timeout_ms,
+        skipped_due_to_insufficient_budget,
         last_window,
         last_observed,
         reason,
@@ -1255,6 +1343,9 @@ mod tests {
         lose_window_after: Option<usize>,
         list_calls: AtomicUsize,
         fail_state_with: Mutex<Option<String>>,
+        mutate_bounds_after_list: Option<usize>,
+        mutate_class_after_list: Option<usize>,
+        inspect_delay_ms: u64,
     }
 
     impl ScriptedStep50cBackend {
@@ -1347,6 +1438,9 @@ mod tests {
                 lose_window_after: None,
                 list_calls: AtomicUsize::new(0),
                 fail_state_with: Mutex::new(None),
+                mutate_bounds_after_list: None,
+                mutate_class_after_list: None,
+                inspect_delay_ms: 0,
             }
         }
     }
@@ -1367,7 +1461,18 @@ mod tests {
                     return Ok(vec![]);
                 }
             }
-            Ok(self.windows.lock().unwrap().clone())
+            let mut wins = self.windows.lock().unwrap().clone();
+            if let Some(after) = self.mutate_bounds_after_list {
+                if n > after {
+                    for w in &mut wins { w.bounds_px.x += 50; }
+                }
+            }
+            if let Some(after) = self.mutate_class_after_list {
+                if n > after {
+                    for w in &mut wins { w.class_name = "ReusedHwndClass".into(); }
+                }
+            }
+            Ok(wins)
         }
 
         fn capture_display(&self, _display_id: &str) -> Result<CapturedFrame, String> {
@@ -1539,6 +1644,9 @@ mod tests {
                 .find(|w| w.hwnd == hwnd)
                 .cloned()
                 .ok_or_else(|| format!("window hwnd {hwnd} not found"))?;
+            if self.inspect_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.inspect_delay_ms));
+            }
             let call_n = self.inspect_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let matches: Vec<UiTextNode> = self
                 .nodes
@@ -1604,6 +1712,10 @@ mod tests {
     }
     #[test]
     fn find_element_unique_ambiguous_not_found_incomplete_and_ref_roundtrip() {
+        let _env_guard = crate::tests::SNAPSHOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snap_dir = std::env::temp_dir().join(format!("smh-step50c-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        std::env::set_var("SMH_UIA_SNAPSHOT_DIR", &snap_dir);
         let backend = ScriptedStep50cBackend::new();
 
         // Unique with include_ref + root scope + use_cache
@@ -1712,6 +1824,8 @@ mod tests {
             None,
         )
         .is_err());
+        std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
+        let _ = std::fs::remove_dir_all(&snap_dir);
     }
 
     #[test]
@@ -1949,5 +2063,96 @@ mod tests {
             None,
         )
         .is_err());
+    }
+    #[test]
+    fn step51_capture_element_rejects_changed_bounds_and_reused_hwnd_before_capture() {
+        let tmp_dir = std::env::temp_dir().join(format!("smh-step51-recheck-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. Window bounds shifted between resolve and pre-capture recheck
+        let mut shifted = ScriptedStep50cBackend::new();
+        shifted.mutate_bounds_after_list = Some(0);
+        let err = handle_op(
+            &shifted,
+            "capture_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" }
+            }),
+            Some(&tmp_dir),
+        )
+        .expect_err("changed window bounds before capture must fail closed");
+        assert!(err.contains("bounds changed before capture"), "unexpected err: {err}");
+
+        // 2. Window class changed (reused HWND) between resolve and pre-capture recheck
+        let mut reused = ScriptedStep50cBackend::new();
+        reused.mutate_class_after_list = Some(0);
+        let err2 = handle_op(
+            &reused,
+            "capture_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" }
+            }),
+            Some(&tmp_dir),
+        )
+        .expect_err("reused HWND class change before capture must fail closed");
+        assert!(err2.contains("class changed before capture"), "unexpected err: {err2}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn step51_wait_for_ui_state_skips_insufficient_budget_and_reports_honest_overshoot() {
+        // Attempt 1 takes 140ms against a 180ms timeout -> remaining ~40ms < 100ms MIN_NEW_ATTEMPT_BUDGET_MS
+        // -> must skip attempt 2 instead of starting a new COM call past deadline.
+        let mut budget_backend = ScriptedStep50cBackend::new();
+        budget_backend.control_enabled_after = 99;
+        budget_backend.inspect_delay_ms = 140;
+        let res = handle_op(
+            &budget_backend,
+            "wait_for_ui_state",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "predicate": "control_enabled",
+                "selector": { "role": "Button", "name": "Submit" },
+                "timeout_ms": 180,
+                "interval_ms": 50,
+                "max_attempts": 5
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["status"], "timeout");
+        assert_eq!(res["attempts"], 1);
+        assert_eq!(res["skipped_due_to_insufficient_budget"], true);
+        assert_eq!(res["deadline_semantics"], "best_effort_between_attempts");
+
+        // Attempt 1 itself exceeds 100ms timeout (takes 150ms) -> reports truthful overshoot_ms > 0
+        let mut over_backend = ScriptedStep50cBackend::new();
+        over_backend.control_enabled_after = 99;
+        over_backend.inspect_delay_ms = 150;
+        let res2 = handle_op(
+            &over_backend,
+            "wait_for_ui_state",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "predicate": "control_enabled",
+                "selector": { "role": "Button", "name": "Submit" },
+                "timeout_ms": 100,
+                "interval_ms": 50,
+                "max_attempts": 5
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res2["status"], "timeout");
+        assert_eq!(res2["attempts"], 1);
+        assert_eq!(res2["skipped_due_to_insufficient_budget"], true);
+        assert!(res2["overshoot_ms"].as_u64().unwrap() >= 30);
     }
 }
