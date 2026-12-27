@@ -7,7 +7,7 @@ use crate::backend::{
     SessionActivityStatus, UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{is_password_like_control, truncate_diag_label, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueOutcome, UiaToggleOutcome, MAX_DIAGNOSTIC_CANDIDATES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
+use crate::uia::{build_value_observation, is_password_like_control, role_matches_observe_filter, truncate_diag_label, value_observation_error, window_observation_error, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaObservedNode, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation, MAX_DIAGNOSTIC_CANDIDATES, MAX_OBSERVE_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -80,6 +80,8 @@ pub struct MockInputBackend {
     pub uia_controls: Vec<MockUiaControl>,
     pub session_idle_ms: Option<u64>,
     pub pre_mutate_activity_override: Option<SessionActivityStatus>,
+    pub simulate_value_observe_mode: Option<&'static str>,
+    pub simulate_window_observe_mode: Option<&'static str>,
 }
 
 fn parse_pair_i32(raw: &str) -> Option<(i32, i32)> {
@@ -229,6 +231,8 @@ impl MockInputBackend {
             clipboard_error: None,
             session_idle_ms: Some(5_000),
             pre_mutate_activity_override: None,
+            simulate_value_observe_mode: None,
+            simulate_window_observe_mode: None,
             uia_controls: vec![
                 MockUiaControl {
                     hwnd: 1002,
@@ -1391,5 +1395,165 @@ impl InputBackend for MockInputBackend {
             diagnostics: diag,
             elapsed_ms: 1,
         })))
+    }
+
+    fn observe_uia_control_value_fresh(
+        &self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        expected_value: &str,
+        _opts: &UiaSetValueObserveOpts,
+    ) -> UiaValueObservation {
+        if !self.windows.iter().any(|w| w.hwnd == target.hwnd && w.pid == target.expected_pid) { let e = "mock target window/pid mismatch".to_string();
+            return value_observation_error("error", expected_value, 1, e);
+        }
+        if let Some(sim) = self.simulate_value_observe_mode {
+            return match sim {
+                "timeout" => value_observation_error("timeout", expected_value, 1, "mock fresh value observation timed out".to_string()),
+                "error" => value_observation_error("error", expected_value, 1, "mock fresh value observation error".to_string()),
+                "mismatch" => build_value_observation("value_pattern", Some("stale-different-value"), false, None, None, expected_value, 1),
+                "truncated" => build_value_observation(
+                    "value_pattern",
+                    None,
+                    true,
+                    Some(format!("value exceeded {} UTF-8 byte cap", MAX_OBSERVE_VALUE_UTF8_BYTES)),
+                    Some(MAX_OBSERVE_VALUE_UTF8_BYTES),
+                    expected_value,
+                    1,
+                ),
+                _ => value_observation_error("error", expected_value, 1, format!("unknown mock observe mode: {sim}")),
+            };
+        }
+        let matches: Vec<&MockUiaControl> = self
+            .uia_controls
+            .iter()
+            .filter(|c| {
+                c.hwnd == target.hwnd
+                    && !c.is_offscreen
+                    && !c.is_password
+                    && c.role.eq_ignore_ascii_case(&selector.role)
+                    && selector.name.as_deref().map(|n| c.name == n).unwrap_or(true)
+                    && selector.automation_id.as_deref().map(|a| c.automation_id == a).unwrap_or(true)
+            })
+            .collect();
+        if matches.len() != 1 {
+            return value_observation_error(
+                "error",
+                expected_value,
+                1,
+                format!("fresh value observation expected 1 matching control, found {}", matches.len()),
+            );
+        }
+        let ctrl = matches[0];
+        if is_password_like_control(&ctrl.role, &ctrl.name) {
+            return value_observation_error("error", expected_value, 1, "refused value observation on password-like control".to_string());
+        }
+        if ctrl.value.len() > MAX_OBSERVE_VALUE_UTF8_BYTES {
+            return build_value_observation(
+                "value_pattern",
+                None,
+                true,
+                Some(format!("value exceeded {} UTF-8 byte cap", MAX_OBSERVE_VALUE_UTF8_BYTES)),
+                Some(MAX_OBSERVE_VALUE_UTF8_BYTES),
+                expected_value,
+                1,
+            );
+        }
+        build_value_observation("value_pattern", Some(&ctrl.value), false, None, None, expected_value, 1)
+    }
+
+    fn observe_uia_window_summary_fresh(
+        &self,
+        target: &TargetWindowSpec,
+        opts: &UiaInvokeObserveOpts,
+    ) -> UiaWindowObservation {
+        let filtered = opts.has_filters();
+        if !self.windows.iter().any(|w| w.hwnd == target.hwnd && w.pid == target.expected_pid) { let e = "mock target window/pid mismatch".to_string();
+            return window_observation_error("error", filtered, 1, e);
+        }
+        if let Some(sim) = self.simulate_window_observe_mode {
+            return match sim {
+                "timeout" => window_observation_error("timeout", filtered, 1, "mock fresh window observation timed out".to_string()),
+                "error" => window_observation_error("error", filtered, 1, "mock fresh window observation error".to_string()),
+                "partial" => UiaWindowObservation {
+                    mode: "window_summary",
+                    fresh_uia_session: true,
+                    status: "partial",
+                    filtered,
+                    complete: false,
+                    truncated_by_nodes: false,
+                    truncated_by_chars: false,
+                    timed_out: true,
+                    visited_nodes: 1,
+                    emitted_nodes: 1,
+                    omitted_password_nodes: 0,
+                    elapsed_ms: 1,
+                    nodes: vec![UiaObservedNode {
+                        role: "Button".to_string(),
+                        name: Some("Send".to_string()),
+                        value_preview: None,
+                        is_enabled: true,
+                    }],
+                    error: None,
+                },
+                _ => window_observation_error("error", filtered, 1, format!("unknown mock observe mode: {sim}")),
+            };
+        }
+        let name_needle = opts.name_contains.as_deref().map(|v| v.to_lowercase());
+        let mut nodes = Vec::new();
+        let mut visited_nodes = 0usize;
+        let mut omitted_password_nodes = 0usize;
+        let mut used_chars = 0usize;
+        let mut truncated_by_nodes = false;
+        let mut truncated_by_chars = false;
+        for c in self.uia_controls.iter().filter(|c| c.hwnd == target.hwnd) {
+            visited_nodes += 1;
+            if c.is_offscreen { continue; }
+            if c.is_password || is_password_like_control(&c.role, &c.name) {
+                omitted_password_nodes += 1;
+                continue;
+            }
+            if !role_matches_observe_filter(&c.role, opts) { continue; }
+            if let Some(ref needle) = name_needle {
+                if !c.name.to_lowercase().contains(needle) { continue; }
+            }
+            if nodes.len() >= opts.max_nodes {
+                truncated_by_nodes = true;
+                break;
+            }
+            let name_opt = if c.name.trim().is_empty() { None } else { Some(truncate_diag_label(c.name.trim(), 160)) };
+            let val_opt = if c.value.trim().is_empty() { None } else { Some(truncate_diag_label(c.value.trim(), 160)) };
+            if name_opt.is_none() && val_opt.is_none() { continue; }
+            let add_chars = name_opt.as_deref().map(|v| v.chars().count()).unwrap_or(0)
+                + val_opt.as_deref().map(|v| v.chars().count()).unwrap_or(0);
+            if used_chars + add_chars > opts.max_chars && !nodes.is_empty() {
+                truncated_by_chars = true;
+                break;
+            }
+            used_chars += add_chars;
+            nodes.push(UiaObservedNode {
+                role: c.role.clone(),
+                name: name_opt,
+                value_preview: val_opt,
+                is_enabled: c.is_enabled,
+            });
+        }
+        let complete = !truncated_by_nodes && !truncated_by_chars;
+        UiaWindowObservation {
+            mode: "window_summary",
+            fresh_uia_session: true,
+            status: if complete { "ok" } else { "partial" },
+            filtered,
+            complete,
+            truncated_by_nodes,
+            truncated_by_chars,
+            timed_out: false,
+            visited_nodes,
+            emitted_nodes: nodes.len(),
+            omitted_password_nodes,
+            elapsed_ms: 1,
+            nodes,
+            error: None,
+        }
     }
 }

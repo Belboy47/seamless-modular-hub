@@ -1202,6 +1202,108 @@ fn parse_non_interference_preflight(args: &Value) -> Result<NonInterferencePrefl
     }
 }
 
+fn parse_set_value_observe(args: &Value) -> Result<Option<uia::UiaSetValueObserveOpts>, String> {
+    let Some(raw) = args.get("observe") else { return Ok(None); };
+    if raw.is_null() { return Ok(None); }
+    let obj = raw.as_object().ok_or_else(|| "observe must be an object".to_string())?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "mode" | "timeout_ms") {
+            return Err(format!("unsupported uia_set_value observe field: {k}"));
+        }
+    }
+    match obj.get("mode").and_then(|v| v.as_str()) {
+        Some("verify_value") => {}
+        _ => return Err("uia_set_value observe.mode must be 'verify_value'".to_string()),
+    }
+    let timeout_ms = match obj.get("timeout_ms") {
+        None | Some(Value::Null) => uia::DEFAULT_OBSERVE_TIMEOUT_MS,
+        Some(v) => {
+            let ms = v.as_u64().ok_or_else(|| "observe.timeout_ms must be a positive integer".to_string())?;
+            if !(uia::MIN_OBSERVE_TIMEOUT_MS..=uia::HARD_OBSERVE_TIMEOUT_MS).contains(&ms) {
+                return Err(format!("observe.timeout_ms must be between {} and {}", uia::MIN_OBSERVE_TIMEOUT_MS, uia::HARD_OBSERVE_TIMEOUT_MS));
+            }
+            ms
+        }
+    };
+    Ok(Some(uia::UiaSetValueObserveOpts { timeout_ms }))
+}
+
+fn parse_invoke_observe(args: &Value) -> Result<Option<uia::UiaInvokeObserveOpts>, String> {
+    let Some(raw) = args.get("observe") else { return Ok(None); };
+    if raw.is_null() { return Ok(None); }
+    let obj = raw.as_object().ok_or_else(|| "observe must be an object".to_string())?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "mode" | "max_nodes" | "max_chars" | "interactive_only" | "roles" | "name_contains" | "timeout_ms") {
+            return Err(format!("unsupported uia_invoke observe field: {k}"));
+        }
+    }
+    match obj.get("mode").and_then(|v| v.as_str()) {
+        Some("window_summary") => {}
+        _ => return Err("uia_invoke observe.mode must be 'window_summary'".to_string()),
+    }
+    let max_nodes = match obj.get("max_nodes") {
+        None | Some(Value::Null) => uia::DEFAULT_OBSERVE_MAX_NODES,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| "observe.max_nodes must be a positive integer".to_string())? as usize;
+            if n == 0 || n > uia::HARD_OBSERVE_MAX_NODES {
+                return Err(format!("observe.max_nodes must be between 1 and {}", uia::HARD_OBSERVE_MAX_NODES));
+            }
+            n
+        }
+    };
+    let max_chars = match obj.get("max_chars") {
+        None | Some(Value::Null) => uia::DEFAULT_OBSERVE_MAX_CHARS,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| "observe.max_chars must be a positive integer".to_string())? as usize;
+            if !(100..=uia::HARD_OBSERVE_MAX_CHARS).contains(&n) {
+                return Err(format!("observe.max_chars must be between 100 and {}", uia::HARD_OBSERVE_MAX_CHARS));
+            }
+            n
+        }
+    };
+    let interactive_only = match obj.get("interactive_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("observe.interactive_only must be a boolean".to_string()),
+    };
+    let roles = match obj.get("roles") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() || arr.len() > 16 {
+                return Err("observe.roles must be a non-empty array with at most 16 entries".to_string());
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let r = item.as_str().map(str::trim).filter(|v| !v.is_empty())
+                    .ok_or_else(|| "observe.roles entries must be non-empty strings".to_string())?;
+                out.push(r.to_string());
+            }
+            out
+        }
+        Some(_) => return Err("observe.roles must be an array of non-empty strings".to_string()),
+    };
+    let name_contains = match obj.get("name_contains") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { return Err("observe.name_contains must be a non-empty string".to_string()); }
+            Some(t.to_string())
+        }
+        Some(_) => return Err("observe.name_contains must be a non-empty string".to_string()),
+    };
+    let timeout_ms = match obj.get("timeout_ms") {
+        None | Some(Value::Null) => uia::DEFAULT_OBSERVE_TIMEOUT_MS,
+        Some(v) => {
+            let ms = v.as_u64().ok_or_else(|| "observe.timeout_ms must be a positive integer".to_string())?;
+            if !(uia::MIN_OBSERVE_TIMEOUT_MS..=uia::HARD_OBSERVE_TIMEOUT_MS).contains(&ms) {
+                return Err(format!("observe.timeout_ms must be between {} and {}", uia::MIN_OBSERVE_TIMEOUT_MS, uia::HARD_OBSERVE_TIMEOUT_MS));
+            }
+            ms
+        }
+    };
+    Ok(Some(uia::UiaInvokeObserveOpts { max_nodes, max_chars, interactive_only, roles, name_contains, timeout_ms }))
+}
+
 fn handle_uia_set_value(
     backend: &mut dyn InputBackend,
     session_loader: &dyn Fn() -> LocalOperatorSession,
@@ -1220,6 +1322,7 @@ fn handle_uia_set_value(
     let _metrics = validate_clipboard_text(value)?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
     let preflight = parse_non_interference_preflight(args)?;
+    let observe_opts = parse_set_value_observe(args)?;
 
     let session = session_loader();
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
@@ -1273,7 +1376,18 @@ fn handle_uia_set_value(
         UiaPreflightOutcome::Executed(res) => res,
     };
 
-    Ok(json!({
+    let observation = observe_opts.map(|obs_opts| {
+        if let Err(err) = check_deadline(started) {
+            uia::value_observation_error("timeout", value, 0, format!("plugin deadline exceeded before post-action observation: {err}"))
+        } else {
+            backend.observe_uia_control_value_fresh(&target, &selector, value, &obs_opts)
+        }
+    });
+    let independent_verification_required = match &observation {
+        Some(obs) => !obs.exact_match,
+        None => outcome.independent_verification_required,
+    };
+    let mut payload = json!({
         "backend": backend.backend_kind(),
         "op": "uia_set_value",
         "scope": session.scope.as_str(),
@@ -1291,10 +1405,17 @@ fn handle_uia_set_value(
         "verified_value_matches": outcome.verified_value_matches,
         "immediate_readback_matches": outcome.immediate_readback_matches,
         "readback_scope": outcome.readback_scope,
-        "independent_verification_required": outcome.independent_verification_required,
+        "independent_verification_required": independent_verification_required,
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
-    }))
+    });
+    if let Some(obs) = observation {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("observation".to_string(), serde_json::to_value(obs).unwrap_or(Value::Null));
+            map.insert("total_elapsed_ms".to_string(), json!(started.elapsed().as_millis() as u64));
+        }
+    }
+    Ok(payload)
 }
 
 fn handle_uia_invoke(
@@ -1310,6 +1431,7 @@ fn handle_uia_invoke(
     let selector = parse_uia_selector(args)?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
     let preflight = parse_non_interference_preflight(args)?;
+    let observe_opts = parse_invoke_observe(args)?;
 
     let session = session_loader();
     let require_native_session = !backend.is_mock() || session.native_execution_allowed;
@@ -1364,7 +1486,14 @@ fn handle_uia_invoke(
         UiaPreflightOutcome::Executed(res) => res,
     };
 
-    Ok(json!({
+    let observation = observe_opts.map(|obs_opts| {
+        if let Err(err) = check_deadline(started) {
+            uia::window_observation_error("timeout", obs_opts.has_filters(), 0, format!("plugin deadline exceeded before post-action observation: {err}"))
+        } else {
+            backend.observe_uia_window_summary_fresh(&target, &obs_opts)
+        }
+    });
+    let mut payload = json!({
         "backend": backend.backend_kind(),
         "op": "uia_invoke",
         "scope": session.scope.as_str(),
@@ -1380,7 +1509,14 @@ fn handle_uia_invoke(
         "invoked": true,
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
-    }))
+    });
+    if let Some(obs) = observation {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("observation".to_string(), serde_json::to_value(obs).unwrap_or(Value::Null));
+            map.insert("total_elapsed_ms".to_string(), json!(started.elapsed().as_millis() as u64));
+        }
+    }
+    Ok(payload)
 }
 
 fn handle_uia_toggle(
@@ -4050,6 +4186,208 @@ mod tests {
         assert_eq!(denied_idle["selected"], false);
         assert_eq!(denied_idle["denial"]["reason"], "session_idle_below_minimum");
         assert_eq!(backend.events.len(), events_before);
+    }
+
+    #[test]
+    fn uia_action_with_opt_in_fresh_observation_and_failure_isolation() {
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = consented_desktop_session;
+
+        // 1. uia_set_value + observe: verify_value (exact match)
+        let ok = handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "Hello STEP-49A
+Line 2",
+                "observe": { "mode": "verify_value", "timeout_ms": 1200 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["mutated"], true);
+        assert_eq!(ok["independent_verification_required"], false);
+        assert_eq!(ok["observation"]["mode"], "verify_value");
+        assert_eq!(ok["observation"]["fresh_uia_session"], true);
+        assert_eq!(ok["observation"]["status"], "ok");
+        assert_eq!(ok["observation"]["exact_match"], true);
+        assert_eq!(ok["observation"]["normalized_lf_match"], true);
+        assert_eq!(ok["observation"]["actual_sha256"], ok["observation"]["expected_sha256"]);
+
+        // 2. uia_set_value + observe mismatch: mutation preserved, independent verification stays required
+        backend.simulate_value_observe_mode = Some("mismatch");
+        let mm = handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "Draft mismatch check",
+                "observe": { "mode": "verify_value" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(mm["mutated"], true);
+        assert_eq!(mm["independent_verification_required"], true);
+        assert_eq!(mm["observation"]["status"], "mismatch");
+        assert_eq!(mm["observation"]["exact_match"], false);
+
+        // 3. uia_set_value + observe timeout: mutation preserved, no retry, honest timeout status
+        let ev_before = backend.events.len();
+        backend.simulate_value_observe_mode = Some("timeout");
+        let to = handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "Draft timeout check",
+                "observe": { "mode": "verify_value" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(to["mutated"], true);
+        assert_eq!(to["independent_verification_required"], true);
+        assert_eq!(to["observation"]["status"], "timeout");
+        assert_eq!(backend.events.len(), ev_before + 1);
+
+        // 4. uia_set_value + observe truncated: never matches, reports lower bound
+        backend.simulate_value_observe_mode = Some("truncated");
+        let tr = handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "Draft trunc check",
+                "observe": { "mode": "verify_value" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(tr["mutated"], true);
+        assert_eq!(tr["independent_verification_required"], true);
+        assert_eq!(tr["observation"]["truncated"], true);
+        assert_eq!(tr["observation"]["exact_match"], false);
+        assert!(tr["observation"]["actual_utf8_bytes"].is_null());
+        assert_eq!(tr["observation"]["actual_utf8_bytes_lower_bound"], 32768);
+        backend.simulate_value_observe_mode = None;
+
+        // 5. Preflight denial skips both mutation and observation
+        let desk_sess = consented_desktop_session;
+        let denied = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "blocked",
+                "preflight": { "require_target_foreground": true },
+                "observe": { "mode": "verify_value" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied["denied"], true);
+        assert_eq!(denied["mutated"], false);
+        assert!(denied.get("observation").is_none());
+
+        // 6. uia_invoke + observe: window_summary (filtered, truthful completeness)
+        let inv = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "observe": {
+                    "mode": "window_summary",
+                    "interactive_only": true,
+                    "roles": ["Button", "Edit"],
+                    "max_nodes": 10,
+                    "max_chars": 1000
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(inv["invoked"], true);
+        assert_eq!(inv["observation"]["mode"], "window_summary");
+        assert_eq!(inv["observation"]["fresh_uia_session"], true);
+        assert_eq!(inv["observation"]["status"], "ok");
+        assert_eq!(inv["observation"]["filtered"], true);
+        assert_eq!(inv["observation"]["complete"], true);
+        assert!(inv["observation"]["omitted_password_nodes"].as_u64().unwrap() >= 1);
+
+        // 7. uia_invoke + observe partial & timeout preserve invoked=true
+        backend.simulate_window_observe_mode = Some("partial");
+        let inv_partial = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "observe": { "mode": "window_summary" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(inv_partial["invoked"], true);
+        assert_eq!(inv_partial["observation"]["status"], "partial");
+        assert_eq!(inv_partial["observation"]["complete"], false);
+        assert_eq!(inv_partial["observation"]["timed_out"], true);
+
+        backend.simulate_window_observe_mode = Some("timeout");
+        let inv_to = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "observe": { "mode": "window_summary" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(inv_to["invoked"], true);
+        assert_eq!(inv_to["observation"]["status"], "timeout");
+        assert_eq!(inv_to["observation"]["complete"], false);
+        backend.simulate_window_observe_mode = None;
+
+        // 8. Reject invalid observe options (including auto_send)
+        for bad in [
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "observe": { "mode": "verify_value", "auto_send": true }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "observe": { "mode": "window_summary" }
+            }),
+        ] {
+            assert!(handle_op(&mut backend, &sess, "uia_set_value", &bad).is_err());
+        }
+        for bad in [
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "observe": { "mode": "window_summary", "roles": [] }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+                "observe": { "mode": "verify_value" }
+            }),
+        ] {
+            assert!(handle_op(&mut backend, &sess, "uia_invoke", &bad).is_err());
+        }
     }
 
 }

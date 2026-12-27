@@ -162,3 +162,36 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 - To activate the new hub/client/plugin instrumentation and/or `staging-opt` binaries:
   1. Build optimized binaries: `cargo build --profile staging-opt --locked --offline -p smh-server -p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input -p smh-plugin-terminal` (or omit `--profile staging-opt` for `debug`).
   2. Restart the local staging hub (`smh-server`) and relaunch the staging client session with `-Profile staging-opt` (or `-Profile debug`): `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt`.
+
+## STEP-49A: Opt-In Action + Fresh Observation and Scoped UIA Inspection
+
+### Research and Own-vs-Reuse Judgment
+- **References reviewed**:
+  - `vercel-labs/agent-browser` (`https://github.com/vercel-labs/agent-browser`, commands reference `https://github.com/vercel-labs/agent-browser/blob/main/skill-data/core/references/commands.md`): `--observe` attaches post-action `data.observation` directly to an action reply; `snapshot -i` filters to interactive elements; `-s` scopes to a subtree; `@eN` refs and `--delta` diffs remain queued for `STEP-49B` and `STEP-49C`.
+  - Microsoft `WinAppCli` (`https://github.com/microsoft/winappCli/blob/main/docs/ui-automation.md`, `https://github.com/microsoft/winappCli/blob/main/docs/guides/winui-performance.md`): `winapp ui inspect --app <name> --interactive` for typed/interactive UIA discovery and fail-closed selector scoping (`element_not_found` rather than silent fallback).
+  - Microsoft Learn UIA element discovery (`https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-howto-find-ui-elements`).
+- **Own vs. reuse**: Neither `agent-browser` (browser/CDP-only) nor `winappCli` (standalone C#/WinUI CLI) runs as a passive, target-fenced, consent-gated, `--locked --offline` SMH Rust plugin across arbitrary Win32/Electron/WinUI windows. SMH adopts their API/UX patterns directly in Rust and reuses `sha2` (already in `Cargo.lock`) for exact independent value verification.
+
+### Implemented Capabilities
+1. **Scoped/filterable read-only UIA inspection (`windows_gui_read` `inspect_window_text`)**:
+   - Opt-in filters: `interactive_only`, `roles` (non-empty array, max 16), `name_contains`, `automation_id`, and `root_selector` (`{ role, name?, automation_id? }`, unique match required, fail-closed on 0 or >1 matches).
+   - Fast-path `ControlType` filtering skips Name/Value/Rect/Pattern COM calls for non-matching nodes; `AutomationId` is queried only when `automation_id` is requested (zero default overhead).
+   - Truthful stats: `filtered`, `complete`, and optional `scoped_root`.
+2. **Bounded opt-in action + fresh observation (`windows_gui_input`)**:
+   - `uia_set_value` accepts optional `observe: { mode: "verify_value", timeout_ms? }` (100?3000 ms, default 1500 ms). After mutation completes and releases its COM session, a fresh `IUIAutomation` + `ElementFromHandle` session reads the full control value (up to 32 KiB UTF-8, strict UTF-16 decode, password/offscreen fail-closed, no truncation-as-match) and compares SHA-256 + `exact_match` / `normalized_lf_match`. Never auto-sends; `independent_verification_required` drops to `false` only when `observation.exact_match == true`.
+   - `uia_invoke` accepts optional `observe: { mode: "window_summary", max_nodes?, max_chars?, interactive_only?, roles?, name_contains?, timeout_ms? }`. After invoke completes and releases its COM session, a fresh read-only traversal returns bounded nodes with password redaction and truthful `status` (`ok`/`partial`/`timeout`/`error`) and `complete`.
+   - Safety invariants preserved: target identity, consent, preflight, password, and deadline checks remain unchanged; preflight denial skips both action and observation; observation failure/timeout never retries or fails an already-completed mutation; unknown `observe` fields (including `auto_send`) are rejected fail-closed.
+
+### Live Native Measurements (`windows-stage`, ChatGPT Electron `hwnd=264802`, 484 descendants)
+- Unscoped `inspect_window_text` (`compact`): `108` nodes, `1,808` chars, `traversal_ms=215`, `elapsed_ms=260`, `plugin_total_ms=262`.
+- `interactive_only: true`: `68` nodes, `879` chars, `traversal_ms=148`, `elapsed_ms=196`, `plugin_total_ms=198`.
+- `roles: ["Edit", "Button"]`: `61` nodes, `791` chars, `traversal_ms=142`, `elapsed_ms=187`, `plugin_total_ms=190`.
+- `root_selector: { role: "Group", name: "Conversation" }` + `interactive_only: true`: `165` subtree descendants, `12` nodes (-88.9%), `129` chars (-92.9%), `traversal_ms=35` (6.1x faster traversal), `elapsed_ms=161`, `plugin_total_ms=162` (`find_all_ms=110` includes root resolution).
+- **RPC/spawn reduction**: Verified draft-and-send drops from `4` plugin RPCs (`uia_set_value` -> `verify_control_value` -> `uia_invoke` -> `inspect_window_text`) to `2` plugin RPCs (`uia_set_value` + `observe: verify_value` -> `uia_invoke` + `observe: window_summary`), without auto-send or fabricated provider speedup.
+
+### Manifest / Reload & Activation Prerequisites
+- **No manifest schema change required**: `inspect_window_text`, `uia_set_value`, and `uia_invoke` are existing allowlisted operations; all new fields are backward-compatible optional arguments.
+- **No hub/client restart performed in STEP-49A**: Because external plugins are spawned per RPC, rebuilding `target/debug` immediately activated the STEP-49A plugin binaries on the running `windows-stage` client.
+- **Activating `staging-opt` (when operator chooses to restart)**: Stop the running staging hub/client, ensure `target/staging-opt` is built (`cargo build --profile staging-opt --workspace --locked --offline`), and launch with `-Profile staging-opt` so both hub/client and plugin manifests point to `target/staging-opt`.
+- **Queued (not dropped)**: `STEP-49B` (snapshot refs) and `STEP-49C` (incremental deltas).
+

@@ -650,6 +650,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "smh-windows-uia-patterns",
 ]
 

@@ -217,6 +217,276 @@ pub fn is_password_like_control(role: &str, name: &str) -> bool {
     false
 }
 
+pub const MAX_OBSERVE_VALUE_UTF8_BYTES: usize = 32 * 1024;
+pub const DEFAULT_OBSERVE_TIMEOUT_MS: u64 = 1_500;
+pub const MIN_OBSERVE_TIMEOUT_MS: u64 = 100;
+pub const HARD_OBSERVE_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_OBSERVE_MAX_NODES: usize = 40;
+pub const HARD_OBSERVE_MAX_NODES: usize = 100;
+pub const DEFAULT_OBSERVE_MAX_CHARS: usize = 2_000;
+pub const HARD_OBSERVE_MAX_CHARS: usize = 8_000;
+
+#[derive(Debug, Clone)]
+pub struct UiaSetValueObserveOpts {
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaValueObservation {
+    pub mode: &'static str,
+    pub fresh_uia_session: bool,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    pub actual_utf8_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_utf8_bytes_lower_bound: Option<usize>,
+    pub expected_utf8_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    pub expected_sha256: String,
+    pub exact_match: bool,
+    pub normalized_lf_match: bool,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiaInvokeObserveOpts {
+    pub max_nodes: usize,
+    pub max_chars: usize,
+    pub interactive_only: bool,
+    pub roles: Vec<String>,
+    pub name_contains: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl UiaInvokeObserveOpts {
+    pub fn has_filters(&self) -> bool {
+        self.interactive_only || !self.roles.is_empty() || self.name_contains.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaObservedNode {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_preview: Option<String>,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaWindowObservation {
+    pub mode: &'static str,
+    pub fresh_uia_session: bool,
+    pub status: &'static str,
+    pub filtered: bool,
+    pub complete: bool,
+    pub truncated_by_nodes: bool,
+    pub truncated_by_chars: bool,
+    pub timed_out: bool,
+    pub visited_nodes: usize,
+    pub emitted_nodes: usize,
+    pub omitted_password_nodes: usize,
+    pub elapsed_ms: u64,
+    pub nodes: Vec<UiaObservedNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+pub fn normalize_line_endings_lf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub fn decode_utf16_bounded(units: &[u16], max_utf8_bytes: usize) -> Result<(String, bool), String> {
+    let mut out = String::with_capacity(units.len().min(max_utf8_bytes));
+    let mut truncated = false;
+    for decoded in std::char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.map_err(|_| "invalid UTF-16 unpaired surrogate in control value".to_string())?;
+        if out.len() + ch.len_utf8() > max_utf8_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    Ok((out, truncated))
+}
+
+pub fn build_value_observation(
+    source: &'static str,
+    actual: Option<&str>,
+    truncated: bool,
+    truncated_reason: Option<String>,
+    actual_lower_bound: Option<usize>,
+    expected_value: &str,
+    elapsed_ms: u64,
+) -> UiaValueObservation {
+    let expected_sha256 = sha256_hex(expected_value.as_bytes());
+    let expected_utf8_bytes = expected_value.len();
+    if truncated {
+        return UiaValueObservation {
+            mode: "verify_value",
+            fresh_uia_session: true,
+            status: "mismatch",
+            source: Some(source),
+            actual_utf8_bytes: None,
+            actual_utf8_bytes_lower_bound: actual_lower_bound,
+            expected_utf8_bytes,
+            actual_sha256: None,
+            expected_sha256,
+            exact_match: false,
+            normalized_lf_match: false,
+            truncated: true,
+            truncated_reason,
+            elapsed_ms,
+            error: None,
+        };
+    }
+    let text = actual.unwrap_or("");
+    let actual_sha256 = sha256_hex(text.as_bytes());
+    let exact_match = text.as_bytes() == expected_value.as_bytes();
+    let normalized_lf_match =
+        exact_match || normalize_line_endings_lf(text) == normalize_line_endings_lf(expected_value);
+    UiaValueObservation {
+        mode: "verify_value",
+        fresh_uia_session: true,
+        status: if exact_match { "ok" } else { "mismatch" },
+        source: Some(source),
+        actual_utf8_bytes: Some(text.len()),
+        actual_utf8_bytes_lower_bound: None,
+        expected_utf8_bytes,
+        actual_sha256: Some(actual_sha256),
+        expected_sha256,
+        exact_match,
+        normalized_lf_match,
+        truncated: false,
+        truncated_reason: None,
+        elapsed_ms,
+        error: None,
+    }
+}
+
+pub fn value_observation_error(
+    status: &'static str,
+    expected_value: &str,
+    elapsed_ms: u64,
+    error: String,
+) -> UiaValueObservation {
+    UiaValueObservation {
+        mode: "verify_value",
+        fresh_uia_session: true,
+        status,
+        source: None,
+        actual_utf8_bytes: None,
+        actual_utf8_bytes_lower_bound: None,
+        expected_utf8_bytes: expected_value.len(),
+        actual_sha256: None,
+        expected_sha256: sha256_hex(expected_value.as_bytes()),
+        exact_match: false,
+        normalized_lf_match: false,
+        truncated: false,
+        truncated_reason: None,
+        elapsed_ms,
+        error: Some(error),
+    }
+}
+
+pub fn window_observation_error(
+    status: &'static str,
+    filtered: bool,
+    elapsed_ms: u64,
+    error: String,
+) -> UiaWindowObservation {
+    UiaWindowObservation {
+        mode: "window_summary",
+        fresh_uia_session: true,
+        status,
+        filtered,
+        complete: false,
+        truncated_by_nodes: false,
+        truncated_by_chars: false,
+        timed_out: status == "timeout",
+        visited_nodes: 0,
+        emitted_nodes: 0,
+        omitted_password_nodes: 0,
+        elapsed_ms,
+        nodes: Vec::new(),
+        error: Some(error),
+    }
+}
+
+pub fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "Button"
+            | "CheckBox"
+            | "ComboBox"
+            | "Edit"
+            | "Hyperlink"
+            | "ListItem"
+            | "MenuItem"
+            | "RadioButton"
+            | "Slider"
+            | "TabItem"
+            | "TreeItem"
+    )
+}
+
+pub fn role_matches_observe_filter(role: &str, opts: &UiaInvokeObserveOpts) -> bool {
+    if opts.interactive_only && !is_interactive_role(role) {
+        return false;
+    }
+    if !opts.roles.is_empty() && !opts.roles.iter().any(|r| r.eq_ignore_ascii_case(role)) {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn observe_control_value_fresh_native(
+    _hwnd: u64,
+    _selector: &UiaControlSelector,
+    expected_value: &str,
+    _opts: &UiaSetValueObserveOpts,
+) -> UiaValueObservation {
+    value_observation_error(
+        "error",
+        expected_value,
+        0,
+        "unsupported platform: UIA observation requires Windows".to_string(),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn observe_window_summary_fresh_native(
+    _hwnd: u64,
+    opts: &UiaInvokeObserveOpts,
+) -> UiaWindowObservation {
+    window_observation_error(
+        "error",
+        opts.has_filters(),
+        0,
+        "unsupported platform: UIA observation requires Windows".to_string(),
+    )
+}
+
 #[cfg(not(windows))]
 pub fn uia_set_value_native(
     _hwnd: u64,
@@ -258,6 +528,13 @@ mod win_uia {
     const TREE_SCOPE_DESCENDANTS: i32 = 4;
     const UIA_INVOKE_PATTERN_ID: i32 = 10000;
     const UIA_VALUE_PATTERN_ID: i32 = 10002;
+    const UIA_TEXT_PATTERN_ID: i32 = 10014;
+    const IID_IUI_AUTOMATION_TEXT_PATTERN: GUID = GUID {
+        data1: 0x32eba289,
+        data2: 0x3583,
+        data3: 0x42c9,
+        data4: [0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a],
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -921,8 +1198,324 @@ mod win_uia {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+    fn read_bstr_bounded(bstr: BSTR, max_utf8_bytes: usize) -> Result<(String, bool, usize), String> {
+        if bstr.is_null() {
+            return Ok((String::new(), false, 0));
+        }
+        let len = unsafe { SysStringLen(bstr) } as usize;
+        let slice = unsafe { std::slice::from_raw_parts(bstr, len) };
+        let res = decode_utf16_bounded(slice, max_utf8_bytes);
+        unsafe { SysFreeString(bstr) };
+        let (text, truncated) = res?;
+        let lower_bound = text.len();
+        Ok((text, truncated, lower_bound))
+    }
+
+    pub fn observe_control_value_fresh_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        expected_value: &str,
+        opts: &UiaSetValueObserveOpts,
+    ) -> UiaValueObservation {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(opts.timeout_ms);
+        let (_com, elem, info, _diag) = match resolve_unique_element(
+            hwnd,
+            selector,
+            UIA_VALUE_PATTERN_ID,
+            &IID_IUI_AUTOMATION_VALUE_PATTERN,
+            deadline,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let status = if e.contains("timed out") || Instant::now() >= deadline { "timeout" } else { "error" };
+                return value_observation_error(status, expected_value, start.elapsed().as_millis() as u64, e);
+            }
+        };
+        if is_password_like_control(&info.role, &info.name) {
+            return value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, "refused value observation on password-like control".to_string());
+        }
+        if Instant::now() >= deadline {
+            return value_observation_error("timeout", expected_value, start.elapsed().as_millis() as u64, "fresh value observation timed out before reading pattern".to_string());
+        }
+        let mut pat_raw: *mut c_void = ptr::null_mut();
+        let hr_pat = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(elem.vtbl_fn(14));
+            f(elem.as_ptr(), UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, &mut pat_raw)
+        };
+        if hr_pat >= 0 {
+            if let Some(pat) = ComPtr::new(pat_raw) {
+                let mut val_bstr: BSTR = ptr::null_mut();
+                let hr_val = unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(pat.vtbl_fn(4));
+                    f(pat.as_ptr(), &mut val_bstr)
+                };
+                if hr_val >= 0 {
+                    match read_bstr_bounded(val_bstr, MAX_OBSERVE_VALUE_UTF8_BYTES) {
+                        Ok((text, truncated, lower)) => {
+                            return build_value_observation(
+                                "value_pattern",
+                                if truncated { None } else { Some(&text) },
+                                truncated,
+                                if truncated { Some(format!("value exceeded {} UTF-8 byte cap", MAX_OBSERVE_VALUE_UTF8_BYTES)) } else { None },
+                                if truncated { Some(lower) } else { None },
+                                expected_value,
+                                start.elapsed().as_millis() as u64,
+                            );
+                        }
+                        Err(e) => return value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, e),
+                    }
+                }
+            }
+        }
+        let mut text_pat_raw: *mut c_void = ptr::null_mut();
+        let hr_tp = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(elem.vtbl_fn(14));
+            f(elem.as_ptr(), UIA_TEXT_PATTERN_ID, &IID_IUI_AUTOMATION_TEXT_PATTERN, &mut text_pat_raw)
+        };
+        if hr_tp >= 0 {
+            if let Some(tp) = ComPtr::new(text_pat_raw) {
+                let mut range_raw: *mut c_void = ptr::null_mut();
+                let hr_range = unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(tp.vtbl_fn(8));
+                    f(tp.as_ptr(), &mut range_raw)
+                };
+                if hr_range >= 0 {
+                    if let Some(range) = ComPtr::new(range_raw) {
+                        let req_units = (MAX_OBSERVE_VALUE_UTF8_BYTES + 1) as i32;
+                        let mut txt_bstr: BSTR = ptr::null_mut();
+                        let hr_txt = unsafe {
+                            let f: unsafe extern "system" fn(*mut c_void, i32, *mut BSTR) -> HRESULT = std::mem::transmute(range.vtbl_fn(6));
+                            f(range.as_ptr(), req_units, &mut txt_bstr)
+                        };
+                        if hr_txt >= 0 {
+                            let raw_units = if txt_bstr.is_null() { 0 } else { (unsafe { SysStringLen(txt_bstr) }) as usize };
+                            match read_bstr_bounded(txt_bstr, MAX_OBSERVE_VALUE_UTF8_BYTES) {
+                                Ok((text, decode_trunc, lower)) => {
+                                    let truncated = decode_trunc || raw_units >= (MAX_OBSERVE_VALUE_UTF8_BYTES + 1);
+                                    return build_value_observation(
+                                        "text_pattern",
+                                        if truncated { None } else { Some(&text) },
+                                        truncated,
+                                        if truncated { Some(format!("text exceeded {} byte/unit cap", MAX_OBSERVE_VALUE_UTF8_BYTES)) } else { None },
+                                        if truncated { Some(lower) } else { None },
+                                        expected_value,
+                                        start.elapsed().as_millis() as u64,
+                                    );
+                                }
+                                Err(e) => return value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, e),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, "fresh observation could not read ValuePattern or TextPattern".to_string())
+    }
+    pub fn observe_window_summary_fresh_native(
+        hwnd: u64,
+        opts: &UiaInvokeObserveOpts,
+    ) -> UiaWindowObservation {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(opts.timeout_ms);
+        let filtered = opts.has_filters();
+
+        let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("CoInitializeEx failed (HRESULT 0x{:08x})", hr_init as u32));
+        }
+        let _com = ComGuard(hr_init >= 0);
+
+        let mut uia_raw: *mut c_void = ptr::null_mut();
+        let hr_inst = unsafe { CoCreateInstance(&CLSID_CUI_AUTOMATION, ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_IUI_AUTOMATION, &mut uia_raw) };
+        let uia = match (hr_inst >= 0, ComPtr::new(uia_raw)) {
+            (true, Some(p)) => p,
+            _ => return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("CoCreateInstance failed (HRESULT 0x{:08x})", hr_inst as u32)),
+        };
+
+        let mut root_raw: *mut c_void = ptr::null_mut();
+        let hr_root = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT = std::mem::transmute(uia.vtbl_fn(6));
+            f(uia.as_ptr(), hwnd as usize as HWND, &mut root_raw)
+        };
+        let root = match (hr_root >= 0, ComPtr::new(root_raw)) {
+            (true, Some(p)) => p,
+            _ => return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("ElementFromHandle failed (HRESULT 0x{:08x})", hr_root as u32)),
+        };
+
+        let mut cond_raw: *mut c_void = ptr::null_mut();
+        let hr_cond = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(uia.vtbl_fn(21));
+            f(uia.as_ptr(), &mut cond_raw)
+        };
+        let cond = match (hr_cond >= 0, ComPtr::new(cond_raw)) {
+            (true, Some(p)) => p,
+            _ => return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("CreateTrueCondition failed (HRESULT 0x{:08x})", hr_cond as u32)),
+        };
+
+        let mut arr_raw: *mut c_void = ptr::null_mut();
+        let hr_find = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(root.vtbl_fn(6));
+            f(root.as_ptr(), TREE_SCOPE_DESCENDANTS, cond.as_ptr(), &mut arr_raw)
+        };
+        let arr = match (hr_find >= 0, ComPtr::new(arr_raw)) {
+            (true, Some(p)) => p,
+            _ => return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("FindAll failed (HRESULT 0x{:08x})", hr_find as u32)),
+        };
+
+        let mut len: i32 = 0;
+        let hr_len = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT = std::mem::transmute(arr.vtbl_fn(3));
+            f(arr.as_ptr(), &mut len)
+        };
+        if hr_len < 0 || len < 0 {
+            return window_observation_error("error", filtered, start.elapsed().as_millis() as u64, format!("get_Length failed (HRESULT 0x{:08x})", hr_len as u32));
+        }
+
+        let name_needle = opts.name_contains.as_deref().map(|v| v.to_lowercase());
+        let mut nodes = Vec::new();
+        let mut visited_nodes = 0usize;
+        let mut omitted_password_nodes = 0usize;
+        let mut used_chars = 0usize;
+        let mut truncated_by_nodes = false;
+        let mut truncated_by_chars = false;
+        let mut timed_out = false;
+
+        for idx in 0..len {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            let mut elem_raw: *mut c_void = ptr::null_mut();
+            let hr_el = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT = std::mem::transmute(arr.vtbl_fn(4));
+                f(arr.as_ptr(), idx, &mut elem_raw)
+            };
+            if hr_el < 0 { continue; }
+            let Some(elem) = ComPtr::new(elem_raw) else { continue };
+            visited_nodes += 1;
+
+            let mut is_off: BOOL = 1;
+            let hr_off = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(34));
+                f(elem.as_ptr(), &mut is_off)
+            };
+            if is_offscreen_probe_hidden(hr_off, is_off) { continue; }
+
+            let mut is_pw: BOOL = 1;
+            let hr_pw = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(31));
+                f(elem.as_ptr(), &mut is_pw)
+            };
+            if is_password_probe_redacted(hr_pw, is_pw) {
+                omitted_password_nodes += 1;
+                continue;
+            }
+
+            let mut ct: i32 = 0;
+            let _ = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT = std::mem::transmute(elem.vtbl_fn(21));
+                f(elem.as_ptr(), &mut ct)
+            };
+            let role = control_type_name(ct);
+            if !role_matches_observe_filter(role, opts) { continue; }
+
+            let mut name_bstr: BSTR = ptr::null_mut();
+            let hr_name = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(elem.vtbl_fn(23));
+                f(elem.as_ptr(), &mut name_bstr)
+            };
+            let name_raw = if hr_name >= 0 { bstr_to_string_and_free(name_bstr) } else { String::new() };
+            let name_trimmed = name_raw.trim();
+            if is_password_like_control(role, name_trimmed) {
+                omitted_password_nodes += 1;
+                continue;
+            }
+            if let Some(ref needle) = name_needle {
+                if !name_trimmed.to_lowercase().contains(needle) { continue; }
+            }
+
+            let mut is_en: BOOL = 0;
+            let hr_en = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(28));
+                f(elem.as_ptr(), &mut is_en)
+            };
+            let is_enabled = hr_en >= 0 && is_en != 0;
+
+            let mut val_preview: Option<String> = None;
+            let mut pat_raw: *mut c_void = ptr::null_mut();
+            let hr_pat = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(elem.vtbl_fn(14));
+                f(elem.as_ptr(), UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, &mut pat_raw)
+            };
+            if hr_pat >= 0 {
+                if let Some(pat) = ComPtr::new(pat_raw) {
+                    let mut vb: BSTR = ptr::null_mut();
+                    let hr_v = unsafe {
+                        let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(pat.vtbl_fn(4));
+                        f(pat.as_ptr(), &mut vb)
+                    };
+                    if hr_v >= 0 {
+                        let v = bstr_to_string_and_free(vb);
+                        let vt = v.trim();
+                        if !vt.is_empty() {
+                            val_preview = Some(truncate_diag_label(vt, 160));
+                        }
+                    }
+                }
+            }
+
+            if name_trimmed.is_empty() && val_preview.is_none() { continue; }
+            if nodes.len() >= opts.max_nodes {
+                truncated_by_nodes = true;
+                break;
+            }
+            let name_opt = if name_trimmed.is_empty() { None } else { Some(truncate_diag_label(name_trimmed, 160)) };
+            let add_chars = name_opt.as_deref().map(|v| v.chars().count()).unwrap_or(0)
+                + val_preview.as_deref().map(|v| v.chars().count()).unwrap_or(0);
+            if used_chars + add_chars > opts.max_chars && !nodes.is_empty() {
+                truncated_by_chars = true;
+                break;
+            }
+            used_chars += add_chars;
+            nodes.push(UiaObservedNode {
+                role: role.to_string(),
+                name: name_opt,
+                value_preview: val_preview,
+                is_enabled,
+            });
+        }
+
+        let complete = !timed_out && !truncated_by_nodes && !truncated_by_chars;
+        let status = if timed_out && nodes.is_empty() {
+            "timeout"
+        } else if complete {
+            "ok"
+        } else {
+            "partial"
+        };
+        UiaWindowObservation {
+            mode: "window_summary",
+            fresh_uia_session: true,
+            status,
+            filtered,
+            complete,
+            truncated_by_nodes,
+            truncated_by_chars,
+            timed_out,
+            visited_nodes,
+            emitted_nodes: nodes.len(),
+            omitted_password_nodes,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            nodes,
+            error: None,
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_uia::{uia_invoke_native, uia_select_native, uia_set_value_native, uia_toggle_native};
+pub use win_uia::{
+    observe_control_value_fresh_native, observe_window_summary_fresh_native, uia_invoke_native,
+    uia_select_native, uia_set_value_native, uia_toggle_native,
+};
 

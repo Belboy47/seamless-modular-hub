@@ -541,6 +541,88 @@ fn handle_inspect_window_text(
         Some(_) => return Err("include_control_states must be a boolean".into()),
     };
 
+    let interactive_only = match args.get("interactive_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("interactive_only must be a boolean".into()),
+    };
+    let roles: Vec<String> = match args.get("roles") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err("roles must be a non-empty array of role names".into());
+            }
+            if arr.len() > 16 {
+                return Err("roles must contain at most 16 entries".into());
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "roles entries must be non-empty strings".to_string())?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => return Err("roles must be an array of non-empty strings".into()),
+    };
+    let name_contains = match args.get("name_contains") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err("name_contains must be a non-empty string".into());
+            }
+            Some(t.to_string())
+        }
+        Some(_) => return Err("name_contains must be a non-empty string".into()),
+    };
+    let automation_id = match args.get("automation_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err("automation_id must be a non-empty string".into());
+            }
+            Some(t.to_string())
+        }
+        Some(_) => return Err("automation_id must be a non-empty string".into()),
+    };
+    let root_selector = match args.get("root_selector") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(obj)) => {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "role" | "name" | "automation_id") {
+                    return Err(format!("unsupported root_selector field: {k}"));
+                }
+            }
+            let parse_opt_str = |key: &str| -> Result<Option<String>, String> {
+                match obj.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(v)) => {
+                        let t = v.trim();
+                        if t.is_empty() {
+                            return Err(format!("root_selector.{key} must be a non-empty string"));
+                        }
+                        Ok(Some(t.to_string()))
+                    }
+                    Some(_) => Err(format!("root_selector.{key} must be a string")),
+                }
+            };
+            let role = parse_opt_str("role")?
+                .ok_or_else(|| "root_selector.role is required and must be a non-empty string".to_string())?;
+            let sel = uia::UiaRootSelector {
+                role,
+                name: parse_opt_str("name")?,
+                automation_id: parse_opt_str("automation_id")?,
+            };
+            Some(sel)
+        }
+        Some(_) => return Err("root_selector must be an object".into()),
+    };
+
     let opts = uia::InspectWindowOptions {
         expected_pid,
         max_nodes,
@@ -549,6 +631,11 @@ fn handle_inspect_window_text(
         timeout_ms,
         include_offscreen,
         include_control_states,
+        interactive_only,
+        roles,
+        name_contains,
+        automation_id,
+        root_selector,
     };
 
     let result = backend.inspect_window_text(hwnd, &opts)?;
@@ -1783,6 +1870,103 @@ mod tests {
         assert!(win32::validate_crop_within_bounds(&valid_neg, &desk).is_ok());
         let oob_neg = win32::RectPx { x: -1921, y: 0, width: 640, height: 480 };
         assert!(win32::validate_crop_within_bounds(&oob_neg, &desk).is_err());
+    }
+
+    #[test]
+    fn inspect_window_text_scoped_filters_and_truthful_completeness() {
+        let backend = mock::MockGuiBackend;
+
+        let full = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "format": "json" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(full["stats"]["filtered"], false);
+        assert_eq!(full["stats"]["complete"], true);
+
+        let inter = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "format": "json", "interactive_only": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(inter["stats"]["filtered"], true);
+        assert_eq!(inter["stats"]["complete"], true);
+        let inter_nodes = inter["nodes"].as_array().unwrap();
+        assert!(!inter_nodes.is_empty());
+        assert!(inter_nodes.iter().all(|n| n["role"] != "Text"));
+
+        let by_aid = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "format": "json",
+                "roles": ["Edit", "Button"],
+                "automation_id": "composer_edit",
+                "name_contains": "comp"
+            }),
+            None,
+        )
+        .unwrap();
+        let aid_nodes = by_aid["nodes"].as_array().unwrap();
+        assert_eq!(aid_nodes.len(), 1);
+        assert_eq!(aid_nodes[0]["role"], "Edit");
+        assert_eq!(aid_nodes[0]["name"], "Composer");
+
+        let scoped = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "format": "json",
+                "root_selector": { "role": "Document", "name": "Synthetic Conversation" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scoped["stats"]["filtered"], true);
+        assert_eq!(scoped["stats"]["scoped_root"], "Document \"Synthetic Conversation\"");
+        let scoped_nodes = scoped["nodes"].as_array().unwrap();
+        assert!(scoped_nodes.iter().any(|n| n["name"] == "Latest visible message text"));
+        assert!(!scoped_nodes.iter().any(|n| n["name"] == "Composer"));
+
+        assert!(handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "root_selector": { "role": "Group", "name": "Nonexistent" }
+            }),
+            None,
+        )
+        .is_err());
+
+        let trunc = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "format": "json", "max_nodes": 1 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(trunc["stats"]["truncated"], true);
+        assert_eq!(trunc["stats"]["complete"], false);
+
+        for bad in [
+            json!({ "hwnd": 1001, "interactive_only": "yes" }),
+            json!({ "hwnd": 1001, "roles": [] }),
+            json!({ "hwnd": 1001, "name_contains": "" }),
+            json!({ "hwnd": 1001, "automation_id": "" }),
+            json!({ "hwnd": 1001, "root_selector": { "role": "Document", "extra": 1 } }),
+        ] {
+            assert!(
+                handle_op(&backend, "inspect_window_text", &bad, None).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 
 }

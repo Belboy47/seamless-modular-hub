@@ -329,6 +329,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -341,12 +342,14 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
             RawUiNode {
                 role: "Edit".into(),
                 name: "Composer".into(),
+                automation_id: Some("composer_edit".into()),
                 value: Some("Draft message body".into()),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 160, width: 220, height: 32 },
                 enabled: true,
@@ -359,6 +362,7 @@ impl GuiBackend for MockGuiBackend {
             RawUiNode {
                 role: "Button".into(),
                 name: "Send".into(),
+                automation_id: Some("send_btn".into()),
                 value: None,
                 bounds_px: RectPx { x: w.bounds_px.x + 244, y: w.bounds_px.y + 160, width: 48, height: 32 },
                 enabled: true,
@@ -377,6 +381,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: true,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -389,6 +394,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -401,6 +407,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: true,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -413,6 +420,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: Some("indeterminate".to_string()),
                 is_selected: None,
             },
@@ -425,6 +433,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: Some(false),
             },
@@ -437,12 +446,63 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                automation_id: None,
                 toggle_state: None,
                 is_selected: Some(true),
             },
         ];
-        let total_descendants = raw_nodes.len();
-        let (nodes, stats) = filter_and_bound_nodes(raw_nodes, opts, total_descendants, false, 1);
+        let mut scoped_root_label: Option<String> = None;
+        let scoped_nodes = if let Some(ref root_sel) = opts.root_selector {
+            let matches: Vec<&RawUiNode> = raw_nodes
+                .iter()
+                .filter(|n| {
+                    !n.is_password
+                        && (opts.include_offscreen || !n.is_offscreen)
+                        && n.role.eq_ignore_ascii_case(root_sel.role.trim())
+                        && root_sel.name.as_ref().is_none_or(|want| n.name == *want)
+                        && root_sel
+                            .automation_id
+                            .as_ref()
+                            .is_none_or(|want| n.automation_id.as_deref() == Some(want.as_str()))
+                })
+                .collect();
+            if matches.is_empty() {
+                return Err(format!(
+                    "root_selector matched no visible non-password control (role='{}')",
+                    root_sel.role
+                ));
+            }
+            if matches.len() > 1 {
+                return Err(format!(
+                    "root_selector is ambiguous: matched {} controls (role='{}'); specify name or automation_id",
+                    matches.len(),
+                    root_sel.role
+                ));
+            }
+            let r_bounds = matches[0].bounds_px.clone();
+            scoped_root_label = Some(if matches[0].name.is_empty() {
+                matches[0].role.clone()
+            } else {
+                format!("{} \"{}\"", matches[0].role, matches[0].name)
+            });
+            raw_nodes
+                .into_iter()
+                .filter(|n| {
+                    n.bounds_px.x >= r_bounds.x
+                        && n.bounds_px.y >= r_bounds.y
+                        && n.bounds_px.x + n.bounds_px.width as i32
+                            <= r_bounds.x + r_bounds.width as i32
+                        && n.bounds_px.y + n.bounds_px.height as i32
+                            <= r_bounds.y + r_bounds.height as i32
+                })
+                .collect()
+        } else {
+            raw_nodes
+        };
+        let total_descendants = scoped_nodes.len();
+        let (nodes, mut stats) =
+            filter_and_bound_nodes(scoped_nodes, opts, total_descendants, false, 1);
+        stats.scoped_root = scoped_root_label;
         Ok(WindowTextInspection {
             window: w,
             stats,

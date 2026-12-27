@@ -14,7 +14,7 @@ use crate::backend::{
     UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueOutcome, UiaToggleOutcome};
+use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
 
 /// Verifies that `focus_window` actually promoted `target_hwnd` to foreground.
 /// Never accepts a nonzero `SetForegroundWindow` return alone when `GetForegroundWindow()` disagrees.
@@ -176,6 +176,22 @@ impl InputBackend for RealWindowsInputBackend {
         _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSelectOutcome)>, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+    fn observe_uia_control_value_fresh(
+        &self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        expected_value: &str,
+        _opts: &UiaSetValueObserveOpts,
+    ) -> UiaValueObservation {
+        crate::uia::value_observation_error("error", expected_value, 0, "unsupported platform: UIA observation requires Windows".to_string())
+    }
+    fn observe_uia_window_summary_fresh(
+        &self,
+        _target: &TargetWindowSpec,
+        opts: &UiaInvokeObserveOpts,
+    ) -> UiaWindowObservation {
+        crate::uia::window_observation_error("error", opts.has_filters(), 0, "unsupported platform: UIA observation requires Windows".to_string())
     }
 }
 
@@ -1275,6 +1291,38 @@ mod win_impl {
             outcome.foreground_after_hwnd = fg_after;
             outcome.foreground_changed = fg_before != fg_after;
             Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }
+
+        fn observe_uia_control_value_fresh(
+            &self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            expected_value: &str,
+            opts: &UiaSetValueObserveOpts,
+        ) -> UiaValueObservation {
+            if !self.native_execution_allowed {
+                return crate::uia::value_observation_error("error", expected_value, 0, NATIVE_GATE_MSG.to_string());
+            }
+            let verified = match verify_target_identity_no_fg(target) {
+                Ok((v, _)) => v,
+                Err(e) => return crate::uia::value_observation_error("error", expected_value, 0, e),
+            };
+            crate::uia::observe_control_value_fresh_native(verified.hwnd, selector, expected_value, opts)
+        }
+
+        fn observe_uia_window_summary_fresh(
+            &self,
+            target: &TargetWindowSpec,
+            opts: &UiaInvokeObserveOpts,
+        ) -> UiaWindowObservation {
+            if !self.native_execution_allowed {
+                return crate::uia::window_observation_error("error", opts.has_filters(), 0, NATIVE_GATE_MSG.to_string());
+            }
+            let verified = match verify_target_identity_no_fg(target) {
+                Ok((v, _)) => v,
+                Err(e) => return crate::uia::window_observation_error("error", opts.has_filters(), 0, e),
+            };
+            crate::uia::observe_window_summary_fresh_native(verified.hwnd, opts)
         }
     }
 

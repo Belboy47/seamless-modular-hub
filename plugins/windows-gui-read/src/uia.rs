@@ -18,7 +18,15 @@ pub const HARD_TIMEOUT_MS: u64 = 5_000;
 
 pub const MAX_OPTIONAL_STATE_PROBES: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiaRootSelector {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+}
+
 pub struct InspectWindowOptions {
     pub expected_pid: Option<u32>,
     pub max_nodes: usize,
@@ -27,6 +35,31 @@ pub struct InspectWindowOptions {
     pub timeout_ms: u64,
     pub include_offscreen: bool,
     pub include_control_states: bool,
+    pub interactive_only: bool,
+    pub roles: Vec<String>,
+    pub name_contains: Option<String>,
+    pub automation_id: Option<String>,
+    pub root_selector: Option<UiaRootSelector>,
+}
+
+impl InspectWindowOptions {
+    pub fn has_filters(&self) -> bool {
+        self.interactive_only
+            || !self.roles.is_empty()
+            || self.name_contains.is_some()
+            || self.automation_id.is_some()
+            || self.root_selector.is_some()
+    }
+
+    pub fn role_matches(&self, role: &str) -> bool {
+        if self.interactive_only && !is_interactive_role(role) {
+            return false;
+        }
+        if !self.roles.is_empty() && !self.roles.iter().any(|r| r.eq_ignore_ascii_case(role)) {
+            return false;
+        }
+        true
+    }
 }
 
 impl Default for InspectWindowOptions {
@@ -39,6 +72,11 @@ impl Default for InspectWindowOptions {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             include_offscreen: false,
             include_control_states: false,
+            interactive_only: false,
+            roles: Vec::new(),
+            name_contains: None,
+            automation_id: None,
+            root_selector: None,
         }
     }
 }
@@ -75,6 +113,10 @@ pub struct InspectWindowStats {
     pub redacted_password_nodes: usize,
     pub truncated: bool,
     pub timed_out: bool,
+    pub filtered: bool,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scoped_root: Option<String>,
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_timings_ms: Option<UiaPhaseTimings>,
@@ -98,6 +140,7 @@ pub struct RawUiNode {
     pub focused: bool,
     pub is_offscreen: bool,
     pub is_password: bool,
+    pub automation_id: Option<String>,
     pub toggle_state: Option<String>,
     pub is_selected: Option<bool>,
 }
@@ -229,7 +272,23 @@ pub fn filter_and_bound_nodes(
             continue;
         }
 
+        if !opts.role_matches(&raw.role) {
+            continue;
+        }
+        if let Some(ref expected_aid) = opts.automation_id {
+            if raw.automation_id.as_deref() != Some(expected_aid.as_str()) {
+                continue;
+            }
+        }
         let name_trimmed = raw.name.trim();
+        if let Some(ref needle) = opts.name_contains {
+            if !name_trimmed
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+            {
+                continue;
+            }
+        }
         let value_trimmed = raw.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
 
         if name_trimmed.is_empty() && value_trimmed.is_none() && !is_interactive_role(&raw.role) {
@@ -300,6 +359,9 @@ pub fn filter_and_bound_nodes(
         redacted_password_nodes,
         truncated,
         timed_out,
+        filtered: opts.has_filters(),
+        complete: !truncated && !timed_out,
+        scoped_root: None,
         elapsed_ms,
         phase_timings_ms: None,
     };
@@ -545,7 +607,109 @@ pub fn inspect_window_uia(
 
     let uia_init_ms = start.elapsed().as_millis() as u64;
     let t_find = Instant::now();
-    let (mut arr, mut count) = find_all(&root, &true_cond)?;
+    let mut scoped_root_label: Option<String> = None;
+    let (mut arr, mut count) = if let Some(ref root_sel) = opts.root_selector {
+        let (all_arr, all_count) = find_all(&root, &true_cond)?;
+        let mut matched_root: Option<(ComPtr, String)> = None;
+        let mut match_count: usize = 0;
+        for idx in 0..all_count {
+            if idx % 16 == 0 && Instant::now() >= deadline {
+                return Err(format!(
+                    "root_selector resolution timed out after {} ms",
+                    opts.timeout_ms
+                ));
+            }
+            let mut el_raw: *mut c_void = ptr::null_mut();
+            let hr_g = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+                    std::mem::transmute(all_arr.vtbl_fn(4));
+                f(all_arr.as_ptr(), idx, &mut el_raw)
+            };
+            if hr_g < 0 { continue; }
+            let Some(el) = ComPtr::new(el_raw) else { continue; };
+            let mut ct: i32 = 0;
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                    std::mem::transmute(el.vtbl_fn(21));
+                let _ = f(el.as_ptr(), &mut ct);
+            }
+            let r_str = control_type_name(ct);
+            if !r_str.eq_ignore_ascii_case(root_sel.role.trim()) {
+                continue;
+            }
+            let mut pw: BOOL = 0;
+            let hr_pw: HRESULT = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(el.vtbl_fn(35));
+                f(el.as_ptr(), &mut pw)
+            };
+            if is_password_probe_redacted(hr_pw, pw) {
+                continue;
+            }
+            let mut off: BOOL = 1;
+            let hr_off: HRESULT = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(el.vtbl_fn(38));
+                f(el.as_ptr(), &mut off)
+            };
+            if !opts.include_offscreen && is_offscreen_probe_hidden(hr_off, off) {
+                continue;
+            }
+            let mut nm_bstr: BSTR = ptr::null_mut();
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                    std::mem::transmute(el.vtbl_fn(23));
+                let _ = f(el.as_ptr(), &mut nm_bstr);
+            }
+            let nm = bstr_to_string_and_free(nm_bstr);
+            if is_password_like_control(r_str, &nm, false) {
+                continue;
+            }
+            if let Some(ref want_name) = root_sel.name {
+                if nm != *want_name {
+                    continue;
+                }
+            }
+            if let Some(ref want_aid) = root_sel.automation_id {
+                let mut aid_bstr: BSTR = ptr::null_mut();
+                unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                        std::mem::transmute(el.vtbl_fn(29));
+                    let _ = f(el.as_ptr(), &mut aid_bstr);
+                }
+                let aid = bstr_to_string_and_free(aid_bstr);
+                if aid != *want_aid {
+                    continue;
+                }
+            }
+            match_count += 1;
+            if match_count == 1 {
+                let lbl = if nm.is_empty() {
+                    r_str.to_string()
+                } else {
+                    format!("{r_str} \"{}\"", truncate_chars(&nm, 48).0)
+                };
+                matched_root = Some((el, lbl));
+            }
+        }
+        if match_count == 0 {
+            return Err(format!(
+                "root_selector matched no visible non-password control (role='{}')",
+                root_sel.role
+            ));
+        }
+        if match_count > 1 {
+            return Err(format!(
+                "root_selector is ambiguous: matched {match_count} controls (role='{}'); specify name or automation_id",
+                root_sel.role
+            ));
+        }
+        let (scoped_el, lbl) = matched_root.unwrap();
+        scoped_root_label = Some(lbl);
+        find_all(&scoped_el, &true_cond)?
+    } else {
+        find_all(&root, &true_cond)?
+    };
     if count <= 20 && Instant::now() + Duration::from_millis(80) < deadline {
         std::thread::sleep(Duration::from_millis(50));
         if let Ok((retry_arr, retry_count)) = find_all(&root, &true_cond) {
@@ -575,6 +739,20 @@ pub fn inspect_window_uia(
         };
         if hr_get < 0 { continue; }
         let Some(elem) = ComPtr::new(elem_raw) else { continue; };
+
+        // When role or interactive_only filter is active, check ControlType first
+        // (1 COM call instead of 8+) to skip non-matching descendants cheaply.
+        if opts.interactive_only || !opts.roles.is_empty() {
+            let mut fast_ct: i32 = 0;
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                    std::mem::transmute(elem.vtbl_fn(21));
+                let _ = f(elem.as_ptr(), &mut fast_ct);
+            }
+            if !opts.role_matches(control_type_name(fast_ct)) {
+                continue;
+            }
+        }
 
         let mut is_offscreen: BOOL = 1;
         let hr_off: HRESULT = unsafe {
@@ -620,6 +798,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
+                automation_id: None,
                 toggle_state: None, is_selected: None,
             });
             continue;
@@ -637,6 +816,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
+                automation_id: None,
                 toggle_state: None, is_selected: None,
             });
             continue;
@@ -724,6 +904,18 @@ pub fn inspect_window_uia(
             bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
             enabled: is_enabled != 0, focused: has_focus != 0,
             is_offscreen: offscreen_hidden, is_password: false,
+            automation_id: if opts.automation_id.is_some() {
+                let mut aid_bstr: BSTR = ptr::null_mut();
+                unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                        std::mem::transmute(elem.vtbl_fn(29));
+                    let _ = f(elem.as_ptr(), &mut aid_bstr);
+                }
+                let s = bstr_to_string_and_free(aid_bstr);
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            },
             toggle_state, is_selected,
         });
     }
@@ -731,6 +923,7 @@ pub fn inspect_window_uia(
     let traversal_ms = t_traversal.elapsed().as_millis() as u64;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let (nodes, mut stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
+    stats.scoped_root = scoped_root_label;
     stats.phase_timings_ms = Some(UiaPhaseTimings {
         uia_init_ms,
         find_all_ms,
@@ -1724,6 +1917,7 @@ mod tests {
                 enabled: true,
                 focused: false,
                 is_offscreen: false,
+                automation_id: None,
                 is_password: is_password_probe_redacted(-2147467259, 0), toggle_state: None, is_selected: None,
             },
             RawUiNode {
@@ -1734,6 +1928,7 @@ mod tests {
                 enabled: true,
                 focused: false,
                 is_offscreen: false,
+                automation_id: None,
                 is_password: is_password_probe_redacted(0, 0), toggle_state: None, is_selected: None,
             },
         ];
