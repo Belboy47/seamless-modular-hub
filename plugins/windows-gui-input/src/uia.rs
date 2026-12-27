@@ -19,6 +19,8 @@ pub struct UiaControlSelector {
     pub automation_id: Option<String>,
     #[serde(default)]
     pub expected_bounds_px: Option<RectPx>,
+    #[serde(default)]
+    pub expected_runtime_id: Option<Vec<i32>>,
 }
 
 impl UiaControlSelector {
@@ -28,8 +30,9 @@ impl UiaControlSelector {
         }
         let has_name = self.name.as_deref().is_some_and(|s| !s.is_empty());
         let has_auto_id = self.automation_id.as_deref().is_some_and(|s| !s.is_empty());
-        if !has_name && !has_auto_id {
-            return Err("selector requires at least one non-empty 'name' or 'automation_id'".to_string());
+        let has_rt = self.expected_runtime_id.as_deref().is_some_and(|r| !r.is_empty());
+        if !has_name && !has_auto_id && !has_rt {
+            return Err("selector requires at least one non-empty 'name', 'automation_id', or 'expected_runtime_id'".to_string());
         }
         Ok(())
     }
@@ -909,6 +912,16 @@ mod win_uia {
                     continue;
                 }
                 diag.bounds_matches += 1;
+            }
+            if let Some(ref exp_rt) = selector.expected_runtime_id {
+                if !exp_rt.is_empty() {
+                    let live_rt = unsafe {
+                        smh_windows_uia_patterns::snapshots::read_uia_runtime_id(elem.as_ptr())
+                    };
+                    if live_rt.as_deref() != Some(exp_rt.as_slice()) {
+                        continue;
+                    }
+                }
             }
 
             diag.final_matches += 1;

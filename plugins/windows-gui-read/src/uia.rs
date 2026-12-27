@@ -35,6 +35,7 @@ pub struct InspectWindowOptions {
     pub timeout_ms: u64,
     pub include_offscreen: bool,
     pub include_control_states: bool,
+    pub include_refs: bool,
     pub interactive_only: bool,
     pub roles: Vec<String>,
     pub name_contains: Option<String>,
@@ -72,6 +73,7 @@ impl Default for InspectWindowOptions {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             include_offscreen: false,
             include_control_states: false,
+            include_refs: false,
             interactive_only: false,
             roles: Vec::new(),
             name_contains: None,
@@ -83,6 +85,8 @@ impl Default for InspectWindowOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiTextNode {
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
     pub role: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
@@ -95,6 +99,10 @@ pub struct UiTextNode {
     pub toggle_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub runtime_id: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,6 +149,7 @@ pub struct RawUiNode {
     pub is_offscreen: bool,
     pub is_password: bool,
     pub automation_id: Option<String>,
+    pub runtime_id: Option<Vec<i32>>,
     pub toggle_state: Option<String>,
     pub is_selected: Option<bool>,
 }
@@ -214,6 +223,9 @@ pub fn format_nodes_compact(nodes: &[UiTextNode]) -> String {
             out.push('\n');
         }
         use std::fmt::Write as _;
+        if let Some(ref r) = n.ref_id {
+            let _ = write!(out, "{} ", r);
+        }
         let _ = write!(
             out,
             "{} [{},{},{},{}]",
@@ -335,7 +347,15 @@ pub fn filter_and_bound_nodes(
             }
         };
 
+        let ref_id = if opts.include_refs
+            && nodes.len() < smh_windows_uia_patterns::snapshots::MAX_REFS_PER_SNAPSHOT
+        {
+            Some(format!("e{}", nodes.len() + 1))
+        } else {
+            None
+        };
         nodes.push(UiTextNode {
+            ref_id,
             role: raw.role,
             name,
             value,
@@ -344,6 +364,8 @@ pub fn filter_and_bound_nodes(
             focused: raw.focused,
             toggle_state: if opts.include_control_states { raw.toggle_state } else { None },
             is_selected: if opts.include_control_states { raw.is_selected } else { None },
+            automation_id: if opts.include_refs { raw.automation_id } else { None },
+            runtime_id: if opts.include_refs { raw.runtime_id } else { None },
         });
 
         if total_text_chars >= opts.max_total_chars {
@@ -799,6 +821,7 @@ pub fn inspect_window_uia(
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
                 automation_id: None,
+                runtime_id: None,
                 toggle_state: None, is_selected: None,
             });
             continue;
@@ -817,6 +840,7 @@ pub fn inspect_window_uia(
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
                 automation_id: None,
+                runtime_id: None,
                 toggle_state: None, is_selected: None,
             });
             continue;
@@ -904,7 +928,7 @@ pub fn inspect_window_uia(
             bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
             enabled: is_enabled != 0, focused: has_focus != 0,
             is_offscreen: offscreen_hidden, is_password: false,
-            automation_id: if opts.automation_id.is_some() {
+            automation_id: if opts.automation_id.is_some() || opts.include_refs {
                 let mut aid_bstr: BSTR = ptr::null_mut();
                 unsafe {
                     let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
@@ -913,6 +937,11 @@ pub fn inspect_window_uia(
                 }
                 let s = bstr_to_string_and_free(aid_bstr);
                 if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            },
+            runtime_id: if opts.include_refs {
+                unsafe { smh_windows_uia_patterns::snapshots::read_uia_runtime_id(elem.as_ptr()) }
             } else {
                 None
             },
@@ -974,6 +1003,8 @@ pub struct UiaControlSelector {
     pub automation_id: Option<String>,
     #[serde(default)]
     pub expected_bounds_px: Option<RectPx>,
+    #[serde(default)]
+    pub expected_runtime_id: Option<Vec<i32>>,
 }
 
 impl UiaControlSelector {
@@ -983,8 +1014,9 @@ impl UiaControlSelector {
         }
         let has_name = self.name.as_deref().is_some_and(|s| !s.is_empty());
         let has_auto_id = self.automation_id.as_deref().is_some_and(|s| !s.is_empty());
-        if !has_name && !has_auto_id {
-            return Err("selector requires at least one non-empty 'name' or 'automation_id'".to_string());
+        let has_rt = self.expected_runtime_id.as_deref().is_some_and(|r| !r.is_empty());
+        if !has_name && !has_auto_id && !has_rt {
+            return Err("selector requires at least one non-empty 'name', 'automation_id', or 'expected_runtime_id'".to_string());
         }
         Ok(())
     }
@@ -1649,7 +1681,16 @@ fn run_single_control_uia(
         };
         if bounds_ok && selector.expected_bounds_px.is_some() { diag.bounds_matches += 1; }
 
-        if name_ok && id_ok && bounds_ok {
+        let runtime_id_ok = match selector.expected_runtime_id.as_deref() {
+            Some(exp) if !exp.is_empty() => {
+                unsafe { smh_windows_uia_patterns::snapshots::read_uia_runtime_id(elem.as_ptr()) }
+                    .as_deref()
+                    == Some(exp)
+            }
+            _ => true,
+        };
+
+        if name_ok && id_ok && bounds_ok && runtime_id_ok {
             let mut is_enabled: BOOL = 1;
             unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
@@ -1918,6 +1959,7 @@ mod tests {
                 focused: false,
                 is_offscreen: false,
                 automation_id: None,
+                runtime_id: None,
                 is_password: is_password_probe_redacted(-2147467259, 0), toggle_state: None, is_selected: None,
             },
             RawUiNode {
@@ -1929,6 +1971,7 @@ mod tests {
                 focused: false,
                 is_offscreen: false,
                 automation_id: None,
+                runtime_id: None,
                 is_password: is_password_probe_redacted(0, 0), toggle_state: None, is_selected: None,
             },
         ];

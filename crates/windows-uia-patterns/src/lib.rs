@@ -5,6 +5,8 @@
 //! Definitions verified against Windows SDK `UIAutomationClient.h` (10.0.26100.0).
 
 #[cfg(windows)]
+pub mod snapshots;
+
 use std::ffi::c_void;
 
 /// `UIA_SelectionItemPatternId` from `UIAutomationClient.h`.

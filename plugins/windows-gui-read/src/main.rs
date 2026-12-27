@@ -623,6 +623,32 @@ fn handle_inspect_window_text(
         Some(_) => return Err("root_selector must be an object".into()),
     };
 
+    let include_refs = match args.get("include_refs") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "include_refs must be a boolean".to_string())?,
+    };
+    let ref_ttl_ms = match args.get("ref_ttl_ms") {
+        None | Some(Value::Null) => smh_windows_uia_patterns::snapshots::DEFAULT_SNAPSHOT_TTL_MS,
+        Some(v) => {
+            let ms = v
+                .as_u64()
+                .ok_or_else(|| "ref_ttl_ms must be a positive integer".to_string())?;
+            if !(smh_windows_uia_patterns::snapshots::MIN_SNAPSHOT_TTL_MS
+                ..=smh_windows_uia_patterns::snapshots::MAX_SNAPSHOT_TTL_MS)
+                .contains(&ms)
+            {
+                return Err(format!(
+                    "ref_ttl_ms must be within {}..={}",
+                    smh_windows_uia_patterns::snapshots::MIN_SNAPSHOT_TTL_MS,
+                    smh_windows_uia_patterns::snapshots::MAX_SNAPSHOT_TTL_MS
+                ));
+            }
+            ms
+        }
+    };
+
     let opts = uia::InspectWindowOptions {
         expected_pid,
         max_nodes,
@@ -631,6 +657,7 @@ fn handle_inspect_window_text(
         timeout_ms,
         include_offscreen,
         include_control_states,
+        include_refs,
         interactive_only,
         roles,
         name_contains,
@@ -645,25 +672,184 @@ fn handle_inspect_window_text(
         backend.backend_kind()
     };
 
-    if format == "compact" {
+    let snapshot_meta = if include_refs {
+        use smh_windows_uia_patterns::snapshots::{
+            default_snapshot_dir, generate_snapshot_id, now_epoch_ms,
+            query_process_creation_time_100ns, save_snapshot, SnapshotRefRecord, UiSnapshot,
+            SNAPSHOT_SCHEMA_VERSION,
+        };
+        let now_ms = now_epoch_ms();
+        let snapshot_id = generate_snapshot_id(now_ms);
+        let expires_at_ms = now_ms.saturating_add(ref_ttl_ms);
+        let proc_creation = if backend.backend_kind() == "mock_synthetic" {
+            0
+        } else {
+            query_process_creation_time_100ns(result.window.pid).unwrap_or(0)
+        };
+        let refs: Vec<SnapshotRefRecord> = result
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let ref_id = n.ref_id.clone()?;
+                Some(SnapshotRefRecord {
+                    ref_id,
+                    role: n.role.clone(),
+                    name: if n.name.is_empty() { None } else { Some(n.name.clone()) },
+                    automation_id: n.automation_id.clone(),
+                    runtime_id: n.runtime_id.clone(),
+                    bounds_px: [
+                        n.bounds_px.x,
+                        n.bounds_px.y,
+                        n.bounds_px.width as i32,
+                        n.bounds_px.height as i32,
+                    ],
+                    is_enabled: n.enabled,
+                })
+            })
+            .collect();
+        let ref_count = refs.len();
+        let snap = UiSnapshot {
+            version: SNAPSHOT_SCHEMA_VERSION,
+            snapshot_id: snapshot_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms,
+            hwnd: result.window.hwnd,
+            pid: result.window.pid,
+            process_creation_time_100ns: proc_creation,
+            window_class: result.window.class_name.clone(),
+            scope_root: result.stats.scoped_root.clone(),
+            filtered: result.stats.filtered,
+            refs,
+        };
+        save_snapshot(&default_snapshot_dir(), &snap, now_ms)?;
+        Some((snapshot_id, expires_at_ms, ref_ttl_ms, ref_count))
+    } else {
+        None
+    };
+
+    let mut out = if format == "compact" {
         let nodes_text = uia::format_nodes_compact(&result.nodes);
-        Ok(json!({
+        json!({
             "backend": backend_label,
             "coordinate_space": "physical_pixels",
             "format": "compact",
             "window": result.window,
             "stats": result.stats,
             "nodes_text": nodes_text,
-        }))
+        })
     } else {
-        Ok(json!({
+        json!({
             "backend": backend_label,
             "coordinate_space": "physical_pixels",
             "window": result.window,
             "stats": result.stats,
             "nodes": result.nodes,
-        }))
+        })
+    };
+    if let Some((sid, exp, ttl, cnt)) = snapshot_meta {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("snapshot_id".to_string(), json!(sid));
+            obj.insert("snapshot_expires_at_ms".to_string(), json!(exp));
+            obj.insert("snapshot_ttl_ms".to_string(), json!(ttl));
+            obj.insert("ref_count".to_string(), json!(cnt));
+        }
     }
+    Ok(out)
+}
+
+fn parse_selector_or_element_ref(
+    backend: &dyn GuiBackend,
+    args: &Value,
+    hwnd: u64,
+    expected_pid: u32,
+    op_name: &str,
+) -> Result<(uia::UiaControlSelector, Option<Value>), String> {
+    let has_selector = args.get("selector").is_some_and(|v| !v.is_null());
+    let has_ref = args.get("element_ref").is_some_and(|v| !v.is_null());
+    if has_selector && has_ref {
+        return Err(format!(
+            "{op_name} accepts either 'selector' or 'element_ref', not both"
+        ));
+    }
+    if !has_selector && !has_ref {
+        return Err(format!(
+            "{op_name} requires either a 'selector' object or an 'element_ref' object"
+        ));
+    }
+    if let Some(ref_val) = args.get("element_ref").filter(|v| !v.is_null()) {
+        let obj = ref_val
+            .as_object()
+            .ok_or_else(|| format!("{op_name} element_ref must be an object"))?;
+        let snapshot_id = obj
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{op_name} element_ref.snapshot_id must be a string"))?;
+        let ref_id = obj
+            .get("ref")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{op_name} element_ref.ref must be a string"))?;
+
+        let windows = backend.list_windows()?;
+        let live_win = windows
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+            .ok_or_else(|| format!("window hwnd {hwnd} not found"))?;
+        if live_win.pid != expected_pid {
+            return Err(format!(
+                "window hwnd {hwnd} pid mismatch: expected {expected_pid}, actual {}",
+                live_win.pid
+            ));
+        }
+        let live_proc_creation = if backend.backend_kind() == "mock_synthetic" {
+            None
+        } else {
+            smh_windows_uia_patterns::snapshots::query_process_creation_time_100ns(expected_pid)
+        };
+        let (_snap, rec) = smh_windows_uia_patterns::snapshots::load_and_resolve_ref(
+            &smh_windows_uia_patterns::snapshots::default_snapshot_dir(),
+            snapshot_id,
+            ref_id,
+            smh_windows_uia_patterns::snapshots::now_epoch_ms(),
+            hwnd,
+            expected_pid,
+            live_proc_creation,
+            Some(live_win.class_name.as_str()),
+        )
+        .map_err(|e| format!("{op_name} element_ref rejected: {e}"))?;
+
+        let expected_bounds_px = if rec.runtime_id.as_deref().is_some_and(|r| !r.is_empty()) {
+            None
+        } else if rec.bounds_px[2] > 0 && rec.bounds_px[3] > 0 {
+            Some(win32::RectPx {
+                x: rec.bounds_px[0],
+                y: rec.bounds_px[1],
+                width: rec.bounds_px[2] as u32,
+                height: rec.bounds_px[3] as u32,
+            })
+        } else {
+            None
+        };
+        let selector = uia::UiaControlSelector {
+            role: rec.role,
+            name: rec.name,
+            automation_id: rec.automation_id,
+            expected_bounds_px,
+            expected_runtime_id: rec.runtime_id,
+        };
+        selector.validate()?;
+        let meta = json!({
+            "snapshot_id": snapshot_id,
+            "ref": rec.ref_id,
+            "re_resolved_fresh": true,
+        });
+        return Ok((selector, Some(meta)));
+    }
+
+    let selector_val = args.get("selector").unwrap();
+    let selector: uia::UiaControlSelector = serde_json::from_value(selector_val.clone())
+        .map_err(|e| format!("invalid selector: {e}"))?;
+    selector.validate()?;
+    Ok((selector, None))
 }
 
 fn handle_verify_control_value(
@@ -708,12 +894,13 @@ fn handle_verify_control_value(
         }
     }
 
-    let selector_val = args
-        .get("selector")
-        .ok_or_else(|| "verify_control_value requires a selector object".to_string())?;
-    let selector: uia::UiaControlSelector = serde_json::from_value(selector_val.clone())
-        .map_err(|e| format!("invalid selector: {e}"))?;
-    selector.validate()?;
+    let (selector, resolved_ref) = parse_selector_or_element_ref(
+        backend,
+        args,
+        hwnd,
+        expected_pid,
+        "verify_control_value",
+    )?;
 
     let expected_value: Option<String> = match args.get("expected_value") {
         None | Some(Value::Null) => None,
@@ -787,7 +974,7 @@ fn handle_verify_control_value(
     };
 
     let res = backend.verify_control_value(hwnd, &req)?;
-    Ok(json!({
+    let mut out = json!({
         "backend": backend.backend_kind(),
         "coordinate_space": "physical_pixels",
         "window": res.window,
@@ -806,7 +993,13 @@ fn handle_verify_control_value(
         "pattern_status": res.pattern_status,
         "diagnostics": res.diagnostics,
         "elapsed_ms": res.elapsed_ms,
-    }))
+    });
+    if let Some(rr) = resolved_ref {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("resolved_ref".to_string(), rr);
+        }
+    }
+    Ok(out)
 }
 
 fn handle_inspect_control_state(
@@ -851,47 +1044,13 @@ fn handle_inspect_control_state(
         }
     }
 
-    let sel_obj = args
-        .get("selector")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "inspect_control_state requires a selector object".to_string())?;
-    let role = sel_obj
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let name = match sel_obj.get("name") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_str().ok_or("selector.name must be a string")?.to_string()),
-    };
-    let automation_id = match sel_obj.get("automation_id") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_str()
-                .ok_or("selector.automation_id must be a string")?
-                .to_string(),
-        ),
-    };
-    let expected_bounds_px = match sel_obj.get("expected_bounds_px") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let b = v
-                .as_object()
-                .ok_or("selector.expected_bounds_px must be an object")?;
-            let x = b.get("x").and_then(Value::as_i64).ok_or("expected_bounds_px.x must be integer")? as i32;
-            let y = b.get("y").and_then(Value::as_i64).ok_or("expected_bounds_px.y must be integer")? as i32;
-            let width = b.get("width").and_then(Value::as_u64).ok_or("expected_bounds_px.width must be integer")? as u32;
-            let height = b.get("height").and_then(Value::as_u64).ok_or("expected_bounds_px.height must be integer")? as u32;
-            Some(win32::RectPx { x, y, width, height })
-        }
-    };
-    let selector = uia::UiaControlSelector {
-        role,
-        name,
-        automation_id,
-        expected_bounds_px,
-    };
-    selector.validate()?;
+    let (selector, resolved_ref) = parse_selector_or_element_ref(
+        backend,
+        args,
+        hwnd,
+        expected_pid,
+        "inspect_control_state",
+    )?;
 
     let timeout_ms = match args.get("timeout_ms") {
         None | Some(Value::Null) => uia::DEFAULT_TIMEOUT_MS,
@@ -914,7 +1073,7 @@ fn handle_inspect_control_state(
         timeout_ms,
     };
     let res = backend.inspect_control_state(hwnd, &req)?;
-    Ok(json!({
+    let mut out = json!({
         "backend": backend.backend_kind(),
         "coordinate_space": "physical_pixels",
         "window": res.window,
@@ -922,7 +1081,13 @@ fn handle_inspect_control_state(
         "patterns": res.patterns,
         "diagnostics": res.diagnostics,
         "elapsed_ms": res.elapsed_ms,
-    }))
+    });
+    if let Some(rr) = resolved_ref {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("resolved_ref".to_string(), rr);
+        }
+    }
+    Ok(out)
 }
 
 fn main() {
@@ -1969,4 +2134,160 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn snapshot_refs_opt_in_and_fail_closed_resolution() {
+        let backend = mock::MockGuiBackend;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "smh_read_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::set_var("SMH_UIA_SNAPSHOT_DIR", &tmp_dir);
+
+        // 1. Default inspect omits snapshot metadata and ref prefixes.
+        let default_res = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "compact"}),
+            None,
+        )
+        .expect("default inspect");
+        assert!(default_res.get("snapshot_id").is_none());
+        assert!(!default_res["nodes_text"].as_str().unwrap().starts_with("e1 "));
+
+        // 2. Opt-in include_refs=true persists snapshot and prefixes compact lines with e1..eN.
+        let snap_res = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "format": "json",
+                "include_refs": true,
+                "ref_ttl_ms": 60_000
+            }),
+            None,
+        )
+        .expect("snapshot inspect");
+        let snapshot_id = snap_res["snapshot_id"].as_str().expect("snapshot_id").to_string();
+        assert_eq!(snap_res["snapshot_ttl_ms"], 60_000);
+        let nodes = snap_res["nodes"].as_array().expect("nodes array");
+        assert!(nodes.len() >= 5);
+        assert_eq!(snap_res["ref_count"].as_u64().unwrap() as usize, nodes.len());
+        // Password nodes must never appear or receive refs.
+        assert!(!nodes.iter().any(|n| n["name"].as_str().unwrap_or("").contains("Password")));
+        assert!(!nodes.iter().any(|n| n["name"].as_str().unwrap_or("").contains("Secret")));
+
+        // Find Enable Sync ref and resolve it via inspect_control_state with @eN notation.
+        let sync_ref = nodes
+            .iter()
+            .find(|n| n["name"] == "Enable Sync")
+            .and_then(|n| n["ref"].as_str())
+            .expect("Enable Sync ref")
+            .to_string();
+        let state_res = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "element_ref": {
+                    "snapshot_id": snapshot_id,
+                    "ref": format!("@{sync_ref}")
+                }
+            }),
+            None,
+        )
+        .expect("inspect_control_state by element_ref");
+        assert_eq!(state_res["element"]["name"], "Enable Sync");
+        assert_eq!(state_res["patterns"]["toggle"]["state"], "indeterminate");
+        assert_eq!(state_res["resolved_ref"]["ref"], sync_ref);
+        assert_eq!(state_res["resolved_ref"]["re_resolved_fresh"], true);
+
+        // 3. Reject selector + element_ref together, invalid ref_ttl_ms, unknown ref, wrong hwnd.
+        assert!(handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": {"role": "CheckBox", "name": "Enable Sync"},
+                "element_ref": {"snapshot_id": snapshot_id, "ref": sync_ref}
+            }),
+            None,
+        )
+        .is_err());
+        assert!(handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "include_refs": true, "ref_ttl_ms": 1000}),
+            None,
+        )
+        .is_err());
+        assert!(handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "element_ref": {"snapshot_id": snapshot_id, "ref": "e999"}
+            }),
+            None,
+        )
+        .is_err());
+        assert!(handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1002,
+                "expected_pid": 4343,
+                "element_ref": {"snapshot_id": snapshot_id, "ref": sync_ref}
+            }),
+            None,
+        )
+        .is_err());
+
+        // 4. Stale/mutated runtime_id in snapshot fails closed on fresh UIA re-resolution.
+        let snap_path = tmp_dir.join(format!("{snapshot_id}.json"));
+        let mut snap_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+        for r in snap_val["refs"].as_array_mut().unwrap() {
+            if r["ref_id"] == sync_ref {
+                r["runtime_id"] = json!([99, 99, 99]);
+            }
+        }
+        std::fs::write(&snap_path, serde_json::to_vec(&snap_val).unwrap()).unwrap();
+        let stale_err = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "element_ref": {"snapshot_id": snapshot_id, "ref": sync_ref}
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(stale_err.contains("found no matching"), "unexpected err: {stale_err}");
+
+        // 5. Expired snapshot fails closed.
+        snap_val["expires_at_ms"] = json!(1);
+        std::fs::write(&snap_path, serde_json::to_vec(&snap_val).unwrap()).unwrap();
+        let exp_err = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "element_ref": {"snapshot_id": snapshot_id, "ref": sync_ref}
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(exp_err.contains("expired"), "unexpected err: {exp_err}");
+
+        std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

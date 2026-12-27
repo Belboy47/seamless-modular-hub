@@ -330,6 +330,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: false,
                 is_password: false,
                 automation_id: None,
+                runtime_id: Some(vec![42, w.hwnd as i32, 1]),
                 toggle_state: None,
                 is_selected: None,
             },
@@ -343,6 +344,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: false,
                 is_password: false,
                 automation_id: None,
+                runtime_id: Some(vec![42, w.hwnd as i32, 2]),
                 toggle_state: None,
                 is_selected: None,
             },
@@ -356,6 +358,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: true,
                 is_offscreen: false,
                 is_password: false,
+                runtime_id: Some(vec![42, w.hwnd as i32, 3]),
                 toggle_state: None,
                 is_selected: None,
             },
@@ -369,6 +372,7 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                runtime_id: Some(vec![42, w.hwnd as i32, 4]),
                 toggle_state: None,
                 is_selected: None,
             },
@@ -382,6 +386,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: false,
                 is_password: true,
                 automation_id: None,
+                runtime_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -395,6 +400,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: false,
                 is_password: false,
                 automation_id: None,
+                runtime_id: None,
                 toggle_state: None,
                 is_selected: None,
             },
@@ -408,6 +414,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: true,
                 is_password: false,
                 automation_id: None,
+                runtime_id: Some(vec![42, w.hwnd as i32, 7]),
                 toggle_state: None,
                 is_selected: None,
             },
@@ -420,7 +427,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
-                automation_id: None,
+                automation_id: Some("sync_chk".to_string()),
+                runtime_id: Some(vec![42, w.hwnd as i32, 10]),
                 toggle_state: Some("indeterminate".to_string()),
                 is_selected: None,
             },
@@ -433,7 +441,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
-                automation_id: None,
+                automation_id: Some("opt_a".to_string()),
+                runtime_id: Some(vec![42, w.hwnd as i32, 11]),
                 toggle_state: None,
                 is_selected: Some(false),
             },
@@ -447,6 +456,7 @@ impl GuiBackend for MockGuiBackend {
                 is_offscreen: false,
                 is_password: false,
                 automation_id: None,
+                runtime_id: Some(vec![42, w.hwnd as i32, 12]),
                 toggle_state: None,
                 is_selected: Some(true),
             },
@@ -534,6 +544,7 @@ impl GuiBackend for MockGuiBackend {
             role: &'static str,
             name: &'static str,
             automation_id: &'static str,
+            runtime_id: Option<Vec<i32>>,
             bounds_px: RectPx,
             is_offscreen: bool,
             is_password: bool,
@@ -546,6 +557,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "Composer",
                 automation_id: "composer",
+                runtime_id: Some(vec![42, w.hwnd as i32, 3]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 160, width: 220, height: 32 },
                 is_offscreen: false,
                 is_password: false,
@@ -556,6 +568,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "LongComposer",
                 automation_id: "long-composer",
+                runtime_id: Some(vec![42, w.hwnd as i32, 22]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 200, width: 220, height: 64 },
                 is_offscreen: false,
                 is_password: false,
@@ -566,6 +579,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "OversizedComposer",
                 automation_id: "oversized-composer",
+                runtime_id: Some(vec![42, w.hwnd as i32, 23]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 280, width: 220, height: 64 },
                 is_offscreen: false,
                 is_password: false,
@@ -576,6 +590,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "Secret Token",
                 automation_id: "secret-token",
+                runtime_id: Some(vec![42, w.hwnd as i32, 24]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 360, width: 120, height: 24 },
                 is_offscreen: false,
                 is_password: true,
@@ -586,6 +601,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "Account Password",
                 automation_id: "account-password",
+                runtime_id: Some(vec![42, w.hwnd as i32, 25]),
                 bounds_px: RectPx { x: w.bounds_px.x + 140, y: w.bounds_px.y + 360, width: 120, height: 24 },
                 is_offscreen: false,
                 is_password: false,
@@ -596,6 +612,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "OffscreenComposer",
                 automation_id: "offscreen-composer",
+                runtime_id: Some(vec![42, w.hwnd as i32, 26]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 900, width: 200, height: 24 },
                 is_offscreen: true,
                 is_password: false,
@@ -606,6 +623,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "DuplicateEdit",
                 automation_id: "dup-1",
+                runtime_id: Some(vec![42, w.hwnd as i32, 27]),
                 bounds_px: RectPx { x: w.bounds_px.x + 16, y: w.bounds_px.y + 400, width: 100, height: 24 },
                 is_offscreen: false,
                 is_password: false,
@@ -616,6 +634,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "DuplicateEdit",
                 automation_id: "dup-2",
+                runtime_id: Some(vec![42, w.hwnd as i32, 28]),
                 bounds_px: RectPx { x: w.bounds_px.x + 120, y: w.bounds_px.y + 400, width: 100, height: 24 },
                 is_offscreen: false,
                 is_password: false,
@@ -673,7 +692,11 @@ impl GuiBackend for MockGuiBackend {
             if bounds_ok && req.selector.expected_bounds_px.is_some() {
                 diag.bounds_matches += 1;
             }
-            if name_ok && id_ok && bounds_ok {
+            let rt_ok = match req.selector.expected_runtime_id.as_deref() {
+                Some(exp) if !exp.is_empty() => c.runtime_id.as_deref() == Some(exp),
+                _ => true,
+            };
+            if name_ok && id_ok && bounds_ok && rt_ok {
                 matched.push(c);
             }
         }
@@ -752,6 +775,7 @@ impl GuiBackend for MockGuiBackend {
             role: &'static str,
             name: &'static str,
             automation_id: &'static str,
+            runtime_id: Option<Vec<i32>>,
             bounds_px: RectPx,
             enabled: bool,
             focused: bool,
@@ -765,6 +789,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "CheckBox",
                 name: "Enable Sync",
                 automation_id: "sync_chk",
+                runtime_id: Some(vec![42, window.hwnd as i32, 10]),
                 bounds_px: RectPx { x: 120, y: 310, width: 180, height: 28 },
                 enabled: true,
                 focused: false,
@@ -777,6 +802,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "RadioButton",
                 name: "Option A",
                 automation_id: "opt_a",
+                runtime_id: Some(vec![42, window.hwnd as i32, 11]),
                 bounds_px: RectPx { x: 120, y: 344, width: 140, height: 28 },
                 enabled: true,
                 focused: false,
@@ -789,6 +815,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "RadioButton",
                 name: "Option B",
                 automation_id: "opt_b",
+                runtime_id: Some(vec![42, window.hwnd as i32, 12]),
                 bounds_px: RectPx { x: 270, y: 344, width: 140, height: 28 },
                 enabled: true,
                 focused: false,
@@ -801,6 +828,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "Ask ChatGPT",
                 automation_id: "composer",
+                runtime_id: Some(vec![42, window.hwnd as i32, 13]),
                 bounds_px: RectPx { x: 120, y: 200, width: 500, height: 40 },
                 enabled: true,
                 focused: true,
@@ -813,6 +841,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "CheckBox",
                 name: "Hidden Option",
                 automation_id: "hidden_chk",
+                runtime_id: Some(vec![42, window.hwnd as i32, 14]),
                 bounds_px: RectPx { x: 120, y: 400, width: 140, height: 28 },
                 enabled: true,
                 focused: false,
@@ -825,6 +854,7 @@ impl GuiBackend for MockGuiBackend {
                 role: "Edit",
                 name: "Secret Password",
                 automation_id: "pw_box",
+                runtime_id: None,
                 bounds_px: RectPx { x: 120, y: 260, width: 240, height: 28 },
                 enabled: true,
                 focused: false,
@@ -872,6 +902,11 @@ impl GuiBackend for MockGuiBackend {
                     continue;
                 }
                 diag.bounds_matches += 1;
+            }
+            if let Some(ref exp_rt) = req.selector.expected_runtime_id {
+                if !exp_rt.is_empty() && c.runtime_id.as_deref() != Some(exp_rt.as_slice()) {
+                    continue;
+                }
             }
             matches.push(c);
         }

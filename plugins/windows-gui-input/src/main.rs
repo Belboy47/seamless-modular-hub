@@ -1138,7 +1138,94 @@ fn parse_uia_timeout_ms(args: &Value) -> Result<u64, String> {
     Ok(raw)
 }
 
-fn parse_uia_selector(args: &Value) -> Result<crate::uia::UiaControlSelector, String> {
+fn validate_selector_or_ref_syntax(args: &Value, op_name: &str) -> Result<(), String> {
+    let has_selector = args.get("selector").is_some_and(|v| !v.is_null());
+    let has_ref = args.get("element_ref").is_some_and(|v| !v.is_null());
+    if has_selector && has_ref {
+        return Err(format!(
+            "{op_name} accepts either 'selector' or 'element_ref', not both"
+        ));
+    }
+    if !has_selector && !has_ref {
+        return Err(format!(
+            "{op_name} requires either a 'selector' object or an 'element_ref' object"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_selector_or_element_ref(
+    backend: &dyn InputBackend,
+    args: &Value,
+    target: &TargetWindowSpec,
+    op_name: &str,
+) -> Result<(crate::uia::UiaControlSelector, Option<Value>), String> {
+    validate_selector_or_ref_syntax(args, op_name)?;
+    if let Some(ref_val) = args.get("element_ref").filter(|v| !v.is_null()) {
+        let obj = ref_val
+            .as_object()
+            .ok_or_else(|| format!("{op_name} element_ref must be an object"))?;
+        let snapshot_id = obj
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{op_name} element_ref.snapshot_id must be a string"))?;
+        let ref_id = obj
+            .get("ref")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{op_name} element_ref.ref must be a string"))?;
+
+        let live_proc_creation = if backend.is_mock() {
+            None
+        } else {
+            smh_windows_uia_patterns::snapshots::query_process_creation_time_100ns(
+                target.expected_pid,
+            )
+        };
+        let live_window_class = if backend.is_mock() {
+            None
+        } else {
+            smh_windows_uia_patterns::snapshots::query_window_class_name(target.hwnd)
+        };
+        let (_snap, rec) = smh_windows_uia_patterns::snapshots::load_and_resolve_ref(
+            &smh_windows_uia_patterns::snapshots::default_snapshot_dir(),
+            snapshot_id,
+            ref_id,
+            smh_windows_uia_patterns::snapshots::now_epoch_ms(),
+            target.hwnd,
+            target.expected_pid,
+            live_proc_creation,
+            live_window_class.as_deref(),
+        )
+        .map_err(|e| format!("{op_name} element_ref rejected: {e}"))?;
+
+        let expected_bounds_px = if rec.runtime_id.as_deref().is_some_and(|r| !r.is_empty()) {
+            None
+        } else if rec.bounds_px[2] > 0 && rec.bounds_px[3] > 0 {
+            Some(policy::RectPx {
+                x: rec.bounds_px[0],
+                y: rec.bounds_px[1],
+                width: rec.bounds_px[2] as u32,
+                height: rec.bounds_px[3] as u32,
+            })
+        } else {
+            None
+        };
+        let selector = crate::uia::UiaControlSelector {
+            role: rec.role,
+            name: rec.name,
+            automation_id: rec.automation_id,
+            expected_bounds_px,
+            expected_runtime_id: rec.runtime_id,
+        };
+        selector.validate()?;
+        let meta = json!({
+            "snapshot_id": snapshot_id,
+            "ref": rec.ref_id,
+            "re_resolved_fresh": true,
+        });
+        return Ok((selector, Some(meta)));
+    }
+
     let sel_val = args
         .get("selector")
         .filter(|v| !v.is_null())
@@ -1146,7 +1233,7 @@ fn parse_uia_selector(args: &Value) -> Result<crate::uia::UiaControlSelector, St
     let selector: crate::uia::UiaControlSelector = serde_json::from_value(sel_val.clone())
         .map_err(|e| format!("invalid 'selector' object: {e}"))?;
     selector.validate()?;
-    Ok(selector)
+    Ok((selector, None))
 }
 
 fn parse_preflight_fields_from_map(
@@ -1320,7 +1407,7 @@ fn handle_uia_set_value(
 
     let target = parse_optional_target(args)?
         .ok_or_else(|| "uia_set_value requires explicit 'target' object with hwnd and expected_pid".to_string())?;
-    let selector = parse_uia_selector(args)?;
+    validate_selector_or_ref_syntax(args, "uia_set_value")?;
     let value = args
         .get("value")
         .and_then(Value::as_str)
@@ -1352,6 +1439,9 @@ fn handle_uia_set_value(
             }));
         }
     }
+
+    let (selector, resolved_ref) =
+        resolve_selector_or_element_ref(backend, args, &target, "uia_set_value")?;
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
@@ -1415,6 +1505,11 @@ fn handle_uia_set_value(
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
     });
+    if let Some(rr) = resolved_ref {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("resolved_ref".to_string(), rr);
+        }
+    }
     if let Some(obs) = observation {
         if let Some(map) = payload.as_object_mut() {
             map.insert("observation".to_string(), serde_json::to_value(obs).unwrap_or(Value::Null));
@@ -1434,7 +1529,7 @@ fn handle_uia_invoke(
 
     let target = parse_optional_target(args)?
         .ok_or_else(|| "uia_invoke requires explicit 'target' object with hwnd and expected_pid".to_string())?;
-    let selector = parse_uia_selector(args)?;
+    validate_selector_or_ref_syntax(args, "uia_invoke")?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
     let preflight = parse_non_interference_preflight(args)?;
     let observe_opts = parse_invoke_observe(args)?;
@@ -1462,6 +1557,9 @@ fn handle_uia_invoke(
             }));
         }
     }
+
+    let (selector, resolved_ref) =
+        resolve_selector_or_element_ref(backend, args, &target, "uia_invoke")?;
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
@@ -1516,6 +1614,11 @@ fn handle_uia_invoke(
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
     });
+    if let Some(rr) = resolved_ref {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("resolved_ref".to_string(), rr);
+        }
+    }
     if let Some(obs) = observation {
         if let Some(map) = payload.as_object_mut() {
             map.insert("observation".to_string(), serde_json::to_value(obs).unwrap_or(Value::Null));
@@ -1535,7 +1638,7 @@ fn handle_uia_toggle(
 
     let target = parse_optional_target(args)?
         .ok_or_else(|| "uia_toggle requires explicit 'target' object with hwnd and expected_pid".to_string())?;
-    let selector = parse_uia_selector(args)?;
+    validate_selector_or_ref_syntax(args, "uia_toggle")?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
     let preflight = parse_non_interference_preflight(args)?;
 
@@ -1562,6 +1665,9 @@ fn handle_uia_toggle(
             }));
         }
     }
+
+    let (selector, resolved_ref) =
+        resolve_selector_or_element_ref(backend, args, &target, "uia_toggle")?;
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
@@ -1592,7 +1698,7 @@ fn handle_uia_toggle(
         UiaPreflightOutcome::Executed(res) => res,
     };
 
-    Ok(json!({
+    let mut payload = json!({
         "backend": backend.backend_kind(),
         "op": "uia_toggle",
         "scope": session.scope.as_str(),
@@ -1613,7 +1719,13 @@ fn handle_uia_toggle(
         "independent_verification_required": outcome.independent_verification_required,
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
-    }))
+    });
+    if let Some(rr) = resolved_ref {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("resolved_ref".to_string(), rr);
+        }
+    }
+    Ok(payload)
 }
 
 fn handle_uia_select(
@@ -1626,7 +1738,7 @@ fn handle_uia_select(
 
     let target = parse_optional_target(args)?
         .ok_or_else(|| "uia_select requires explicit 'target' object with hwnd and expected_pid".to_string())?;
-    let selector = parse_uia_selector(args)?;
+    validate_selector_or_ref_syntax(args, "uia_select")?;
     let timeout_ms = parse_uia_timeout_ms(args)?;
     let preflight = parse_non_interference_preflight(args)?;
 
@@ -1653,6 +1765,9 @@ fn handle_uia_select(
             }));
         }
     }
+
+    let (selector, resolved_ref) =
+        resolve_selector_or_element_ref(backend, args, &target, "uia_select")?;
 
     let pre_mutate_recheck = || -> Result<(), String> {
         check_deadline(started)?;
@@ -1683,7 +1798,7 @@ fn handle_uia_select(
         UiaPreflightOutcome::Executed(res) => res,
     };
 
-    Ok(json!({
+    let mut payload = json!({
         "backend": backend.backend_kind(),
         "op": "uia_select",
         "scope": session.scope.as_str(),
@@ -1704,7 +1819,13 @@ fn handle_uia_select(
         "independent_verification_required": outcome.independent_verification_required,
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
-    }))
+    });
+    if let Some(rr) = resolved_ref {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("resolved_ref".to_string(), rr);
+        }
+    }
+    Ok(payload)
 }
 
 fn main() {
@@ -4554,4 +4675,319 @@ Line 2",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn uia_snapshot_element_refs_happy_path_and_fail_closed_gates() {
+        use smh_windows_uia_patterns::snapshots::{
+            now_epoch_ms, save_snapshot, SnapshotRefRecord, UiSnapshot, SNAPSHOT_SCHEMA_VERSION,
+        };
+
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = consented_session;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "smh_input_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::set_var("SMH_UIA_SNAPSHOT_DIR", &tmp_dir);
+
+        let now = now_epoch_ms();
+        let sid = "snap_input_test_001";
+        let snap = UiSnapshot {
+            version: SNAPSHOT_SCHEMA_VERSION,
+            snapshot_id: sid.to_string(),
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+            hwnd: 1002,
+            pid: 4343,
+            process_creation_time_100ns: 0,
+            window_class: "SmhMockHiDpi".to_string(),
+            scope_root: None,
+            filtered: false,
+            refs: vec![
+                SnapshotRefRecord {
+                    ref_id: "e1".into(),
+                    role: "Edit".into(),
+                    name: Some("Draft Input".into()),
+                    automation_id: Some("draft_box".into()),
+                    runtime_id: Some(vec![42, 1001, 1]),
+                    bounds_px: [2040, 180, 300, 36],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e2".into(),
+                    role: "Button".into(),
+                    name: Some("Submit".into()),
+                    automation_id: Some("submit_btn".into()),
+                    runtime_id: Some(vec![42, 1001, 4]),
+                    bounds_px: [2360, 180, 90, 36],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e3".into(),
+                    role: "CheckBox".into(),
+                    name: Some("Enable Sync".into()),
+                    automation_id: Some("sync_chk".into()),
+                    runtime_id: Some(vec![42, 1001, 6]),
+                    bounds_px: [2040, 280, 180, 28],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e4".into(),
+                    role: "RadioButton".into(),
+                    name: Some("Option A".into()),
+                    automation_id: Some("opt_a".into()),
+                    runtime_id: Some(vec![42, 1001, 9]),
+                    bounds_px: [2040, 360, 140, 28],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e5".into(),
+                    role: "Edit".into(),
+                    name: Some("Draft Input".into()),
+                    automation_id: Some("draft_box".into()),
+                    runtime_id: Some(vec![99, 99, 99]), // stale runtime_id
+                    bounds_px: [2040, 180, 300, 36],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e6".into(),
+                    role: "CheckBox".into(),
+                    name: Some("Hidden Toggle".into()),
+                    automation_id: Some("hidden_chk".into()),
+                    runtime_id: Some(vec![42, 1001, 7]),
+                    bounds_px: [2040, 320, 180, 28],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e7".into(),
+                    role: "Edit".into(),
+                    name: Some("Password".into()),
+                    automation_id: Some("pw_box".into()),
+                    runtime_id: None,
+                    bounds_px: [2040, 230, 300, 36],
+                    is_enabled: true,
+                },
+                SnapshotRefRecord {
+                    ref_id: "e8".into(),
+                    role: "Button".into(),
+                    name: Some("Submit".into()),
+                    automation_id: None,
+                    runtime_id: None, // ambiguous without automation_id/runtime_id
+                    bounds_px: [0, 0, 0, 0],
+                    is_enabled: true,
+                },
+            ],
+        };
+        save_snapshot(&tmp_dir, &snap, now).unwrap();
+
+        // 1. Happy path: uia_set_value + observe by element_ref ("e1")
+        let sv = handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e1" },
+                "value": "Ref-addressed draft",
+                "observe": { "mode": "verify_value" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sv["mutated"], true);
+        assert_eq!(sv["resolved_ref"]["ref"], "e1");
+        assert_eq!(sv["resolved_ref"]["re_resolved_fresh"], true);
+        assert_eq!(sv["observation"]["exact_match"], true);
+
+        // 2. Happy path: uia_invoke + observe by element_ref ("@e2")
+        let inv = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "@e2" },
+                "observe": { "mode": "window_summary", "max_nodes": 10 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(inv["invoked"], true);
+        assert_eq!(inv["resolved_ref"]["ref"], "e2");
+
+        // 3. Happy path: uia_toggle by element_ref ("e3")
+        let tog = handle_op(
+            &mut backend,
+            &sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e3" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(tog["toggled"], true);
+        assert_eq!(tog["resolved_ref"]["ref"], "e3");
+
+        // 4. Happy path: uia_select by element_ref ("e4")
+        let sel = handle_op(
+            &mut backend,
+            &sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e4" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sel["selected"], true);
+        assert_eq!(sel["resolved_ref"]["ref"], "e4");
+
+        // 5. Fail closed: stale runtime_id (e5), offscreen (e6), password (e7), ambiguous (e8)
+        let ev_before = backend.events.len();
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e5" },
+                "value": "must fail stale"
+            }),
+        )
+        .is_err());
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e6" }
+            }),
+        )
+        .is_err());
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "uia_set_value",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e7" },
+                "value": "secret"
+            }),
+        )
+        .is_err());
+        let mut dup_btn = backend
+            .uia_controls
+            .iter()
+            .find(|c| c.automation_id == "submit_btn")
+            .unwrap()
+            .clone();
+        dup_btn.automation_id = "submit_btn_dup".into();
+        dup_btn.runtime_id = Some(vec![42, 1001, 44]);
+        backend.uia_controls.push(dup_btn);
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e8" }
+            }),
+        )
+        .is_err());
+        backend.uia_controls.pop();
+        // Mutually exclusive selector + element_ref rejected
+        assert!(handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "automation_id": "submit_btn" },
+                "element_ref": { "snapshot_id": sid, "ref": "e2" }
+            }),
+        )
+        .is_err());
+        assert_eq!(backend.events.len(), ev_before, "failed refs must never mutate");
+
+        // 6. Refs are NEVER permission: unconsented session & preflight denial block BEFORE ref lookup
+        let unconsented = || policy::LocalOperatorSession::from_raw(None, None, None, None, None, None, None, 1_000);
+        assert!(handle_op(
+            &mut backend,
+            &unconsented,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": sid, "ref": "e2" }
+            }),
+        )
+        .is_err());
+
+        let desk_sess = consented_desktop_session;
+        let denied = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": "snap_nonexistent_preflight_first", "ref": "e2" },
+                "preflight": { "require_target_foreground": true }
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied["denied"], true);
+        assert_eq!(denied["mutated"], false);
+
+        // 7. Target mismatch (wrong hwnd/pid), PID reuse (creation_time mismatch), expired snapshot
+        let wrong_target = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "element_ref": { "snapshot_id": sid, "ref": "e2" }
+            }),
+        )
+        .unwrap_err();
+        assert!(wrong_target.contains("bound to hwnd=1002"));
+
+        let mut reused_snap = snap.clone();
+        reused_snap.snapshot_id = "snap_pid_reused_002".into();
+        reused_snap.process_creation_time_100ns = 123456789;
+        save_snapshot(&tmp_dir, &reused_snap, now).unwrap();
+        let reuse_err = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": "snap_pid_reused_002", "ref": "e2" }
+            }),
+        )
+        .unwrap_err();
+        assert!(reuse_err.contains("process creation time"), "got: {reuse_err}");
+
+        let mut exp_snap = snap.clone();
+        exp_snap.snapshot_id = "snap_expired_003".into();
+        exp_snap.expires_at_ms = 1;
+        std::fs::write(
+            tmp_dir.join("snap_expired_003.json"),
+            serde_json::to_vec(&exp_snap).unwrap(),
+        )
+        .unwrap();
+        let exp_err = handle_op(
+            &mut backend,
+            &sess,
+            "uia_invoke",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "element_ref": { "snapshot_id": "snap_expired_003", "ref": "e2" }
+            }),
+        )
+        .unwrap_err();
+        assert!(exp_err.contains("expired"), "got: {exp_err}");
+
+        std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

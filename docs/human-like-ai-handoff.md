@@ -221,3 +221,41 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
     - `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt` (or `-Profile debug`).
 - **Queued (not dropped)**: `STEP-49B` (snapshot refs) and `STEP-49C` (incremental deltas).
 
+
+## STEP-49B: Snapshot-Bound Element References
+
+### Research, Licenses, and Own-vs-Reuse Judgment
+- **References reviewed**:
+  - `vercel-labs/agent-browser` (License: **Apache-2.0**): `https://github.com/vercel-labs/agent-browser` (`https://github.com/vercel-labs/agent-browser/blob/main/LICENSE`) ? assigns compact `@e1`, `@e2` refs per snapshot that invalidate on DOM/navigation change, backed by a persistent browser daemon.
+  - `microsoft/playwright-mcp` (License: **Apache-2.0**): `https://github.com/microsoft/playwright-mcp` ? structured accessibility-tree snapshots with exact `ref` identifiers consumed by action tools inside a long-lived Node/Playwright MCP server.
+  - Qwen `cua-driver` / `trycua/cua` (License: **MIT** for `trycua/cua`): `https://github.com/QwenLM/qwen-code/blob/main/packages/cua-driver/README.md`, `https://github.com/QwenLM/qwen-code/blob/main/packages/cua-driver/rust/Skills/cua-driver/SKILL.md`, `https://github.com/trycua/cua` ? mutually exclusive snapshot-bound accessibility `element_index` vs pixel `(x, y)` addressing with action observation inside a persistent daemon.
+  - Microsoft UIA `IUIAutomationElement::GetRuntimeId`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-getruntimeid` and UIA error codes (`UIA_E_ELEMENTNOTAVAILABLE = 0x80040201`): `https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-error-codes` ? runtime IDs are opaque `SAFEARRAY` of `i32` valid only while the UI element exists; virtualized/re-rendered elements (e.g. Electron/Chromium DOM) can change runtime IDs or return `UIA_E_ELEMENTNOTAVAILABLE`.
+- **Own vs. reuse**: None of `agent-browser` (CDP daemon), `playwright-mcp` (Node Playwright server), or `cua-driver` (persistent daemon) fits SMH's passive, per-RPC short-lived, `--locked --offline`, consent-gated Rust plugin architecture. We adopt their compact snapshot-bound `@eN`/`eN` reference pattern natively in shared crate `crates/windows-uia-patterns/src/snapshots.rs` (zero new external crates, zero daemon, zero semantic memory).
+
+### Snapshot & Element Reference Contract
+- **Opt-in snapshot creation (`windows_gui_read` -> `inspect_window_text`)**:
+  - Default `include_refs: false` preserves exact prior output and zero extra COM/disk overhead.
+  - With `include_refs: true` (and optional `ref_ttl_ms` in `5_000..=300_000`, default `120_000`), visible non-password nodes receive sequential short labels `e1..eN` (capped at `200` refs per snapshot) in both `compact` (`e1 Edit [...] "Ask ChatGPT"`) and `json` (`"ref": "e1"`) formats.
+  - Password controls are redacted before ref assignment and never receive refs.
+  - Persists a bounded mechanical JSON snapshot atomically (temp+rename) under `SMH_UIA_SNAPSHOT_DIR` or `%TEMP%\smh-uia-snapshots` (max `16` files, max `256 KiB` per file, expired/oldest pruned automatically) so short-lived per-RPC `windows-gui-read` and `windows-gui-input` processes share snapshot state without a daemon.
+  - Returns `snapshot_id`, `snapshot_expires_at_ms`, `snapshot_ttl_ms`, and `ref_count`.
+- **Target-directed resolution (`element_ref: { snapshot_id, ref }`)**:
+  - Supported on `windows_gui_read` (`verify_control_value`, `inspect_control_state`) and `windows_gui_input` (`uia_set_value`, `uia_invoke`, `uia_toggle`, `uia_select`). Accepts `"eN"` or `"@eN"`.
+  - Mutually exclusive with `selector` (supplying both or neither fails closed).
+  - **Refs are NEVER permission**: `windows-gui-input` enforces consent, `owner_bound`/timed session validity, stop switch, single-window/desktop scope, and non-interference preflight BEFORE loading any snapshot file.
+  - **Fail-closed binding & fresh re-resolution**: Rejects invalid/traversal `snapshot_id` or `ref`, missing/malformed/oversized/expired snapshots, `hwnd`/`pid`/`window_class` mismatch, PID reuse (`GetProcessTimes` `process_creation_time_100ns` mismatch), unknown refs, stale/changed UIA `runtime_id` (`IUIAutomationElement::GetRuntimeId` vtable index 4), offscreen controls, ambiguous (>1) matches, and password controls. Every action performs a fresh UIA traversal and re-resolution before mutation; zero implicit retries, refocus, or selector fallback.
+  - Responses include `"resolved_ref": { "snapshot_id", "ref", "re_resolved_fresh": true }` when addressed via `element_ref`.
+
+### Live Verification & Benchmark (`windows-stage`, ChatGPT `hwnd=264802`, `pid=25136`, 577 UIA descendants)
+- **Native plugin timings (honest native vs. provider separation; provider/model LLM round-trip time is external to SMH)**:
+  - `inspect_window_text(interactive_only=true, max_nodes=40, include_refs=false)`: `plugin_total_ms=245`, `elapsed_ms=242` (`uia_init_ms=24, find_all_ms=38, traversal_ms=180`).
+  - `inspect_window_text(interactive_only=true, max_nodes=40, include_refs=true, ref_ttl_ms=180000)`: `plugin_total_ms=243`, `elapsed_ms=239` (`uia_init_ms=16, find_all_ms=30, traversal_ms=191`), `ref_count=40` persisted ? negligible overhead vs. baseline.
+  - Scoped `inspect_window_text(roles=["Edit"], include_refs=true)`: `plugin_total_ms=118`, `complete=true`, `ref_count=1` (`e1 Edit "Ask ChatGPT"`).
+  - Scoped `inspect_window_text(roles=["Button"], name_contains="Send", include_refs=true)`: `plugin_total_ms=249`, `complete=true`, `ref_count=1` (`e1 Button "Send"`).
+  - Cross-process `inspect_control_state(element_ref={"snapshot_id":..., "ref":"@e3"})`: `plugin_total_ms=295`, `resolved_ref.re_resolved_fresh=true`, `final_matches=1`.
+- **Payload/call impact**: Replaces repeated verbose `{ role, name, automation_id, expected_bounds_px }` objects with `{ snapshot_id, ref }` and binds to live `runtime_id` so dynamic control resizing (e.g., multiline composer height growth) does not break fresh post-action verification.
+- **No live restart required**: Existing allowlisted plugin ops were extended in place; rebuilt `debug` and `staging-opt` plugin binaries take effect per-RPC without restarting the hub or client.
+
+### Queued Follow-Ups (Kept Separate)
+- `find_element` / `capture_element`: queued because exposing new plugin op names requires updating manifests and restarting the live staging client.
+- `STEP-49C`: incremental UIA snapshot deltas.

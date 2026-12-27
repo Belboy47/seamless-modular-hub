@@ -690,6 +690,10 @@ dependencies = [
 [[package]]
 name = "smh-windows-uia-patterns"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "socket2"

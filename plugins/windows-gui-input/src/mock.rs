@@ -30,6 +30,7 @@ pub struct MockUiaControl {
     pub role: String,
     pub name: String,
     pub automation_id: String,
+    pub runtime_id: Option<Vec<i32>>,
     pub bounds_px: RectPx,
     pub is_enabled: bool,
     pub is_offscreen: bool,
@@ -239,6 +240,7 @@ impl MockInputBackend {
                     role: "Edit".into(),
                     name: "Draft Input".into(),
                     automation_id: "draft_box".into(),
+                    runtime_id: Some(vec![42, 1001, 1]),
                     bounds_px: RectPx { x: 2020, y: 140, width: 300, height: 40 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -260,6 +262,7 @@ impl MockInputBackend {
                     role: "Edit".into(),
                     name: "Account Password".into(),
                     automation_id: "pw_box".into(),
+                    runtime_id: None,
                     bounds_px: RectPx { x: 2020, y: 190, width: 300, height: 40 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -281,6 +284,7 @@ impl MockInputBackend {
                     role: "Edit".into(),
                     name: "ReadOnly Field".into(),
                     automation_id: "ro_box".into(),
+                    runtime_id: Some(vec![42, 1001, 3]),
                     bounds_px: RectPx { x: 2020, y: 240, width: 300, height: 40 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -302,6 +306,7 @@ impl MockInputBackend {
                     role: "Button".into(),
                     name: "Submit".into(),
                     automation_id: "submit_btn".into(),
+                    runtime_id: Some(vec![42, 1001, 4]),
                     bounds_px: RectPx { x: 2340, y: 140, width: 80, height: 40 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -323,6 +328,7 @@ impl MockInputBackend {
                     role: "Button".into(),
                     name: "Disabled Action".into(),
                     automation_id: "disabled_btn".into(),
+                    runtime_id: Some(vec![42, 1001, 5]),
                     bounds_px: RectPx { x: 2340, y: 190, width: 80, height: 40 },
                     is_enabled: false,
                     is_offscreen: false,
@@ -344,6 +350,7 @@ impl MockInputBackend {
                     role: "CheckBox".into(),
                     name: "Enable Sync".into(),
                     automation_id: "sync_chk".into(),
+                    runtime_id: Some(vec![42, 1001, 6]),
                     bounds_px: RectPx { x: 2020, y: 390, width: 180, height: 32 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -365,6 +372,7 @@ impl MockInputBackend {
                     role: "CheckBox".into(),
                     name: "Hidden Toggle".into(),
                     automation_id: "hidden_chk".into(),
+                    runtime_id: Some(vec![42, 1001, 7]),
                     bounds_px: RectPx { x: 2020, y: 430, width: 180, height: 32 },
                     is_enabled: true,
                     is_offscreen: true,
@@ -386,6 +394,7 @@ impl MockInputBackend {
                     role: "CheckBox".into(),
                     name: "Disabled Toggle".into(),
                     automation_id: "disabled_chk".into(),
+                    runtime_id: Some(vec![42, 1001, 8]),
                     bounds_px: RectPx { x: 2020, y: 470, width: 180, height: 32 },
                     is_enabled: false,
                     is_offscreen: false,
@@ -407,6 +416,7 @@ impl MockInputBackend {
                     role: "RadioButton".into(),
                     name: "Option A".into(),
                     automation_id: "opt_a".into(),
+                    runtime_id: Some(vec![42, 1001, 9]),
                     bounds_px: RectPx { x: 2020, y: 510, width: 140, height: 32 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -428,6 +438,7 @@ impl MockInputBackend {
                     role: "RadioButton".into(),
                     name: "Option B".into(),
                     automation_id: "opt_b".into(),
+                    runtime_id: Some(vec![42, 1001, 10]),
                     bounds_px: RectPx { x: 2170, y: 510, width: 140, height: 32 },
                     is_enabled: true,
                     is_offscreen: false,
@@ -884,6 +895,7 @@ impl InputBackend for MockInputBackend {
                     && selector.name.as_ref().is_none_or(|n| &c.name == n)
                     && selector.automation_id.as_ref().is_none_or(|a| &c.automation_id == a)
                     && selector.expected_bounds_px.is_none_or(|b| c.bounds_px == b)
+                    && selector.expected_runtime_id.as_deref().is_none_or(|r| r.is_empty() || c.runtime_id.as_deref() == Some(r))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1041,6 +1053,7 @@ impl InputBackend for MockInputBackend {
                     && selector.name.as_ref().is_none_or(|n| &c.name == n)
                     && selector.automation_id.as_ref().is_none_or(|a| &c.automation_id == a)
                     && selector.expected_bounds_px.is_none_or(|b| c.bounds_px == b)
+                    && selector.expected_runtime_id.as_deref().is_none_or(|r| r.is_empty() || c.runtime_id.as_deref() == Some(r))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1209,6 +1222,11 @@ impl InputBackend for MockInputBackend {
                 if c.bounds_px != *b { continue; }
                 diag.bounds_matches += 1;
             }
+            if let Some(ref exp_rt) = selector.expected_runtime_id {
+                if !exp_rt.is_empty() && c.runtime_id.as_deref() != Some(exp_rt.as_slice()) {
+                    continue;
+                }
+            }
             matching_indices.push(idx);
         }
         diag.final_matches = matching_indices.len();
@@ -1334,6 +1352,11 @@ impl InputBackend for MockInputBackend {
                 if c.bounds_px != *b { continue; }
                 diag.bounds_matches += 1;
             }
+            if let Some(ref exp_rt) = selector.expected_runtime_id {
+                if !exp_rt.is_empty() && c.runtime_id.as_deref() != Some(exp_rt.as_slice()) {
+                    continue;
+                }
+            }
             matching_indices.push(idx);
         }
         diag.final_matches = matching_indices.len();
@@ -1434,6 +1457,7 @@ impl InputBackend for MockInputBackend {
                     && c.role.eq_ignore_ascii_case(&selector.role)
                     && selector.name.as_deref().map(|n| c.name == n).unwrap_or(true)
                     && selector.automation_id.as_deref().map(|a| c.automation_id == a).unwrap_or(true)
+                    && selector.expected_runtime_id.as_deref().map(|r| r.is_empty() || c.runtime_id.as_deref() == Some(r)).unwrap_or(true)
             })
             .collect();
         if matches.len() != 1 {
