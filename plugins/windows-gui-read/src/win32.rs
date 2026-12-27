@@ -91,6 +91,165 @@ pub struct WindowInfo {
     pub is_visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowDpiAwareness {
+    Unaware,
+    SystemAware,
+    PerMonitorAware,
+    Unknown,
+}
+
+impl WindowDpiAwareness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unaware => "unaware",
+            Self::SystemAware => "system_aware",
+            Self::PerMonitorAware => "per_monitor_aware",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowGeometryMeta {
+    pub window_rect_px: RectPx,
+    pub dwm_extended_frame_bounds_px: Option<RectPx>,
+    pub window_dpi: u32,
+    pub monitor_dpi: u32,
+    pub dpi_awareness: WindowDpiAwareness,
+    pub dpi_virtualized: bool,
+    pub bitmap_origin_source: &'static str,
+    pub coordinate_mapping_status: &'static str,
+    pub coordinate_mapping_reliable: bool,
+    pub coordinate_mapping_note: Option<String>,
+    pub recommended_backend: Option<&'static str>,
+}
+
+pub fn is_dpi_virtualized(awareness: WindowDpiAwareness, window_dpi: u32, monitor_dpi: u32) -> bool {
+    match awareness {
+        WindowDpiAwareness::Unaware => {
+            monitor_dpi > 96 || (window_dpi > 0 && monitor_dpi > 0 && window_dpi != monitor_dpi)
+        }
+        WindowDpiAwareness::SystemAware => {
+            window_dpi > 0 && monitor_dpi > 0 && window_dpi != monitor_dpi
+        }
+        WindowDpiAwareness::PerMonitorAware | WindowDpiAwareness::Unknown => false,
+    }
+}
+
+pub fn resolve_gdi_window_geometry(
+    window_rect: &RectPx,
+    dwm_bounds: Option<&RectPx>,
+    image_w: u32,
+    image_h: u32,
+    window_dpi: u32,
+    monitor_dpi: u32,
+    awareness: WindowDpiAwareness,
+) -> (RectPx, WindowGeometryMeta) {
+    let dpi_virtualized = is_dpi_virtualized(awareness, window_dpi, monitor_dpi);
+    let size_ok = image_w == window_rect.width && image_h == window_rect.height;
+    let (status, reliable, note, rec) = if dpi_virtualized {
+        (
+            "uncertain_dpi_virtualized_gdi",
+            false,
+            Some(format!(
+                "GDI PrintWindow on a DPI-virtualized window (awareness={}, window_dpi={window_dpi}, monitor_dpi={monitor_dpi}) renders logical-DPI pixels into the top-left of a physical-sized bitmap; physical screen coordinate mapping is not 1:1. Retry with capture_backend='wgc' for DWM-composited physical geometry.",
+                awareness.as_str()
+            )),
+            Some("wgc"),
+        )
+    } else if !size_ok {
+        (
+            "uncertain_size_mismatch",
+            false,
+            Some(format!(
+                "GDI PrintWindow buffer ({image_w}x{image_h}) does not match GetWindowRect ({}x{}); physical coordinate mapping is unverified. Retry with capture_backend='wgc'.",
+                window_rect.width, window_rect.height
+            )),
+            Some("wgc"),
+        )
+    } else {
+        ("verified", true, None, None)
+    };
+    let meta = WindowGeometryMeta {
+        window_rect_px: window_rect.clone(),
+        dwm_extended_frame_bounds_px: dwm_bounds.cloned(),
+        window_dpi,
+        monitor_dpi,
+        dpi_awareness: awareness,
+        dpi_virtualized,
+        bitmap_origin_source: if size_ok { "get_window_rect" } else { "unverified_size_mismatch" },
+        coordinate_mapping_status: status,
+        coordinate_mapping_reliable: reliable,
+        coordinate_mapping_note: note,
+        recommended_backend: rec,
+    };
+    (window_rect.clone(), meta)
+}
+
+#[cfg_attr(not(all(windows, feature = "gpu-capture")), allow(dead_code))]
+pub fn resolve_wgc_window_geometry(
+    window_rect: &RectPx,
+    dwm_bounds: Option<&RectPx>,
+    image_w: u32,
+    image_h: u32,
+    window_dpi: u32,
+    monitor_dpi: u32,
+    awareness: WindowDpiAwareness,
+) -> (RectPx, WindowGeometryMeta) {
+    let dpi_virtualized = is_dpi_virtualized(awareness, window_dpi, monitor_dpi);
+    const TOL: u32 = 2;
+    let matches_dwm = dwm_bounds.is_some_and(|d| {
+        image_w.abs_diff(d.width) <= TOL && image_h.abs_diff(d.height) <= TOL
+    });
+    let matches_win = image_w.abs_diff(window_rect.width) <= TOL
+        && image_h.abs_diff(window_rect.height) <= TOL;
+    let (bounds, origin_src, status, reliable, note) = if matches_dwm {
+        let d = dwm_bounds.expect("checked");
+        let n = if image_w != d.width || image_h != d.height {
+            Some(format!("WGC frame ({image_w}x{image_h}) matches DWMWA_EXTENDED_FRAME_BOUNDS ({}x{}) within {TOL}px rounding tolerance.", d.width, d.height))
+        } else { None };
+        (RectPx { x: d.x, y: d.y, width: image_w, height: image_h }, "dwm_extended_frame_bounds", "verified", true, n)
+    } else if matches_win {
+        (RectPx { x: window_rect.x, y: window_rect.y, width: image_w, height: image_h }, "get_window_rect", "verified", true, None)
+    } else {
+        let fb = dwm_bounds.unwrap_or(window_rect);
+        (
+            RectPx { x: fb.x, y: fb.y, width: image_w, height: image_h },
+            "unverified_size_mismatch",
+            "uncertain_size_mismatch",
+            false,
+            Some(format!("WGC frame ({image_w}x{image_h}) differs from both DWMWA_EXTENDED_FRAME_BOUNDS ({:?}) and GetWindowRect ({}x{}) by more than {TOL}px; physical coordinate mapping is unverified.", dwm_bounds.map(|d| format!("{}x{}", d.width, d.height)), window_rect.width, window_rect.height)),
+        )
+    };
+    let meta = WindowGeometryMeta {
+        window_rect_px: window_rect.clone(),
+        dwm_extended_frame_bounds_px: dwm_bounds.cloned(),
+        window_dpi,
+        monitor_dpi,
+        dpi_awareness: awareness,
+        dpi_virtualized,
+        bitmap_origin_source: origin_src,
+        coordinate_mapping_status: status,
+        coordinate_mapping_reliable: reliable,
+        coordinate_mapping_note: note,
+        recommended_backend: None,
+    };
+    (bounds, meta)
+}
+
+pub fn ensure_verified_physical_mapping(frame: &CapturedFrame, operation: &str) -> Result<(), String> {
+    if let Some(ref geom) = frame.window_geometry {
+        if !geom.coordinate_mapping_reliable {
+            let rec = geom.recommended_backend.map(|b| format!("; retry with capture_backend='{b}'")).unwrap_or_default();
+            let detail = geom.coordinate_mapping_note.as_deref().unwrap_or("physical coordinate mapping is unverified");
+            return Err(format!("physical_coordinate_mapping_unsupported ({operation}, status={}): {detail}{rec}", geom.coordinate_mapping_status));
+        }
+    }
+    Ok(())
+}
+
 pub struct CapturedFrame {
     pub image: RawRgbImage,
     pub target_bounds_px: RectPx,
@@ -99,6 +258,7 @@ pub struct CapturedFrame {
     pub scale_factor: f64,
     pub display_id: Option<String>,
     pub hwnd: Option<u64>,
+    pub window_geometry: Option<WindowGeometryMeta>,
 }
 
 pub fn validate_get_dibits_scanlines(lines: i32, expected_height: i32) -> Result<(), String> {
@@ -426,6 +586,8 @@ mod win_impl {
         (96, 96)
     }
 
+    const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
+
     fn window_dpi(hwnd: HWND) -> u32 {
         unsafe {
             let user32 = LoadLibraryA(c"user32.dll".as_ptr());
@@ -442,6 +604,120 @@ mod win_impl {
             }
         }
         96
+    }
+
+    fn window_dpi_awareness(hwnd: HWND) -> WindowDpiAwareness {
+        unsafe {
+            let user32 = LoadLibraryA(c"user32.dll".as_ptr());
+            if !user32.is_null() {
+                let p_ctx = GetProcAddress(user32, c"GetWindowDpiAwarenessContext".as_ptr());
+                let p_aware =
+                    GetProcAddress(user32, c"GetAwarenessFromDpiAwarenessContext".as_ptr());
+                if !p_ctx.is_null() && !p_aware.is_null() {
+                    type FnGetCtx = unsafe extern "system" fn(HWND) -> isize;
+                    type FnGetAware = unsafe extern "system" fn(isize) -> i32;
+                    let f_ctx: FnGetCtx = std::mem::transmute(p_ctx);
+                    let f_aware: FnGetAware = std::mem::transmute(p_aware);
+                    let ctx = f_ctx(hwnd);
+                    if ctx != 0 {
+                        return match f_aware(ctx) {
+                            0 => WindowDpiAwareness::Unaware,
+                            1 => WindowDpiAwareness::SystemAware,
+                            2 => WindowDpiAwareness::PerMonitorAware,
+                            _ => WindowDpiAwareness::Unknown,
+                        };
+                    }
+                }
+            }
+        }
+        WindowDpiAwareness::Unknown
+    }
+
+    fn dwm_extended_frame_bounds(hwnd: HWND) -> Option<RectPx> {
+        unsafe {
+            let dwmapi = LoadLibraryA(c"dwmapi.dll".as_ptr());
+            if !dwmapi.is_null() {
+                let proc = GetProcAddress(dwmapi, c"DwmGetWindowAttribute".as_ptr());
+                if !proc.is_null() {
+                    type FnDwmGetAttr =
+                        unsafe extern "system" fn(HWND, DWORD, *mut c_void, DWORD) -> i32;
+                    let f: FnDwmGetAttr = std::mem::transmute(proc);
+                    let mut rect = RECT::default();
+                    let hr = f(
+                        hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut rect as *mut RECT).cast::<c_void>(),
+                        std::mem::size_of::<RECT>() as DWORD,
+                    );
+                    if hr == 0 {
+                        let w = rect.right.checked_sub(rect.left)?;
+                        let h = rect.bottom.checked_sub(rect.top)?;
+                        if w > 0 && h > 0 {
+                            return Some(RectPx {
+                                x: rect.left,
+                                y: rect.top,
+                                width: w as u32,
+                                height: h as u32,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "gpu-capture")]
+    pub(crate) fn query_window_geometry_inputs_impl(
+        hwnd_val: u64,
+    ) -> Result<(RectPx, Option<RectPx>, u32, u32, WindowDpiAwareness), String> {
+        set_per_monitor_dpi_aware();
+        let hwnd = hwnd_val as usize as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+            return Err(format!("unknown or inaccessible window hwnd: {hwnd_val}"));
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) == 0 } {
+            return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
+        }
+        let w_i32 = rect
+            .right
+            .checked_sub(rect.left)
+            .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid horizontal bounds"))?;
+        let h_i32 = rect
+            .bottom
+            .checked_sub(rect.top)
+            .ok_or_else(|| format!("window hwnd {hwnd_val} has invalid vertical bounds"))?;
+        if w_i32 <= 0 || h_i32 <= 0 {
+            return Err(format!(
+                "window hwnd {hwnd_val} has non-positive dimensions ({w_i32}x{h_i32})"
+            ));
+        }
+        let win_rect = RectPx {
+            x: rect.left,
+            y: rect.top,
+            width: w_i32 as u32,
+            height: h_i32 as u32,
+        };
+        let dwm_rect = dwm_extended_frame_bounds(hwnd);
+        let win_dpi = window_dpi(hwnd);
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mon_dpi = if hmon.is_null() {
+            win_dpi
+        } else {
+            monitor_dpi(hmon).0
+        };
+        let awareness = window_dpi_awareness(hwnd);
+        Ok((win_rect, dwm_rect, win_dpi, mon_dpi, awareness))
+    }
+
+    pub(crate) fn query_window_dwm_bounds_impl(hwnd_val: u64) -> Option<RectPx> {
+        set_per_monitor_dpi_aware();
+        let hwnd = hwnd_val as usize as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+            return None;
+        }
+        dwm_extended_frame_bounds(hwnd)
     }
 
     unsafe extern "system" fn enum_monitor_cb(
@@ -787,6 +1063,7 @@ mod win_impl {
                 scale_factor: d.scale_factor,
                 display_id: Some(d.id),
                 hwnd: None,
+                window_geometry: None,
             })
         }
 
@@ -809,6 +1086,7 @@ mod win_impl {
                 scale_factor: d.scale_factor,
                 display_id: Some(d.id),
                 hwnd: None,
+                window_geometry: None,
             }))
         }
 
@@ -845,6 +1123,7 @@ mod win_impl {
                 scale_factor,
                 display_id: None,
                 hwnd: None,
+                window_geometry: None,
             })
         }
 
@@ -885,6 +1164,7 @@ mod win_impl {
                 scale_factor,
                 display_id: None,
                 hwnd: None,
+                window_geometry: None,
             }))
         }
 
@@ -930,14 +1210,27 @@ mod win_impl {
             let image = capture_rect_gdi(Some(hwnd), &bounds_px)?;
             let dpi = window_dpi(hwnd);
             let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mon_dpi = if hmon.is_null() { dpi } else { monitor_dpi(hmon).0 };
+            let dwm_rect = dwm_extended_frame_bounds(hwnd);
+            let awareness = window_dpi_awareness(hwnd);
+            let (target_bounds_px, geom_meta) = resolve_gdi_window_geometry(
+                &bounds_px,
+                dwm_rect.as_ref(),
+                image.width,
+                image.height,
+                dpi,
+                mon_dpi,
+                awareness,
+            );
             Ok(CapturedFrame {
                 image,
-                target_bounds_px: bounds_px,
+                target_bounds_px,
                 dpi_x: dpi,
                 dpi_y: dpi,
                 scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
                 display_id: monitor_display_id(hmon),
                 hwnd: Some(hwnd_val),
+                window_geometry: Some(geom_meta),
             })
         }
 
@@ -1268,15 +1561,28 @@ mod win_impl {
         let (image, meta) = capture_rect_gdi_dib_section(Some(hwnd), &bounds_px)?;
         let dpi = window_dpi(hwnd);
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mon_dpi = if hmon.is_null() { dpi } else { monitor_dpi(hmon).0 };
+        let dwm_rect = dwm_extended_frame_bounds(hwnd);
+        let awareness = window_dpi_awareness(hwnd);
+        let (target_bounds_px, geom_meta) = resolve_gdi_window_geometry(
+            &bounds_px,
+            dwm_rect.as_ref(),
+            image.width,
+            image.height,
+            dpi,
+            mon_dpi,
+            awareness,
+        );
         Ok((
             CapturedFrame {
                 image,
-                target_bounds_px: bounds_px,
+                target_bounds_px,
                 dpi_x: dpi,
                 dpi_y: dpi,
                 scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
                 display_id: monitor_display_id(hmon),
                 hwnd: Some(hwnd_val),
+                window_geometry: Some(geom_meta),
             },
             meta,
         ))
@@ -1307,6 +1613,7 @@ mod win_impl {
                 scale_factor: d.scale_factor,
                 display_id: Some(d.id),
                 hwnd: None,
+                window_geometry: None,
             },
             direct,
             meta,
@@ -1346,6 +1653,7 @@ mod win_impl {
                 scale_factor: 1.0,
                 display_id: None,
                 hwnd: None,
+                window_geometry: None,
             },
             direct,
             meta,
@@ -1395,5 +1703,24 @@ pub(crate) fn capture_desktop_dib_section_native(
     {
         let _ = crop_rect;
         Err("unsupported platform: gdi_dib_section requires Windows".into())
+    }
+}
+
+#[cfg(all(windows, feature = "gpu-capture"))]
+pub(crate) fn query_window_geometry_inputs(
+    hwnd_val: u64,
+) -> Result<(RectPx, Option<RectPx>, u32, u32, WindowDpiAwareness), String> {
+    win_impl::query_window_geometry_inputs_impl(hwnd_val)
+}
+
+pub(crate) fn query_window_dwm_bounds_native(hwnd_val: u64) -> Option<RectPx> {
+    #[cfg(windows)]
+    {
+        win_impl::query_window_dwm_bounds_impl(hwnd_val)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_val;
+        None
     }
 }

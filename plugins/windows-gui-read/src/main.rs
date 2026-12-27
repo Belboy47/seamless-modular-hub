@@ -353,6 +353,10 @@ pub(crate) fn handle_capture(
     } else {
         frame.image.height
     };
+    if crop_rect_px.is_some() {
+        win32::ensure_verified_physical_mapping(&frame, "capture_screen crop")?;
+    }
+    let window_geometry = frame.window_geometry.clone();
     let t_crop = std::time::Instant::now();
     let (cropped_img, origin_x, origin_y) = if let Some(ref crop) = crop_rect_px {
         if direct_region_capture {
@@ -452,7 +456,11 @@ pub(crate) fn handle_capture(
         "coordinate_mapping": {
             "origin_screen_px": { "x": origin_x, "y": origin_y },
             "scale_x": scale_x,
-            "scale_y": scale_y
+            "scale_y": scale_y,
+            "status": window_geometry.as_ref().map(|g| g.coordinate_mapping_status).unwrap_or("verified"),
+            "reliable": window_geometry.as_ref().map(|g| g.coordinate_mapping_reliable).unwrap_or(true),
+            "recommended_backend": window_geometry.as_ref().and_then(|g| g.recommended_backend),
+            "note": window_geometry.as_ref().and_then(|g| g.coordinate_mapping_note.as_deref())
         },
         "dpi_x": frame.dpi_x,
         "dpi_y": frame.dpi_y,
@@ -479,6 +487,9 @@ pub(crate) fn handle_capture(
             "total_ms": t_total.elapsed().as_millis() as u64
         }
     });
+    if let (Some(geom), Some(obj)) = (window_geometry, out.as_object_mut()) {
+        obj.insert("window_geometry".into(), json!(geom));
+    }
     if let (Some(filename), Some(obj)) = (staged_filename, out.as_object_mut()) {
         obj.insert(
             "smh_artifact_stage".into(),
@@ -1698,6 +1709,7 @@ mod tests {
                     scale_factor: d.scale_factor,
                     display_id: Some(d.id),
                     hwnd: None,
+                    window_geometry: None,
                 })
             }
             fn capture_desktop(&self) -> Result<CapturedFrame, String> {
@@ -1718,6 +1730,7 @@ mod tests {
                     scale_factor: 1.0,
                     display_id: None,
                     hwnd: None,
+                    window_geometry: None,
                 })
             }
             fn capture_window(&self, _hwnd: u64) -> Result<CapturedFrame, String> {

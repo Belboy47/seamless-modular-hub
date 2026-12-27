@@ -1383,6 +1383,8 @@ pub(crate) fn handle_ocr_read_with_backend(
             )?;
             let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
             let (frame, _backend_meta) = crate::gpu_capture::capture_window_with_backend(backend, hwnd, backend_req)?;
+            crate::win32::ensure_verified_physical_mapping(&frame, "ocr_read window")?;
+            let window_geometry = frame.window_geometry.clone();
             let mut image = frame.image;
             let mut ox = frame.target_bounds_px.x;
             let mut oy = frame.target_bounds_px.y;
@@ -1408,14 +1410,21 @@ pub(crate) fn handle_ocr_read_with_backend(
                 Some(frame.dpi_x),
                 Some(frame.dpi_y),
                 Some(frame.scale_factor),
-                json!({
-                    "window": win,
-                    "crop_rect_px": applied_crop,
-                    "capture_mode": "window_only",
-                }),
+                {
+                    let mut m = json!({
+                        "window": win,
+                        "crop_rect_px": applied_crop,
+                        "capture_mode": "window_only",
+                    });
+                    if let (Some(geom), Some(obj)) = (window_geometry, m.as_object_mut()) {
+                        obj.insert("window_geometry".into(), json!(geom));
+                    }
+                    m
+                },
             )
         }
         "element" => {
+            let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
             let (hwnd, expected_pid) = parse_target_hwnd_pid(args, "ocr_read")?;
             let (selector, resolved_ref) =
                 parse_selector_or_element_ref(backend, args, hwnd, expected_pid, "ocr_read")?;
@@ -1442,11 +1451,6 @@ pub(crate) fn handle_ocr_read_with_backend(
                 timeout_ms: timeout_ms.min(uia::HARD_TIMEOUT_MS),
             };
             let state_res = backend.inspect_control_state(hwnd, &state_req)?;
-            let crop_rect = clamp_padded_element_crop(
-                &state_res.window.bounds_px,
-                &state_res.element.bounds_px,
-                padding_px,
-            )?;
             verify_capture_target_identity_and_geometry(
                 backend,
                 hwnd,
@@ -1454,8 +1458,13 @@ pub(crate) fn handle_ocr_read_with_backend(
                 pre_proc_creation,
                 &state_res.window,
             )?;
-            let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
             let (frame, _backend_meta) = crate::gpu_capture::capture_window_with_backend(backend, hwnd, backend_req)?;
+            crate::win32::ensure_verified_physical_mapping(&frame, "ocr_read element")?;
+            let crop_rect = clamp_padded_element_crop(
+                &frame.target_bounds_px,
+                &state_res.element.bounds_px,
+                padding_px,
+            )?;
             let (rx, ry, rw, rh) = translate_crop_rect_to_target(
                 &crop_rect,
                 &frame.target_bounds_px,
@@ -1471,6 +1480,9 @@ pub(crate) fn handle_ocr_read_with_backend(
                 "capture_mode": "window_only_element_crop",
                 "pre_capture_identity_verified": true,
             });
+            if let (Some(geom), Some(obj)) = (frame.window_geometry, meta.as_object_mut()) {
+                obj.insert("window_geometry".into(), json!(geom));
+            }
             if let (Some(rr), Some(obj)) = (resolved_ref, meta.as_object_mut()) {
                 obj.insert("resolved_ref".into(), rr);
             }

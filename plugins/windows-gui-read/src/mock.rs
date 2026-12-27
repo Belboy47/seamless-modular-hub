@@ -211,6 +211,7 @@ impl GuiBackend for MockGuiBackend {
             scale_factor: d.scale_factor,
             display_id: Some(d.id),
             hwnd: None,
+            window_geometry: None,
         })
     }
 
@@ -252,6 +253,7 @@ impl GuiBackend for MockGuiBackend {
             scale_factor: primary.scale_factor,
             display_id: None,
             hwnd: None,
+            window_geometry: None,
         })
     }
 
@@ -289,6 +291,7 @@ impl GuiBackend for MockGuiBackend {
             scale_factor: w.scale_factor,
             display_id: w.display_id,
             hwnd: Some(w.hwnd),
+            window_geometry: None,
         })
     }
 

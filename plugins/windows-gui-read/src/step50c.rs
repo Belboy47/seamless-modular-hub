@@ -801,6 +801,7 @@ pub(crate) fn handle_capture_element(
     staging_dir: Option<&Path>,
 ) -> Result<Value, String> {
     let total_start = Instant::now();
+    let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
     let (hwnd, expected_pid) = parse_target_hwnd_pid(args, "capture_element")?;
     let (selector, resolved_ref) =
         parse_selector_or_element_ref(backend, args, hwnd, expected_pid, "capture_element")?;
@@ -849,8 +850,16 @@ pub(crate) fn handle_capture_element(
     let state_res = backend.inspect_control_state(hwnd, &state_req)?;
     let resolve_elapsed_ms = resolve_start.elapsed().as_millis() as u64;
 
+    let clamp_bounds = if backend_req.backend == crate::gpu_capture::CaptureBackendKind::Wgc
+        && backend.backend_kind() != "mock_synthetic"
+    {
+        crate::win32::query_window_dwm_bounds_native(hwnd)
+            .unwrap_or_else(|| state_res.window.bounds_px.clone())
+    } else {
+        state_res.window.bounds_px.clone()
+    };
     let crop_rect = clamp_padded_element_crop(
-        &state_res.window.bounds_px,
+        &clamp_bounds,
         &state_res.element.bounds_px,
         padding_px,
     )?;
@@ -1744,6 +1753,7 @@ mod tests {
                 scale_factor: win.scale_factor,
                 display_id: win.display_id,
                 hwnd: Some(win.hwnd),
+                window_geometry: None,
             })
         }
 

@@ -64,6 +64,9 @@ impl Default for CaptureBackendRequest {
 }
 
 pub fn parse_capture_backend_request(args: &Value) -> Result<CaptureBackendRequest, String> {
+    if args.get("backend").is_some_and(|v| !v.is_null()) {
+        return Err("unsupported parameter 'backend'; use 'capture_backend' ('gdi', 'gdi_dib_section', 'wgc', or 'dxgi')".into());
+    }
     let backend = match args.get("capture_backend") {
         None | Some(Value::Null) => CaptureBackendKind::Gdi,
         Some(v) => {
@@ -188,9 +191,16 @@ pub fn handle_list_capture_backends() -> Result<Value, String> {
         let probe = native_gpu::probe_gpu_capabilities();
         Ok(json!({
             "default_backend": "gdi",
+            "request_parameter": "capture_backend",
+            "rejected_aliases": ["backend"],
             "capture_indicator_bypass_disabled": true,
             "continuous_background_capture": false,
             "window_desktop_fallback_disabled": true,
+            "fidelity_guidance": {
+                "default_policy": "Keep capture_backend='gdi' as the fast default (zero GPU init overhead); opt in explicitly to capture_backend='wgc' when DWM-composited visual fidelity or verified physical coordinates on DPI-virtualized windows are required.",
+                "gdi_caveats": "GDI PrintWindow uses GetWindowRect origin (including Windows invisible resize borders). On DPI-virtualized windows (e.g. DPI-unaware or mismatched-DPI system-aware windows on scaled displays) or certain DirectComposition/layered child controls, PrintWindow may show unscaled right/bottom margins or omit some rendered content (not universal across all GDI windows). When DPI virtualization breaks 1:1 physical mapping, cropped/element/OCR operations fail closed and recommend capture_backend='wgc'.",
+                "wgc_caveats": "WGC CreateForWindow captures the DWM-composited visible frame (DWMWA_EXTENDED_FRAME_BOUNDS) with higher one-shot startup latency. It avoids PrintWindow DPI-unaware margins in tested fixtures, but does not eliminate every capture limitation (e.g. protected/DRM/WDA_EXCLUDEFROMCAPTURE surfaces, some UWP/CoreWindow HWNDs returning E_INVALIDARG, OS capture border indicator, or startup overhead)."
+            },
             "adapter_name": probe.adapter_name,
             "backends": [
                 {
@@ -229,9 +239,16 @@ pub fn handle_list_capture_backends() -> Result<Value, String> {
     {
         Ok(json!({
             "default_backend": "gdi",
+            "request_parameter": "capture_backend",
+            "rejected_aliases": ["backend"],
             "capture_indicator_bypass_disabled": true,
             "continuous_background_capture": false,
             "window_desktop_fallback_disabled": true,
+            "fidelity_guidance": {
+                "default_policy": "Keep capture_backend='gdi' as the fast default; opt in explicitly to capture_backend='wgc' (when gpu-capture is compiled) for DWM-composited visible bounds or DPI-virtualized windows.",
+                "gdi_caveats": "GDI PrintWindow uses GetWindowRect origin; DPI-virtualized windows do not provide 1:1 physical mapping under GDI PrintWindow.",
+                "wgc_caveats": "WGC requires the gpu-capture feature on Windows and still has OS-level limitations (e.g. protected surfaces, some UWP/CoreWindow HWNDs, higher one-shot startup latency)."
+            },
             "adapter_name": null,
             "backends": [
                 {"id": "gdi", "available": cfg!(windows), "target_types": ["window", "display", "desktop"]},
@@ -967,15 +984,23 @@ pub(crate) mod native_gpu {
                 format!("IGraphicsCaptureItemInterop::CreateForWindow({hwnd_val}) failed: {e}")
             })?;
         let (image, meta) = capture_wgc_item_oneshot(&item, timeout_ms, t_init)?;
+        let (win_rect, dwm_bounds, win_dpi, mon_dpi, awareness) =
+            crate::win32::query_window_geometry_inputs(hwnd_val).unwrap_or_else(|_| {
+                (win.bounds_px.clone(), None, win.dpi, win.dpi, crate::win32::WindowDpiAwareness::Unknown)
+            });
+        let (target_bounds_px, geom_meta) = crate::win32::resolve_wgc_window_geometry(
+            &win_rect, dwm_bounds.as_ref(), image.width, image.height, win_dpi, mon_dpi, awareness,
+        );
         Ok((
             CapturedFrame {
                 image,
-                target_bounds_px: win.bounds_px.clone(),
-                dpi_x: win.dpi,
-                dpi_y: win.dpi,
-                scale_factor: win.scale_factor,
+                target_bounds_px,
+                dpi_x: win_dpi,
+                dpi_y: win_dpi,
+                scale_factor: (win_dpi as f64 / 96.0 * 100.0).round() / 100.0,
                 display_id: win.display_id.clone(),
                 hwnd: Some(hwnd_val),
+                window_geometry: Some(geom_meta),
             },
             meta,
         ))
@@ -1007,6 +1032,7 @@ pub(crate) mod native_gpu {
                 scale_factor: disp.scale_factor,
                 display_id: Some(disp.id.clone()),
                 hwnd: None,
+                window_geometry: None,
             },
             meta,
         ))
@@ -1180,6 +1206,7 @@ pub(crate) mod native_gpu {
                 scale_factor: disp.scale_factor,
                 display_id: Some(disp.id.clone()),
                 hwnd: None,
+                window_geometry: None,
             },
             CaptureBackendMeta {
                 requested_backend: CaptureBackendKind::Dxgi.as_str(),
@@ -1499,5 +1526,328 @@ mod tests {
         }
 
         println!("BENCH_REPEATED_JSON={}", serde_json::to_string(&results).unwrap());
+    }
+
+    #[test]
+    fn step56a_gdi_and_wgc_geometry_dpi_and_negative_origin_regressions() {
+        use crate::win32::{
+            ensure_verified_physical_mapping, resolve_gdi_window_geometry,
+            resolve_wgc_window_geometry, CapturedFrame, RectPx, WindowDpiAwareness,
+        };
+
+        // 1) PMV2 framed window on negative-origin monitor
+        let win_rect = RectPx { x: -1500, y: -200, width: 418, height: 272 };
+        let dwm_rect = RectPx { x: -1492, y: -200, width: 402, height: 264 };
+
+        let (gdi_bounds, gdi_meta) = resolve_gdi_window_geometry(
+            &win_rect, Some(&dwm_rect), 418, 272, 120, 120, WindowDpiAwareness::PerMonitorAware,
+        );
+        assert_eq!(gdi_bounds, win_rect);
+        assert_eq!(gdi_meta.bitmap_origin_source, "get_window_rect");
+        assert_eq!(gdi_meta.coordinate_mapping_status, "verified");
+        assert!(gdi_meta.coordinate_mapping_reliable);
+        assert!(!gdi_meta.dpi_virtualized);
+        assert_eq!(gdi_meta.dwm_extended_frame_bounds_px, Some(dwm_rect.clone()));
+        assert!(gdi_meta.recommended_backend.is_none());
+
+        let (wgc_bounds, wgc_meta) = resolve_wgc_window_geometry(
+            &win_rect, Some(&dwm_rect), 402, 264, 120, 120, WindowDpiAwareness::PerMonitorAware,
+        );
+        assert_eq!(wgc_bounds, dwm_rect);
+        assert_eq!(wgc_meta.bitmap_origin_source, "dwm_extended_frame_bounds");
+        assert_eq!(wgc_meta.coordinate_mapping_status, "verified");
+        assert!(wgc_meta.coordinate_mapping_reliable);
+
+        // 2) DPI-unaware window on 120 DPI display
+        let un_win = RectPx { x: 100, y: 100, width: 420, height: 274 };
+        let un_dwm = RectPx { x: 109, y: 100, width: 402, height: 264 };
+        let (un_gdi_bounds, un_gdi_meta) = resolve_gdi_window_geometry(
+            &un_win, Some(&un_dwm), 420, 274, 96, 120, WindowDpiAwareness::Unaware,
+        );
+        assert_eq!(un_gdi_bounds, un_win);
+        assert!(un_gdi_meta.dpi_virtualized);
+        assert_eq!(un_gdi_meta.coordinate_mapping_status, "uncertain_dpi_virtualized_gdi");
+        assert!(!un_gdi_meta.coordinate_mapping_reliable);
+        assert_eq!(un_gdi_meta.recommended_backend, Some("wgc"));
+
+        let un_gdi_frame = CapturedFrame {
+            image: RawRgbImage { width: 420, height: 274, rgb: vec![0; 420 * 274 * 3] },
+            target_bounds_px: un_gdi_bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            display_id: Some("DISPLAY2".into()),
+            hwnd: Some(999),
+            window_geometry: Some(un_gdi_meta),
+        };
+        let err = ensure_verified_physical_mapping(&un_gdi_frame, "capture_screen crop").unwrap_err();
+        assert!(err.contains("physical_coordinate_mapping_unsupported"));
+        assert!(err.contains("capture_backend='wgc'"));
+
+        let (un_wgc_bounds, un_wgc_meta) = resolve_wgc_window_geometry(
+            &un_win, Some(&un_dwm), 402, 265, 96, 120, WindowDpiAwareness::Unaware,
+        );
+        assert_eq!(un_wgc_bounds, RectPx { x: 109, y: 100, width: 402, height: 265 });
+        assert_eq!(un_wgc_meta.bitmap_origin_source, "dwm_extended_frame_bounds");
+        assert_eq!(un_wgc_meta.coordinate_mapping_status, "verified");
+        assert!(un_wgc_meta.coordinate_mapping_reliable);
+
+        // 3) WGC unexpected size mismatch fails closed
+        let (_bad_bounds, bad_meta) = resolve_wgc_window_geometry(
+            &win_rect, Some(&dwm_rect), 300, 150, 120, 120, WindowDpiAwareness::PerMonitorAware,
+        );
+        assert_eq!(bad_meta.bitmap_origin_source, "unverified_size_mismatch");
+        assert_eq!(bad_meta.coordinate_mapping_status, "uncertain_size_mismatch");
+        assert!(!bad_meta.coordinate_mapping_reliable);
+    }
+
+    #[test]
+    fn step56a_rejects_ambiguous_backend_alias_and_exposes_fidelity_guidance() {
+        let err = parse_capture_backend_request(&json!({"backend": "wgc"})).unwrap_err();
+        assert!(err.contains("unsupported parameter 'backend'"));
+        assert!(err.contains("capture_backend"));
+
+        let err2 = parse_capture_backend_request(&json!({"backend": "gdi", "capture_backend": "wgc"})).unwrap_err();
+        assert!(err2.contains("unsupported parameter 'backend'"));
+
+        let list = handle_list_capture_backends().unwrap();
+        assert_eq!(list["default_backend"], "gdi");
+        assert_eq!(list["request_parameter"], "capture_backend");
+        assert_eq!(list["rejected_aliases"][0], "backend");
+        assert!(list["fidelity_guidance"]["default_policy"].as_str().is_some());
+        assert!(list["fidelity_guidance"]["gdi_caveats"].as_str().is_some());
+        assert!(list["fidelity_guidance"]["wgc_caveats"].as_str().is_some());
+    }
+
+    #[test]
+    fn step56a_capture_screen_and_ocr_fail_closed_on_dpi_virtualized_gdi_crop() {
+        use crate::win32::{
+            resolve_gdi_window_geometry, CapturedFrame, DisplayInfo, GuiBackend, RectPx,
+            WindowDpiAwareness, WindowInfo,
+        };
+
+        struct VirtualizedGdiMock;
+        impl GuiBackend for VirtualizedGdiMock {
+            fn backend_kind(&self) -> &'static str { "mock_synthetic" }
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> { Ok(vec![]) }
+            fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+                Ok(vec![WindowInfo {
+                    hwnd: 7777,
+                    title: "Legacy App".into(),
+                    class_name: "LegacyClass".into(),
+                    pid: 4242,
+                    display_id: Some("DISPLAY2".into()),
+                    bounds_px: RectPx { x: 100, y: 100, width: 420, height: 274 },
+                    dpi: 96,
+                    scale_factor: 1.0,
+                    is_minimized: false,
+                    is_visible: true,
+                }])
+            }
+            fn capture_display(&self, _: &str) -> Result<CapturedFrame, String> { Err("unused".into()) }
+            fn capture_desktop(&self) -> Result<CapturedFrame, String> { Err("unused".into()) }
+            fn capture_window(&self, hwnd: u64) -> Result<CapturedFrame, String> {
+                let win_rect = RectPx { x: 100, y: 100, width: 420, height: 274 };
+                let dwm_rect = RectPx { x: 109, y: 100, width: 402, height: 264 };
+                let (tb, geom) = resolve_gdi_window_geometry(
+                    &win_rect, Some(&dwm_rect), 420, 274, 96, 120, WindowDpiAwareness::Unaware,
+                );
+                Ok(CapturedFrame {
+                    image: RawRgbImage { width: 420, height: 274, rgb: vec![0; 420 * 274 * 3] },
+                    target_bounds_px: tb,
+                    dpi_x: 96,
+                    dpi_y: 96,
+                    scale_factor: 1.0,
+                    display_id: Some("DISPLAY2".into()),
+                    hwnd: Some(hwnd),
+                    window_geometry: Some(geom),
+                })
+            }
+            fn inspect_window_text(&self, _: u64, _: &crate::uia::InspectWindowOptions) -> Result<crate::uia::WindowTextInspection, String> { Err("unused".into()) }
+            fn verify_control_value(&self, _: u64, _: &crate::uia::VerifyControlValueRequest) -> Result<crate::uia::ControlValueVerification, String> { Err("unused".into()) }
+            fn inspect_control_state(&self, _: u64, _: &crate::uia::InspectControlStateRequest) -> Result<crate::uia::ControlStateInspection, String> { Err("unused".into()) }
+        }
+
+        let dir = std::env::temp_dir().join(format!("smh_step56a_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = VirtualizedGdiMock;
+
+        let uncropped = crate::handle_capture(
+            &mock,
+            &json!({"target_type": "window", "hwnd": 7777}),
+            Some(&dir),
+        ).unwrap();
+        assert_eq!(uncropped["coordinate_mapping"]["reliable"], false);
+        assert_eq!(uncropped["coordinate_mapping"]["status"], "uncertain_dpi_virtualized_gdi");
+        assert_eq!(uncropped["coordinate_mapping"]["recommended_backend"], "wgc");
+        assert_eq!(uncropped["window_geometry"]["dpi_virtualized"], true);
+
+        let crop_err = crate::handle_capture(
+            &mock,
+            &json!({
+                "target_type": "window",
+                "hwnd": 7777,
+                "crop_rect_px": {"x": 120, "y": 120, "width": 80, "height": 40}
+            }),
+            Some(&dir),
+        ).unwrap_err();
+        assert!(crop_err.contains("physical_coordinate_mapping_unsupported"));
+        assert!(crop_err.contains("capture_backend='wgc'"));
+
+        let ocr_err = crate::ocr::handle_ocr_read(
+            &mock,
+            &json!({"target_type": "window", "hwnd": 7777, "expected_pid": 4242}),
+            Some(&dir),
+        ).unwrap_err();
+        assert!(ocr_err.contains("physical_coordinate_mapping_unsupported"));
+        assert!(ocr_err.contains("capture_backend='wgc'"));
+
+        let el_err = crate::step50c::handle_capture_element(
+            &mock,
+            &json!({"hwnd": 7777, "expected_pid": 4242, "backend": "wgc"}),
+            Some(&dir),
+        ).unwrap_err();
+        assert!(el_err.contains("unsupported parameter 'backend'"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::upper_case_acronyms)]
+    #[test]
+    fn step56a_native_nonactivating_fixture_gdi_vs_wgc_geometry() {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        type HWND = *mut c_void;
+        type HINSTANCE = *mut c_void;
+        type DWORD = u32;
+        type BOOL = i32;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(
+                ex: DWORD,
+                cls: *const u16,
+                title: *const u16,
+                style: DWORD,
+                x: i32,
+                y: i32,
+                w: i32,
+                h: i32,
+                parent: HWND,
+                menu: *mut c_void,
+                inst: HINSTANCE,
+                param: *mut c_void,
+            ) -> HWND;
+            fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+            fn UpdateWindow(hwnd: HWND) -> BOOL;
+            fn DestroyWindow(hwnd: HWND) -> BOOL;
+        }
+
+        let cls_w: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = "SMH-STEP56A-Fixture"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0x0800_0000, // WS_EX_NOACTIVATE
+                cls_w.as_ptr(),
+                title_w.as_ptr(),
+                0x00CF_0000, // WS_OVERLAPPEDWINDOW
+                160,
+                160,
+                360,
+                220,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+
+        struct Guard(HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.0.is_null() {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+        let _guard = Guard(hwnd);
+
+        unsafe {
+            ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+            UpdateWindow(hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let backend = crate::win32::RealWindowsBackend;
+        let hwnd_u64 = hwnd as usize as u64;
+
+        let (gdi_frame, _) = capture_window_with_backend(
+            &backend,
+            hwnd_u64,
+            CaptureBackendRequest {
+                backend: CaptureBackendKind::Gdi,
+                allow_fallback: false,
+                timeout_ms: DEFAULT_CAPTURE_TIMEOUT_MS,
+            },
+        )
+        .expect("GDI capture of self-owned fixture should succeed");
+        let gdi_geom = gdi_frame
+            .window_geometry
+            .as_ref()
+            .expect("GDI window_geometry");
+        assert_eq!(gdi_frame.image.width, gdi_geom.window_rect_px.width);
+        assert_eq!(gdi_frame.image.height, gdi_geom.window_rect_px.height);
+        assert_eq!(gdi_frame.target_bounds_px, gdi_geom.window_rect_px);
+        assert_eq!(gdi_geom.bitmap_origin_source, "get_window_rect");
+
+        let (dib_frame, _) = capture_window_with_backend(
+            &backend,
+            hwnd_u64,
+            CaptureBackendRequest {
+                backend: CaptureBackendKind::GdiDibSection,
+                allow_fallback: false,
+                timeout_ms: DEFAULT_CAPTURE_TIMEOUT_MS,
+            },
+        )
+        .expect("DIBSection capture of self-owned fixture should succeed");
+        let dib_geom = dib_frame
+            .window_geometry
+            .as_ref()
+            .expect("DIBSection window_geometry");
+        assert_eq!(dib_frame.image.width, dib_geom.window_rect_px.width);
+        assert_eq!(dib_frame.image.height, dib_geom.window_rect_px.height);
+        assert_eq!(dib_frame.target_bounds_px, dib_geom.window_rect_px);
+        assert_eq!(dib_geom.bitmap_origin_source, "get_window_rect");
+
+        // Verify live DWMWA_EXTENDED_FRAME_BOUNDS inset is recorded without shifting GDI PrintWindow origin.
+        if let Some(ref dwm) = gdi_geom.dwm_extended_frame_bounds_px {
+            assert!(dwm.width <= gdi_geom.window_rect_px.width);
+            assert!(dwm.height <= gdi_geom.window_rect_px.height);
+            assert!(dwm.x >= gdi_geom.window_rect_px.x);
+            assert!(dwm.y >= gdi_geom.window_rect_px.y);
+            // Cross-check WGC geometry reconciliation against this live fixture's exact rects.
+            let (wgc_bounds, wgc_geom) = crate::win32::resolve_wgc_window_geometry(
+                &gdi_geom.window_rect_px,
+                Some(dwm),
+                dwm.width,
+                dwm.height,
+                gdi_geom.window_dpi,
+                gdi_geom.monitor_dpi,
+                gdi_geom.dpi_awareness,
+            );
+            assert_eq!(wgc_bounds, *dwm);
+            assert_eq!(wgc_geom.bitmap_origin_source, "dwm_extended_frame_bounds");
+            assert_eq!(wgc_geom.coordinate_mapping_status, "verified");
+            assert!(wgc_geom.coordinate_mapping_reliable);
+        }
     }
 }

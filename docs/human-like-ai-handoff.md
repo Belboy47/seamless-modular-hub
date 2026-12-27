@@ -747,3 +747,23 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 - **Protected-before-name & non-actionable refs**: `get_accState` (`STATE_SYSTEM_PROTECTED`) runs before `get_accRole`/`get_accName`; `get_accValue` is never called; MSAA hits never mint actionable UIA snapshot refs (`ref_unsupported_reason: "msaa_child_id_not_actionable"`).
 - **Virtualized controls**: Confirmed against `business-uia-legacy-lab` that native `SysListView32` (`LVS_OWNERDATA`) returns `Unsupported` for `ItemContainer::FindItemByProperty` and positive `ItemContainer`/`Realize`/`ScrollIntoView` evidence is mock-only. `windows_gui_read` claims zero native virtualized-item support and performs zero implicit `Realize` or scroll.
 - **Capture/codec untouched**: Zero changes to `codec.rs`, `gpu_capture.rs`, or capture paths (reserved for Antigravity's mixed-DPI investigation).
+
+---
+
+## STEP-56A: Bounded Target-Window Screenshot Geometry & Fidelity Correction (`plugins/windows-gui-read`)
+
+### 1. Own-vs-Reuse Decision
+- Kept `windows-rs` (`0.61`, MIT/Apache-2.0, already optional under `gpu-capture`) for WGC/D3D11/WinRT.
+- Did **not** adopt `windows-capture` (MIT) or `xcap` (Apache-2.0): neither provides explicit physical-coordinate uncertainty/DPI-virtualization diagnostics or fail-closed target isolation, and `DWMWA_EXTENDED_FRAME_BOUNDS` must not be blindly used as `PrintWindow` bitmap origin.
+- Added lightweight dynamic Win32 FFI (`dwmapi.dll!DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` and `user32.dll!GetWindowDpiAwarenessContext` / `GetAwarenessFromDpiAwarenessContext`) in `src/win32.rs` so both default (`gpu-capture`) and `--no-default-features` offline-locked builds remain dependency-free.
+
+### 2. Geometry, Coordinate Mapping & Contract Fixes
+1. **Explicit `WindowGeometryMeta` (`src/win32.rs`, `src/main.rs`)**:
+   - **GDI / `gdi_dib_section` (`PrintWindow`)**: Keeps `GetWindowRect` as `bitmap_origin_source: "get_window_rect"` (never shifts origin to DWM or crops black pixels) while also recording `dwm_extended_frame_bounds_px`, `window_dpi`, `monitor_dpi`, `dpi_awareness`, and `dpi_virtualized`.
+   - **DPI-virtualized GDI windows** (e.g. `unaware` on >96 DPI display or `system_aware` on mismatched-DPI display): `capture_screen` (uncropped) flags `coordinate_mapping.status: "uncertain_dpi_virtualized_gdi"`, `reliable: false`, `recommended_backend: "wgc"`. Cropped `capture_screen`, `capture_element`, and `ocr_read` (`window`/`element`) fail closed (`physical_coordinate_mapping_unsupported`) recommending explicit `capture_backend='wgc'` instead of mislabeling physical coordinates.
+   - **WGC (`CreateForWindow`) (`src/gpu_capture.rs`)**: Reconciles actual WGC frame size against `DWMWA_EXTENDED_FRAME_BOUNDS` (within ?2px rounding tolerance) and sets `target_bounds_px` / `origin_screen_px` to the validated visible DWM origin (`bitmap_origin_source: "dwm_extended_frame_bounds"`), including negative monitor origins; fails closed as `uncertain_size_mismatch` if frame size matches neither DWM nor `GetWindowRect`.
+   - **`capture_element` / `ocr_read` (`src/step50c.rs`, `src/ocr.rs`)**: Clamps padded element crops to visible DWM bounds under WGC and fails closed on unverified physical mapping.
+2. **Parameter clarity & fidelity guidance (`src/gpu_capture.rs`)**:
+   - Rejects ambiguous `"backend"` request parameter across `capture_screen`, `capture_element`, and `ocr_read` with explicit error pointing to `capture_backend`.
+   - `list_capture_backends` exposes `request_parameter: "capture_backend"`, `rejected_aliases: ["backend"]`, and balanced `fidelity_guidance` (keeping `gdi` default and same-scope fallback constraints without claiming GDI missing text is universal or WGC avoids every OS capture limitation).
+
