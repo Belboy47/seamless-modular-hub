@@ -623,11 +623,33 @@ fn handle_inspect_window_text(
         Some(_) => return Err("root_selector must be an object".into()),
     };
 
+    let previous_snapshot_id = match args.get("previous_snapshot_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "previous_snapshot_id must be a string".to_string())?
+                .trim();
+            if s.is_empty() {
+                return Err("previous_snapshot_id must not be empty".to_string());
+            }
+            Some(s.to_string())
+        }
+    };
     let include_refs = match args.get("include_refs") {
-        None | Some(Value::Null) => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| "include_refs must be a boolean".to_string())?,
+        None | Some(Value::Null) => previous_snapshot_id.is_some(),
+        Some(v) => {
+            let b = v
+                .as_bool()
+                .ok_or_else(|| "include_refs must be a boolean".to_string())?;
+            if !b && previous_snapshot_id.is_some() {
+                return Err(
+                    "previous_snapshot_id requires include_refs=true (or omit include_refs)"
+                        .to_string(),
+                );
+            }
+            b
+        }
     };
     let ref_ttl_ms = match args.get("ref_ttl_ms") {
         None | Some(Value::Null) => smh_windows_uia_patterns::snapshots::DEFAULT_SNAPSHOT_TTL_MS,
@@ -672,20 +694,43 @@ fn handle_inspect_window_text(
         backend.backend_kind()
     };
 
-    let snapshot_meta = if include_refs {
+    if include_refs {
         use smh_windows_uia_patterns::snapshots::{
-            default_snapshot_dir, generate_snapshot_id, now_epoch_ms,
-            query_process_creation_time_100ns, save_snapshot, SnapshotRefRecord, UiSnapshot,
-            SNAPSHOT_SCHEMA_VERSION,
+            compute_snapshot_diff, default_snapshot_dir, generate_snapshot_id,
+            load_baseline_snapshot, now_epoch_ms, query_process_creation_time_100ns, save_snapshot,
+            SnapshotDiffOutcome, SnapshotQuerySignature, SnapshotRefRecord, SnapshotResolveError,
+            UiSnapshot, SNAPSHOT_OWNER_TAG, SNAPSHOT_SCHEMA_VERSION,
         };
+        let dir = default_snapshot_dir();
         let now_ms = now_epoch_ms();
         let snapshot_id = generate_snapshot_id(now_ms);
         let expires_at_ms = now_ms.saturating_add(ref_ttl_ms);
-        let proc_creation = if backend.backend_kind() == "mock_synthetic" {
-            0
+        let live_proc_creation = if backend.backend_kind() == "mock_synthetic" {
+            None
         } else {
-            query_process_creation_time_100ns(result.window.pid).unwrap_or(0)
+            query_process_creation_time_100ns(result.window.pid)
         };
+        let sig = SnapshotQuerySignature {
+            include_offscreen: opts.include_offscreen,
+            include_control_states: opts.include_control_states,
+            interactive_only: opts.interactive_only,
+            roles: opts.roles.clone(),
+            name_contains: opts.name_contains.clone(),
+            automation_id: opts.automation_id.clone(),
+            root_selector: opts.root_selector.as_ref().map(|r| {
+                format!(
+                    "{}|{}|{}",
+                    r.role.trim().to_ascii_lowercase(),
+                    r.name.as_deref().unwrap_or(""),
+                    r.automation_id.as_deref().unwrap_or("")
+                )
+            }),
+            max_nodes: opts.max_nodes,
+            max_text_chars: opts.max_text_chars,
+            max_total_chars: opts.max_total_chars,
+        }
+        .canonicalize();
+
         let refs: Vec<SnapshotRefRecord> = result
             .nodes
             .iter()
@@ -704,57 +749,185 @@ fn handle_inspect_window_text(
                         n.bounds_px.height as i32,
                     ],
                     is_enabled: n.enabled,
+                    focused: n.focused,
+                    toggle_state: n.toggle_state.clone(),
+                    is_selected: n.is_selected,
+                    value_sha256: n.value.as_deref().map(|v| uia::sha256_hex(v.as_bytes())),
                 })
             })
             .collect();
         let ref_count = refs.len();
         let snap = UiSnapshot {
             version: SNAPSHOT_SCHEMA_VERSION,
+            owner: SNAPSHOT_OWNER_TAG.to_string(),
             snapshot_id: snapshot_id.clone(),
             created_at_ms: now_ms,
             expires_at_ms,
             hwnd: result.window.hwnd,
             pid: result.window.pid,
-            process_creation_time_100ns: proc_creation,
+            process_creation_time_100ns: live_proc_creation.unwrap_or(0),
             window_class: result.window.class_name.clone(),
             scope_root: result.stats.scoped_root.clone(),
             filtered: result.stats.filtered,
+            complete: result.stats.complete,
+            truncated: result.stats.truncated,
+            timed_out: result.stats.timed_out,
+            query_signature: Some(sig),
             refs,
         };
-        save_snapshot(&default_snapshot_dir(), &snap, now_ms)?;
-        Some((snapshot_id, expires_at_ms, ref_ttl_ms, ref_count))
-    } else {
-        None
-    };
 
-    let mut out = if format == "compact" {
+        let diff_outcome: Option<SnapshotDiffOutcome> = previous_snapshot_id.as_deref().map(|prev_sid| {
+            match load_baseline_snapshot(
+                &dir,
+                prev_sid,
+                now_ms,
+                result.window.hwnd,
+                result.window.pid,
+                live_proc_creation,
+                Some(result.window.class_name.as_str()),
+            ) {
+                Ok(prev_snap) => compute_snapshot_diff(&prev_snap, &snap),
+                Err(e) => {
+                    let reason = match e {
+                        SnapshotResolveError::Expired(_) => "baseline_expired",
+                        SnapshotResolveError::TargetMismatch(_) => "baseline_target_mismatch",
+                        SnapshotResolveError::ProcessReused(_) => "baseline_process_reused",
+                        SnapshotResolveError::InvalidId(_)
+                        | SnapshotResolveError::NotFound(_)
+                        | SnapshotResolveError::Malformed(_)
+                        | SnapshotResolveError::RefNotFound(_) => "baseline_missing_or_invalid",
+                    };
+                    SnapshotDiffOutcome {
+                        mode: "full",
+                        fallback_reason: Some(reason),
+                        unchanged_count: 0,
+                        delta: None,
+                    }
+                }
+            }
+        });
+
+        save_snapshot(&dir, &snap, now_ms)?;
+
+        if let Some(diff) = diff_outcome {
+            if diff.mode == "unchanged" {
+                return Ok(json!({
+                    "backend": backend_label,
+                    "coordinate_space": "physical_pixels",
+                    "format": format,
+                    "snapshot_mode": "unchanged",
+                    "snapshot_id": snapshot_id,
+                    "previous_snapshot_id": previous_snapshot_id,
+                    "snapshot_expires_at_ms": expires_at_ms,
+                    "snapshot_ttl_ms": ref_ttl_ms,
+                    "ref_count": ref_count,
+                    "unchanged_count": diff.unchanged_count,
+                    "window": result.window,
+                    "stats": result.stats,
+                }));
+            }
+            if diff.mode == "delta" {
+                return Ok(json!({
+                    "backend": backend_label,
+                    "coordinate_space": "physical_pixels",
+                    "format": format,
+                    "snapshot_mode": "delta",
+                    "snapshot_id": snapshot_id,
+                    "previous_snapshot_id": previous_snapshot_id,
+                    "snapshot_expires_at_ms": expires_at_ms,
+                    "snapshot_ttl_ms": ref_ttl_ms,
+                    "ref_count": ref_count,
+                    "unchanged_count": diff.unchanged_count,
+                    "delta": diff.delta,
+                    "window": result.window,
+                    "stats": result.stats,
+                }));
+            }
+            let out = if format == "compact" {
+                let nodes_text = uia::format_nodes_compact(&result.nodes);
+                json!({
+                    "backend": backend_label,
+                    "coordinate_space": "physical_pixels",
+                    "format": "compact",
+                    "snapshot_mode": "full",
+                    "fallback_reason": diff.fallback_reason,
+                    "previous_snapshot_id": previous_snapshot_id,
+                    "snapshot_id": snapshot_id,
+                    "snapshot_expires_at_ms": expires_at_ms,
+                    "snapshot_ttl_ms": ref_ttl_ms,
+                    "ref_count": ref_count,
+                    "window": result.window,
+                    "stats": result.stats,
+                    "nodes_text": nodes_text,
+                })
+            } else {
+                json!({
+                    "backend": backend_label,
+                    "coordinate_space": "physical_pixels",
+                    "snapshot_mode": "full",
+                    "fallback_reason": diff.fallback_reason,
+                    "previous_snapshot_id": previous_snapshot_id,
+                    "snapshot_id": snapshot_id,
+                    "snapshot_expires_at_ms": expires_at_ms,
+                    "snapshot_ttl_ms": ref_ttl_ms,
+                    "ref_count": ref_count,
+                    "window": result.window,
+                    "stats": result.stats,
+                    "nodes": result.nodes,
+                })
+            };
+            return Ok(out);
+        }
+
+        let out = if format == "compact" {
+            let nodes_text = uia::format_nodes_compact(&result.nodes);
+            json!({
+                "backend": backend_label,
+                "coordinate_space": "physical_pixels",
+                "format": "compact",
+                "snapshot_id": snapshot_id,
+                "snapshot_expires_at_ms": expires_at_ms,
+                "snapshot_ttl_ms": ref_ttl_ms,
+                "ref_count": ref_count,
+                "window": result.window,
+                "stats": result.stats,
+                "nodes_text": nodes_text,
+            })
+        } else {
+            json!({
+                "backend": backend_label,
+                "coordinate_space": "physical_pixels",
+                "snapshot_id": snapshot_id,
+                "snapshot_expires_at_ms": expires_at_ms,
+                "snapshot_ttl_ms": ref_ttl_ms,
+                "ref_count": ref_count,
+                "window": result.window,
+                "stats": result.stats,
+                "nodes": result.nodes,
+            })
+        };
+        return Ok(out);
+    }
+
+    if format == "compact" {
         let nodes_text = uia::format_nodes_compact(&result.nodes);
-        json!({
+        Ok(json!({
             "backend": backend_label,
             "coordinate_space": "physical_pixels",
             "format": "compact",
             "window": result.window,
             "stats": result.stats,
             "nodes_text": nodes_text,
-        })
+        }))
     } else {
-        json!({
+        Ok(json!({
             "backend": backend_label,
             "coordinate_space": "physical_pixels",
             "window": result.window,
             "stats": result.stats,
             "nodes": result.nodes,
-        })
-    };
-    if let Some((sid, exp, ttl, cnt)) = snapshot_meta {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("snapshot_id".to_string(), json!(sid));
-            obj.insert("snapshot_expires_at_ms".to_string(), json!(exp));
-            obj.insert("snapshot_ttl_ms".to_string(), json!(ttl));
-            obj.insert("ref_count".to_string(), json!(cnt));
-        }
+        }))
     }
-    Ok(out)
 }
 
 fn parse_selector_or_element_ref(
@@ -2135,8 +2308,11 @@ mod tests {
     }
 
 
+    static SNAPSHOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn snapshot_refs_opt_in_and_fail_closed_resolution() {
+        let _env_guard = SNAPSHOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let backend = mock::MockGuiBackend;
         let tmp_dir = std::env::temp_dir().join(format!(
             "smh_read_snap_test_{}",
@@ -2286,6 +2462,165 @@ mod tests {
         )
         .unwrap_err();
         assert!(exp_err.contains("expired"), "unexpected err: {exp_err}");
+
+        std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn incremental_snapshots_unchanged_delta_full_fallbacks_and_reflow_readback() {
+        let _env_guard = SNAPSHOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = mock::MockGuiBackend;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "smh_read_inc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::set_var("SMH_UIA_SNAPSHOT_DIR", &tmp_dir);
+
+        // 1. Baseline snapshot
+        let s1 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "compact", "include_refs": true}),
+            None,
+        )
+        .expect("baseline");
+        let sid1 = s1["snapshot_id"].as_str().unwrap().to_string();
+
+        // 2. Identical follow-up -> snapshot_mode = "unchanged" (omits nodes_text, new snapshot_id)
+        let s2 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "compact", "previous_snapshot_id": sid1}),
+            None,
+        )
+        .expect("unchanged");
+        assert_eq!(s2["snapshot_mode"], "unchanged");
+        assert!(s2.get("nodes_text").is_none());
+        let sid2 = s2["snapshot_id"].as_str().unwrap().to_string();
+        assert_ne!(sid1, sid2);
+        assert_eq!(s2["unchanged_count"], s2["ref_count"]);
+
+        // 3. Mutate baseline on disk to simulate 1 changed node -> snapshot_mode = "delta"
+        let snap2_path = tmp_dir.join(format!("{sid2}.json"));
+        let mut snap2_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&snap2_path).unwrap()).unwrap();
+        snap2_val["refs"][0]["name"] = json!("Old Name");
+        std::fs::write(&snap2_path, serde_json::to_vec(&snap2_val).unwrap()).unwrap();
+
+        let s3 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "compact", "previous_snapshot_id": sid2}),
+            None,
+        )
+        .expect("delta");
+        assert_eq!(s3["snapshot_mode"], "delta");
+        assert!(s3.get("nodes_text").is_none());
+        assert_eq!(s3["delta"]["changed"].as_array().unwrap().len(), 1);
+        assert_eq!(s3["delta"]["changed"][0]["changed_fields"], json!(["name"]));
+
+        // 4. Incompatible query parameters -> explicit full fallback
+        let s4 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "format": "compact",
+                "interactive_only": true,
+                "previous_snapshot_id": sid2
+            }),
+            None,
+        )
+        .expect("incompatible fallback");
+        assert_eq!(s4["snapshot_mode"], "full");
+        assert_eq!(s4["fallback_reason"], "incompatible_query_parameters");
+        assert!(s4.get("nodes_text").is_some());
+
+        // 5. Missing baseline -> explicit full fallback
+        let s5 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "format": "compact",
+                "previous_snapshot_id": "snap_missing_99999"
+            }),
+            None,
+        )
+        .expect("missing fallback");
+        assert_eq!(s5["snapshot_mode"], "full");
+        assert_eq!(s5["fallback_reason"], "baseline_missing_or_invalid");
+
+        // 6. Truncated read must NOT infer deletions -> explicit full fallback
+        let s6 = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "format": "compact",
+                "max_nodes": 2,
+                "previous_snapshot_id": sid2
+            }),
+            None,
+        )
+        .expect("truncated fallback");
+        assert_eq!(s6["snapshot_mode"], "full");
+        assert_eq!(s6["fallback_reason"], "incomplete_or_truncated_read");
+
+        // 7. Reject previous_snapshot_id with include_refs=false
+        assert!(handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "include_refs": false, "previous_snapshot_id": sid2}),
+            None,
+        )
+        .is_err());
+
+        // 8. Multiline reflow readback: bounds changed in snapshot, same runtime_id -> exact match succeeds
+        let reflow_snap = json!({
+            "version": 1,
+            "owner": "smh-uia-snapshot-v1",
+            "snapshot_id": "snap_reflow_test_01",
+            "created_at_ms": smh_windows_uia_patterns::snapshots::now_epoch_ms(),
+            "expires_at_ms": smh_windows_uia_patterns::snapshots::now_epoch_ms() + 60_000,
+            "hwnd": 1001,
+            "pid": 4242,
+            "process_creation_time_100ns": 0,
+            "window_class": "SmhMockWindow",
+            "filtered": false,
+            "complete": true,
+            "truncated": false,
+            "timed_out": false,
+            "refs": [{
+                "ref_id": "e1",
+                "role": "Edit",
+                "name": "Composer",
+                "automation_id": "composer",
+                "runtime_id": [42, 1001, 3],
+                "bounds_px": [116, 280, 220, 999],
+                "is_enabled": true
+            }]
+        });
+        std::fs::write(tmp_dir.join("snap_reflow_test_01.json"), serde_json::to_vec(&reflow_snap).unwrap()).unwrap();
+        let v_ok = handle_op(
+            &backend,
+            "verify_control_value",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "element_ref": {"snapshot_id": "snap_reflow_test_01", "ref": "e1"},
+                "expected_value": "Draft message body"
+            }),
+            None,
+        )
+        .expect("reflow verify_control_value");
+        assert_eq!(v_ok["exact_match"], true);
+        assert_eq!(v_ok["resolved_ref"]["re_resolved_fresh"], true);
 
         std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
         let _ = std::fs::remove_dir_all(&tmp_dir);

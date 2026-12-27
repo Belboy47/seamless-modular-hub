@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_OWNER_TAG: &str = "smh-uia-snapshot-v1";
+pub const SNAPSHOT_FILENAME_PREFIX: &str = "snap_";
 pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 120_000;
 pub const MIN_SNAPSHOT_TTL_MS: u64 = 5_000;
 pub const MAX_SNAPSHOT_TTL_MS: u64 = 300_000;
@@ -22,6 +24,41 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
 pub const MAX_REFS_PER_SNAPSHOT: usize = 200;
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SnapshotQuerySignature {
+    #[serde(default)]
+    pub include_offscreen: bool,
+    #[serde(default)]
+    pub include_control_states: bool,
+    #[serde(default)]
+    pub interactive_only: bool,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_selector: Option<String>,
+    #[serde(default)]
+    pub max_nodes: usize,
+    #[serde(default)]
+    pub max_text_chars: usize,
+    #[serde(default)]
+    pub max_total_chars: usize,
+}
+
+impl SnapshotQuerySignature {
+    pub fn canonicalize(mut self) -> Self {
+        for r in &mut self.roles {
+            *r = r.trim().to_ascii_lowercase();
+        }
+        self.roles.sort();
+        self.roles.dedup();
+        self
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotRefRecord {
@@ -35,11 +72,21 @@ pub struct SnapshotRefRecord {
     pub runtime_id: Option<Vec<i32>>,
     pub bounds_px: [i32; 4],
     pub is_enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub version: u32,
+    #[serde(default)]
+    pub owner: String,
     pub snapshot_id: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
@@ -51,6 +98,14 @@ pub struct UiSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_root: Option<String>,
     pub filtered: bool,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_signature: Option<SnapshotQuerySignature>,
     pub refs: Vec<SnapshotRefRecord>,
 }
 
@@ -139,39 +194,67 @@ fn snapshot_file_path(dir: &Path, snapshot_id: &str) -> PathBuf {
     dir.join(format!("{snapshot_id}.json"))
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, SnapshotResolveError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        SnapshotResolveError::NotFound(format!("snapshot file '{}' not found", path.display()))
+    })?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) || meta.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotResolveError::Malformed(
+            "snapshot path is not a bounded regular file".to_string(),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_SNAPSHOT_BYTES as usize) + 1);
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut buf))
+        .map_err(|e| SnapshotResolveError::Malformed(format!("failed to read snapshot: {e}")))?;
+    if buf.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotResolveError::Malformed("snapshot exceeds size cap".to_string()));
+    }
+    Ok(buf)
+}
+
+/// Prunes ONLY verified SMH-owned snapshot files (`snap_<id>.json` with `owner == SNAPSHOT_OWNER_TAG`).
+/// Unrelated `.json` files, malformed/non-owned files, directories, and symlinks/reparse points are preserved.
 pub fn prune_snapshots(dir: &Path, now_ms: u64, max_keep: usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut live: Vec<(u64, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !file_name.starts_with(SNAPSHOT_FILENAME_PREFIX) || !file_name.ends_with(".json") {
             continue;
         }
-        let mut remove = false;
-        let mut created = 0u64;
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() > MAX_SNAPSHOT_BYTES {
-                remove = true;
-            } else if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(snap) = serde_json::from_str::<UiSnapshot>(&raw) {
-                    if snap.version != SNAPSHOT_SCHEMA_VERSION || now_ms >= snap.expires_at_ms {
-                        remove = true;
-                    } else {
-                        created = snap.created_at_ms;
-                    }
-                } else {
-                    remove = true;
-                }
-            } else {
-                remove = true;
-            }
-        } else {
-            remove = true;
+        let stem = &file_name[..file_name.len() - 5];
+        if validate_snapshot_id(stem).is_err() {
+            continue;
         }
-        if remove {
+        let Ok(buf) = read_bounded_regular_file(&path) else { continue };
+        let Ok(snap) = serde_json::from_slice::<UiSnapshot>(&buf) else { continue };
+        if snap.version != SNAPSHOT_SCHEMA_VERSION
+            || snap.owner != SNAPSHOT_OWNER_TAG
+            || snap.snapshot_id != stem
+        {
+            continue;
+        }
+        if now_ms >= snap.expires_at_ms {
             let _ = fs::remove_file(&path);
         } else {
-            live.push((created, path));
+            live.push((snap.created_at_ms, path));
         }
     }
     if live.len() > max_keep {
@@ -191,7 +274,11 @@ pub fn save_snapshot(dir: &Path, snapshot: &UiSnapshot, now_ms: u64) -> Result<(
     fs::create_dir_all(dir).map_err(|e| format!("failed to create snapshot dir: {e}"))?;
     prune_snapshots(dir, now_ms, MAX_STORED_SNAPSHOTS.saturating_sub(1));
 
-    let payload = serde_json::to_vec(snapshot)
+    let mut owned = snapshot.clone();
+    if owned.owner.is_empty() {
+        owned.owner = SNAPSHOT_OWNER_TAG.to_string();
+    }
+    let payload = serde_json::to_vec(&owned)
         .map_err(|e| format!("failed to serialize UI snapshot: {e}"))?;
     if payload.len() as u64 > MAX_SNAPSHOT_BYTES {
         return Err(format!(
@@ -210,46 +297,32 @@ pub fn save_snapshot(dir: &Path, snapshot: &UiSnapshot, now_ms: u64) -> Result<(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn load_and_resolve_ref(
+pub fn load_baseline_snapshot(
     dir: &Path,
     snapshot_id: &str,
-    raw_ref_id: &str,
     now_ms: u64,
     expected_hwnd: u64,
     expected_pid: u32,
     live_process_creation_time_100ns: Option<u64>,
     expected_window_class: Option<&str>,
-) -> Result<(UiSnapshot, SnapshotRefRecord), SnapshotResolveError> {
+) -> Result<UiSnapshot, SnapshotResolveError> {
     let clean_sid = validate_snapshot_id(snapshot_id)?;
-    let clean_ref = normalize_ref_id(raw_ref_id)?;
     let path = snapshot_file_path(dir, clean_sid);
-
-    let meta = fs::metadata(&path).map_err(|_| {
-        SnapshotResolveError::NotFound(format!("snapshot '{clean_sid}' not found or pruned"))
-    })?;
-    if meta.is_dir() || meta.len() > MAX_SNAPSHOT_BYTES {
-        return Err(SnapshotResolveError::Malformed(format!(
-            "snapshot '{clean_sid}' is invalid or exceeds size cap"
-        )));
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_SNAPSHOT_BYTES as usize) + 1);
-    fs::File::open(&path)
-        .and_then(|f| f.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut buf))
-        .map_err(|e| SnapshotResolveError::Malformed(format!("failed to read snapshot '{clean_sid}': {e}")))?;
-    if buf.len() as u64 > MAX_SNAPSHOT_BYTES {
-        return Err(SnapshotResolveError::Malformed(format!(
-            "snapshot '{clean_sid}' exceeds size cap"
-        )));
-    }
+    let buf = read_bounded_regular_file(&path)?;
     let snap: UiSnapshot = serde_json::from_slice(&buf)
         .map_err(|e| SnapshotResolveError::Malformed(format!("malformed snapshot '{clean_sid}': {e}")))?;
-    if snap.version != SNAPSHOT_SCHEMA_VERSION || snap.snapshot_id != clean_sid {
+    if snap.version != SNAPSHOT_SCHEMA_VERSION
+        || snap.snapshot_id != clean_sid
+        || (!snap.owner.is_empty() && snap.owner != SNAPSHOT_OWNER_TAG)
+    {
         return Err(SnapshotResolveError::Malformed(format!(
-            "snapshot '{clean_sid}' schema version or id mismatch"
+            "snapshot '{clean_sid}' schema version, owner, or id mismatch"
         )));
     }
     if now_ms >= snap.expires_at_ms {
-        let _ = fs::remove_file(&path);
+        if snap.owner == SNAPSHOT_OWNER_TAG {
+            let _ = fs::remove_file(&path);
+        }
         return Err(SnapshotResolveError::Expired(format!(
             "snapshot '{clean_sid}' has expired; take a fresh snapshot before acting"
         )));
@@ -281,6 +354,26 @@ pub fn load_and_resolve_ref(
             )));
         }
     }
+    Ok(snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_resolve_ref(
+    dir: &Path,
+    snapshot_id: &str,
+    raw_ref_id: &str,
+    now_ms: u64,
+    expected_hwnd: u64,
+    expected_pid: u32,
+    live_process_creation_time_100ns: Option<u64>,
+    expected_window_class: Option<&str>,
+) -> Result<(UiSnapshot, SnapshotRefRecord), SnapshotResolveError> {
+    let clean_sid = validate_snapshot_id(snapshot_id)?;
+    let clean_ref = normalize_ref_id(raw_ref_id)?;
+    let snap = load_baseline_snapshot(
+        dir, clean_sid, now_ms, expected_hwnd, expected_pid,
+        live_process_creation_time_100ns, expected_window_class,
+    )?;
     let rec = snap
         .refs
         .iter()
@@ -292,6 +385,203 @@ pub fn load_and_resolve_ref(
             ))
         })?;
     Ok((snap, rec))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotAddedItem {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    pub bounds_px: [i32; 4],
+    pub is_enabled: bool,
+    pub focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotRemovedItem {
+    pub previous_ref: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    pub bounds_px: [i32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotChangedItem {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub previous_ref: String,
+    pub changed_fields: Vec<&'static str>,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    pub bounds_px: [i32; 4],
+    pub is_enabled: bool,
+    pub focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotDeltaPayload {
+    pub added: Vec<SnapshotAddedItem>,
+    pub removed: Vec<SnapshotRemovedItem>,
+    pub changed: Vec<SnapshotChangedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDiffOutcome {
+    pub mode: &'static str,
+    pub fallback_reason: Option<&'static str>,
+    pub unchanged_count: usize,
+    pub delta: Option<SnapshotDeltaPayload>,
+}
+
+pub fn compute_snapshot_diff(prev: &UiSnapshot, curr: &UiSnapshot) -> SnapshotDiffOutcome {
+    let full = |reason: &'static str| SnapshotDiffOutcome {
+        mode: "full",
+        fallback_reason: Some(reason),
+        unchanged_count: 0,
+        delta: None,
+    };
+    if !prev.complete || prev.truncated || prev.timed_out || !curr.complete || curr.truncated || curr.timed_out {
+        return full("incomplete_or_truncated_read");
+    }
+    if prev.query_signature.is_none() || prev.query_signature != curr.query_signature {
+        return full("incompatible_query_parameters");
+    }
+    if prev.scope_root != curr.scope_root {
+        return full("incompatible_scope_root");
+    }
+
+    use std::collections::BTreeMap;
+    let mut prev_by_rt: BTreeMap<&[i32], &SnapshotRefRecord> = BTreeMap::new();
+    for r in &prev.refs {
+        let Some(rt) = r.runtime_id.as_deref().filter(|v| !v.is_empty()) else {
+            return full("missing_or_duplicate_runtime_id");
+        };
+        if prev_by_rt.insert(rt, r).is_some() {
+            return full("missing_or_duplicate_runtime_id");
+        }
+    }
+    let mut curr_by_rt: BTreeMap<&[i32], &SnapshotRefRecord> = BTreeMap::new();
+    for r in &curr.refs {
+        let Some(rt) = r.runtime_id.as_deref().filter(|v| !v.is_empty()) else {
+            return full("missing_or_duplicate_runtime_id");
+        };
+        if curr_by_rt.insert(rt, r).is_some() {
+            return full("missing_or_duplicate_runtime_id");
+        }
+    }
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged_count = 0usize;
+    let mut ref_order_shifted = false;
+
+    for c in &curr.refs {
+        let rt = c.runtime_id.as_deref().unwrap();
+        match prev_by_rt.get(rt) {
+            None => added.push(SnapshotAddedItem {
+                ref_id: c.ref_id.clone(),
+                role: c.role.clone(),
+                name: c.name.clone(),
+                automation_id: c.automation_id.clone(),
+                bounds_px: c.bounds_px,
+                is_enabled: c.is_enabled,
+                focused: c.focused,
+                toggle_state: c.toggle_state.clone(),
+                is_selected: c.is_selected,
+            }),
+            Some(p) => {
+                let mut fields: Vec<&'static str> = Vec::new();
+                if p.role != c.role { fields.push("role"); }
+                if p.name != c.name { fields.push("name"); }
+                if p.automation_id != c.automation_id { fields.push("automation_id"); }
+                if p.bounds_px != c.bounds_px { fields.push("bounds_px"); }
+                if p.is_enabled != c.is_enabled { fields.push("is_enabled"); }
+                if p.focused != c.focused { fields.push("focused"); }
+                if p.toggle_state != c.toggle_state { fields.push("toggle_state"); }
+                if p.is_selected != c.is_selected { fields.push("is_selected"); }
+                if p.value_sha256 != c.value_sha256 { fields.push("value"); }
+                if !fields.is_empty() {
+                    changed.push(SnapshotChangedItem {
+                        ref_id: c.ref_id.clone(),
+                        previous_ref: p.ref_id.clone(),
+                        changed_fields: fields,
+                        role: c.role.clone(),
+                        name: c.name.clone(),
+                        automation_id: c.automation_id.clone(),
+                        bounds_px: c.bounds_px,
+                        is_enabled: c.is_enabled,
+                        focused: c.focused,
+                        toggle_state: c.toggle_state.clone(),
+                        is_selected: c.is_selected,
+                    });
+                } else {
+                    if p.ref_id != c.ref_id {
+                        ref_order_shifted = true;
+                    }
+                    unchanged_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for p in &prev.refs {
+        let rt = p.runtime_id.as_deref().unwrap();
+        if !curr_by_rt.contains_key(rt) {
+            removed.push(SnapshotRemovedItem {
+                previous_ref: p.ref_id.clone(),
+                role: p.role.clone(),
+                name: p.name.clone(),
+                automation_id: p.automation_id.clone(),
+                bounds_px: p.bounds_px,
+            });
+        }
+    }
+
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        if ref_order_shifted {
+            return full("ref_order_changed");
+        }
+        return SnapshotDiffOutcome {
+            mode: "unchanged",
+            fallback_reason: None,
+            unchanged_count,
+            delta: None,
+        };
+    }
+
+    let total_delta_items = added.len() + removed.len() + changed.len();
+    let curr_len = curr.refs.len();
+    if (curr_len >= 4 && (added.len() + changed.len()) * 100 >= curr_len * 75)
+        || (curr_len > 0 && total_delta_items > curr_len)
+    {
+        return full("excessive_delta");
+    }
+
+    SnapshotDiffOutcome {
+        mode: "delta",
+        fallback_reason: None,
+        unchanged_count,
+        delta: Some(SnapshotDeltaPayload { added, removed, changed }),
+    }
 }
 
 #[cfg(windows)]
@@ -439,6 +729,7 @@ mod tests {
         let now = 1_700_000_000_000u64;
         let snap = UiSnapshot {
             version: SNAPSHOT_SCHEMA_VERSION,
+            owner: SNAPSHOT_OWNER_TAG.to_string(),
             snapshot_id: "snap_test_0001".to_string(),
             created_at_ms: now,
             expires_at_ms: now + 60_000,
@@ -448,6 +739,10 @@ mod tests {
             window_class: "Chrome_WidgetWin_1".to_string(),
             scope_root: Some("Group \"Conversation\"".to_string()),
             filtered: true,
+            complete: true,
+            truncated: false,
+            timed_out: false,
+            query_signature: Some(SnapshotQuerySignature::default()),
             refs: vec![SnapshotRefRecord {
                 ref_id: "e1".to_string(),
                 role: "Edit".to_string(),
@@ -456,6 +751,10 @@ mod tests {
                 runtime_id: Some(vec![42, 1001, 7]),
                 bounds_px: [10, 20, 300, 40],
                 is_enabled: true,
+                focused: false,
+                toggle_state: None,
+                is_selected: None,
+                value_sha256: None,
             }],
         };
         save_snapshot(&dir, &snap, now).unwrap();
@@ -506,5 +805,154 @@ mod tests {
         assert!(count <= MAX_STORED_SNAPSHOTS);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_preserves_unrelated_malformed_and_non_owned_files() {
+        let dir = env::temp_dir().join(format!("smh_snap_prune_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unrelated = dir.join("config.json");
+        let malformed_snap = dir.join("snap_malformed_1234.json");
+        let non_owned_snap = dir.join("snap_otherapp_1234.json");
+        let subdir = dir.join("snap_subdir_1234.json");
+        fs::write(&unrelated, r#"{"keep":true}"#).unwrap();
+        fs::write(&malformed_snap, "{not valid json").unwrap();
+        fs::write(
+            &non_owned_snap,
+            r#"{"version":1,"owner":"other-tool","snapshot_id":"snap_otherapp_1234","created_at_ms":1,"expires_at_ms":2,"hwnd":1,"pid":1,"process_creation_time_100ns":0,"filtered":false,"refs":[]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+
+        let expired = UiSnapshot {
+            version: SNAPSHOT_SCHEMA_VERSION,
+            owner: SNAPSHOT_OWNER_TAG.to_string(),
+            snapshot_id: "snap_owned_expired_1".to_string(),
+            created_at_ms: 100,
+            expires_at_ms: 500,
+            hwnd: 1,
+            pid: 1,
+            process_creation_time_100ns: 0,
+            window_class: "Test".to_string(),
+            scope_root: None,
+            filtered: false,
+            complete: true,
+            truncated: false,
+            timed_out: false,
+            query_signature: None,
+            refs: vec![],
+        };
+        let live = UiSnapshot {
+            snapshot_id: "snap_owned_live_2".to_string(),
+            created_at_ms: 600,
+            expires_at_ms: 5_000,
+            ..expired.clone()
+        };
+        fs::write(dir.join("snap_owned_expired_1.json"), serde_json::to_vec(&expired).unwrap()).unwrap();
+        fs::write(dir.join("snap_owned_live_2.json"), serde_json::to_vec(&live).unwrap()).unwrap();
+
+        prune_snapshots(&dir, 1_000, 1);
+
+        assert!(unrelated.exists(), "unrelated .json must be preserved");
+        assert!(malformed_snap.exists(), "malformed snap_*.json must be preserved");
+        assert!(non_owned_snap.exists(), "non-owned snap_*.json must be preserved");
+        assert!(subdir.is_dir(), "directory named snap_*.json must be preserved");
+        assert!(!dir.join("snap_owned_expired_1.json").exists(), "expired owned snapshot must be pruned");
+        assert!(dir.join("snap_owned_live_2.json").exists(), "live owned snapshot must remain");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_snapshot_diff_handles_unchanged_delta_and_fallbacks() {
+        let mk_rec = |id: &str, rt: Vec<i32>, name: &str, val_hash: Option<&str>| SnapshotRefRecord {
+            ref_id: id.to_string(),
+            role: "Button".to_string(),
+            name: Some(name.to_string()),
+            automation_id: None,
+            runtime_id: Some(rt),
+            bounds_px: [0, 0, 50, 30],
+            is_enabled: true,
+            focused: false,
+            toggle_state: None,
+            is_selected: None,
+            value_sha256: val_hash.map(|v| v.to_string()),
+        };
+        let sig = SnapshotQuerySignature {
+            interactive_only: true,
+            roles: vec!["button".into()],
+            max_nodes: 20,
+            ..Default::default()
+        };
+        let base = UiSnapshot {
+            version: SNAPSHOT_SCHEMA_VERSION,
+            owner: SNAPSHOT_OWNER_TAG.to_string(),
+            snapshot_id: "snap_diff_base_1".into(),
+            created_at_ms: 1000,
+            expires_at_ms: 5000,
+            hwnd: 10,
+            pid: 20,
+            process_creation_time_100ns: 99,
+            window_class: "Win".into(),
+            scope_root: None,
+            filtered: true,
+            complete: true,
+            truncated: false,
+            timed_out: false,
+            query_signature: Some(sig.clone()),
+            refs: vec![
+                mk_rec("e1", vec![42, 1], "One", None),
+                mk_rec("e2", vec![42, 2], "Two", None),
+                mk_rec("e3", vec![42, 3], "Three", None),
+                mk_rec("e4", vec![42, 4], "Four", None),
+            ],
+        };
+
+        let same = UiSnapshot { snapshot_id: "snap_diff_same_2".into(), ..base.clone() };
+        let d_same = compute_snapshot_diff(&base, &same);
+        assert_eq!(d_same.mode, "unchanged");
+        assert_eq!(d_same.unchanged_count, 4);
+
+        let mut changed_snap = UiSnapshot { snapshot_id: "snap_diff_delta_3".into(), ..base.clone() };
+        changed_snap.refs = vec![
+            mk_rec("e1", vec![42, 1], "One", None),
+            mk_rec("e2", vec![42, 2], "Two", Some("abc123")),
+            mk_rec("e3", vec![42, 3], "Three", None),
+            mk_rec("e4", vec![42, 5], "Five", None),
+        ];
+        let d_delta = compute_snapshot_diff(&base, &changed_snap);
+        assert_eq!(d_delta.mode, "delta");
+        assert_eq!(d_delta.unchanged_count, 2);
+        let payload = d_delta.delta.unwrap();
+        assert_eq!(payload.added.len(), 1);
+        assert_eq!(payload.added[0].ref_id, "e4");
+        assert_eq!(payload.removed.len(), 1);
+        assert_eq!(payload.removed[0].previous_ref, "e4");
+        assert_eq!(payload.changed.len(), 1);
+        assert_eq!(payload.changed[0].changed_fields, vec!["value"]);
+
+        let mut trunc = changed_snap.clone();
+        trunc.complete = false;
+        trunc.truncated = true;
+        assert_eq!(compute_snapshot_diff(&base, &trunc).fallback_reason, Some("incomplete_or_truncated_read"));
+
+        let mut no_rt = base.clone();
+        no_rt.refs[0].runtime_id = None;
+        assert_eq!(compute_snapshot_diff(&base, &no_rt).fallback_reason, Some("missing_or_duplicate_runtime_id"));
+
+        let mut diff_q = base.clone();
+        diff_q.query_signature = Some(SnapshotQuerySignature { max_nodes: 99, ..sig });
+        assert_eq!(compute_snapshot_diff(&base, &diff_q).fallback_reason, Some("incompatible_query_parameters"));
+
+        let mut big = base.clone();
+        big.refs = vec![
+            mk_rec("e1", vec![42, 10], "A", None),
+            mk_rec("e2", vec![42, 11], "B", None),
+            mk_rec("e3", vec![42, 12], "C", None),
+            mk_rec("e4", vec![42, 13], "D", None),
+        ];
+        assert_eq!(compute_snapshot_diff(&base, &big).fallback_reason, Some("excessive_delta"));
     }
 }

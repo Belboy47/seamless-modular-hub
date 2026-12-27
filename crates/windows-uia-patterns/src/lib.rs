@@ -7,6 +7,17 @@
 #[cfg(windows)]
 pub mod snapshots;
 
+// Canonical IUIAutomationElement vtable indices (UIAutomationClient.h, 0-based):
+// 0=QueryInterface, 1=AddRef, 2=Release, 3=SetFocus, 4=GetRuntimeId, 5=FindFirst, 6=FindAll, ...
+pub const VTBL_ELEM_GET_RUNTIME_ID: usize = 4;
+pub const VTBL_ELEM_CURRENT_CONTROL_TYPE: usize = 21;
+pub const VTBL_ELEM_CURRENT_NAME: usize = 23;
+pub const VTBL_ELEM_CURRENT_IS_ENABLED: usize = 28;
+pub const VTBL_ELEM_CURRENT_AUTOMATION_ID: usize = 29;
+pub const VTBL_ELEM_CURRENT_IS_PASSWORD: usize = 35;
+pub const VTBL_ELEM_CURRENT_IS_OFFSCREEN: usize = 38;
+
+
 use std::ffi::c_void;
 
 /// `UIA_SelectionItemPatternId` from `UIAutomationClient.h`.

@@ -1410,14 +1410,14 @@ mod win_uia {
 
             let mut is_off: BOOL = 1;
             let hr_off = unsafe {
-                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(34));
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_OFFSCREEN));
                 f(elem.as_ptr(), &mut is_off)
             };
             if is_offscreen_probe_hidden(hr_off, is_off) { continue; }
 
             let mut is_pw: BOOL = 1;
             let hr_pw = unsafe {
-                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(31));
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_PASSWORD));
                 f(elem.as_ptr(), &mut is_pw)
             };
             if is_password_probe_redacted(hr_pw, is_pw) {

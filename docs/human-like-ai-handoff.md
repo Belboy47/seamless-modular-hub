@@ -259,3 +259,51 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 ### Queued Follow-Ups (Kept Separate)
 - `find_element` / `capture_element`: queued because exposing new plugin op names requires updating manifests and restarting the live staging client.
 - `STEP-49C`: incremental UIA snapshot deltas.
+
+## STEP-49C: Explicit Incremental UIA Snapshots & Bounded Correctness Fixes
+
+### Research, Licenses, and Own-vs-Reuse Judgment
+- **References reviewed**:
+  - `vercel-labs/agent-browser` (License: **Apache-2.0**): `https://github.com/vercel-labs/agent-browser`, commands reference (`--delta`): `https://github.com/vercel-labs/agent-browser/blob/main/skill-data/core/references/commands.md`, skill doc (stale refs): `https://github.com/vercel-labs/agent-browser/blob/main/skill-data/core/SKILL.md` — `snapshot --delta` tracks per-tab and per-option-set history, returns `full`, `unchanged`, or `delta`, and falls back to `full` on URL change or large diffs inside a persistent daemon.
+  - `microsoft/playwright-mcp` (License: **Apache-2.0**): `https://github.com/microsoft/playwright-mcp` — `--snapshot-mode` supports `incremental`, `full`, or `none` with structured accessibility snapshots and exact `ref` identifiers inside a long-lived Node/Playwright MCP server.
+  - Microsoft UIA Runtime Identity & Diff Limitations:
+    - `IUIAutomationElement::GetRuntimeId`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-getruntimeid`
+    - `IUIAutomation::CompareRuntimeIds`: `https://learn.microsoft.com/en-us/previous-versions/dd388760(v=vs.85)`
+    - UIA Overview / Tree Views: `https://learn.microsoft.com/en-us/windows/win32/winauto/ui-automation-specification`
+    - UIA & MSAA: `https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa`
+    - Key UIA limits: runtime IDs are opaque `SAFEARRAY` of `i32` valid only while the element exists; Electron/Chromium DOM re-renders replace nodes (changing runtime IDs); virtualized lists recycle/unmount offscreen items; legacy MSAA (`IUIAutomationLegacyIAccessiblePattern`) updates may not raise UIA events.
+- **Own vs. reuse**: Adopt `agent-browser --delta` / Playwright MCP `unchanged`/`delta`/`full` response semantics natively in `crates/windows-uia-patterns/src/snapshots.rs` + `plugins/windows-gui-read/src/main.rs` (passive per-RPC execution, zero daemon, zero watchers/polling, zero new crates, `--locked --offline`).
+
+### Incremental Snapshot Contract (`windows_gui_read` -> `inspect_window_text`)
+- **Opt-in activation**: Pass `previous_snapshot_id` (implies snapshot ref emission on the new read; default behavior without `previous_snapshot_id` is unchanged).
+- **Strict baseline compatibility (`SnapshotQuerySignature`)**:
+  - Compares canonicalized target (`hwnd`, `pid`, `process_creation_time_100ns`, `window_class`), `format`, `interactive_only`, `roles`, `name_contains`, `automation_id`, `root_selector`, `include_control_states`, `max_nodes`, and `max_text_chars`.
+  - Requires fresh unique UIA `runtime_id` on both baseline and current nodes (no stale ref reuse, no semantic inference).
+  - Never persists passwords or raw control values in snapshot files (stores `value_sha256` hash only alongside mechanical state: `role`, `name`, `automation_id`, `bounds_px`, `enabled`, `focused`, `toggle_state`, `is_selected`).
+- **Response modes**:
+  - `snapshot_mode: "unchanged"`: Omits `nodes_text` / `nodes`, returns new `snapshot_id` (bound to the fresh read), `previous_snapshot_id`, and `unchanged_count`.
+  - `snapshot_mode: "delta"`: Omits `nodes_text` / `nodes`, returns new `snapshot_id`, `previous_snapshot_id`, `unchanged_count`, and deterministic `delta: { added, removed, changed }` (with `changed_fields` and new `ref`s bound to the new `snapshot_id`).
+  - `snapshot_mode: "full"` with explicit `fallback_reason`:
+    - `baseline_missing_or_invalid`, `baseline_expired`, `target_identity_mismatch`, `incompatible_query_parameters`
+    - `incomplete_or_truncated_read` (truthful incomplete/truncated/timed-out baseline or current read MUST NOT infer deletions)
+    - `missing_or_duplicate_runtime_id`, `ref_order_changed`, `excessive_delta` (>60% changed/added/removed or >80 delta items).
+
+### Bounded Correctness Fixes
+1. **`prune_snapshots` namespace & safety fix (`crates/windows-uia-patterns/src/snapshots.rs`)**:
+   - Previously scanned and could delete any `.json` file in the configured snapshot directory.
+   - Now restricts pruning strictly to verified SMH-owned snapshot files: regular non-reparse-point files (`symlink_metadata` + Windows `FILE_ATTRIBUTE_REPARSE_POINT` `0x0400` check), filename prefix `snap_` + `.json`, bounded read (`<= 256 KiB`), valid `UiSnapshot` schema with `owner == "smh-uia-snapshot-v1"` and `snapshot_id == file_stem`. Unrelated, malformed, non-owned, symlink/reparse-point, and subdirectory entries are preserved untouched (covered by `prune_preserves_unrelated_malformed_and_non_owned_files`).
+2. **STEP-49B `uia_invoke` `observe: window_summary` `emitted_nodes=0` root cause & fix (`plugins/windows-gui-input/src/uia.rs`)**:
+   - Root cause: `observe_window_summary_fresh_native` used wrong `IUIAutomationElement` COM vtable indices: `elem.vtbl_fn(34)` (`get_CurrentIsControlElement`, returning `TRUE=1` for all controls, causing `is_offscreen_probe_hidden` to skip every control) instead of `38` (`get_CurrentIsOffscreen`), and `elem.vtbl_fn(31)` (`get_CurrentIsKeyboardFocusable`) instead of `35` (`get_CurrentIsPassword`).
+   - Fix: Exported canonical vtable index constants (`VTBL_ELEM_GET_RUNTIME_ID = 4`, `VTBL_ELEM_CURRENT_IS_PASSWORD = 35`, `VTBL_ELEM_CURRENT_IS_OFFSCREEN = 38`, etc.) in `crates/windows-uia-patterns/src/lib.rs` and updated `observe_window_summary_fresh_native` to use them.
+3. **Multiline reflow verification**: Confirmed in unit tests (`incremental_snapshots_unchanged_delta_full_fallbacks_and_reflow_readback`) and live ChatGPT verification that `verify_control_value` via `element_ref` re-resolves by `runtime_id` when composer height/bounds change across multiline paste, while stale/changed `runtime_id` fails closed with zero weak fallback.
+
+### Live Verification & Payload/Timing Benchmark (`windows-stage`, ChatGPT `hwnd=264802`, `pid=25136`, 639 descendants)
+- **Validation**: `cargo test --workspace --locked --offline` (**136/136 passed**, 0 failed); `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` (0 warnings); rebuilt `debug` and `staging-opt` for `smh-plugin-windows-gui-read` and `smh-plugin-windows-gui-input` (no live hub/client restart required).
+- **Live incremental snapshot measurements (honest native vs. provider separation)**:
+  - Baseline `inspect_window_text(roles=["Edit","Button"], max_nodes=80, include_refs=true)`: `ref_count=76`, `complete=true`, `plugin_total_ms=258` (`uia_init_ms=16, find_all_ms=32, traversal_ms=204`), response ~4.8 KB (`nodes_text` ~4.1 KB).
+  - Unchanged follow-up (`previous_snapshot_id`): `snapshot_mode="unchanged"`, `unchanged_count=76`, `plugin_total_ms=256` (fresh UIA COM traversal, no cache/watchers), response ~0.7 KB (**~85% JSON payload reduction**).
+  - Incompatible filter (`roles=["Edit"]` against `["Edit","Button"]` baseline): `snapshot_mode="full"`, `fallback_reason="incompatible_query_parameters"`, `plugin_total_ms=129`.
+  - Truncated read (`max_nodes=5`, `complete=false`, `truncated=true`): `snapshot_mode="full"`, `fallback_reason="incomplete_or_truncated_read"`, `plugin_total_ms=256` (no inferred deletions).
+
+### Queued Follow-Ups (Not Dropped)
+- `find_element` / `capture_element` (new plugin ops requiring manifest + client reload), UIA caching, OCR, WGC/DXGI.
