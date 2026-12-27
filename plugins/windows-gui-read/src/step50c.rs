@@ -272,6 +272,10 @@ pub(crate) fn handle_find_element(
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or("use_cache must be boolean")?,
     };
+    let virtualized_lookup = match args.get("virtualized_lookup") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or("virtualized_lookup must be boolean")?,
+    };
     let timeout_ms = match args.get("timeout_ms") {
         None | Some(Value::Null) => uia::DEFAULT_TIMEOUT_MS,
         Some(v) => {
@@ -476,6 +480,18 @@ pub(crate) fn handle_find_element(
         include_offscreen,
     };
 
+    if virtualized_lookup {
+        if legacy_mode == crate::msaa::LegacyMode::MsaaOnly {
+            return Err("virtualized_lookup is not supported with legacy_mode='msaa_only'".into());
+        }
+        if root_selector.is_none() {
+            return Err("virtualized_lookup requires explicit 'root' container selector targeting the ItemContainer".into());
+        }
+        if selector.name.is_none() && selector.automation_id.is_none() {
+            return Err("virtualized_lookup requires exact selector.name or selector.automation_id".into());
+        }
+    }
+
     if legacy_mode == crate::msaa::LegacyMode::MsaaOnly {
         if selector.automation_id.is_some() || root_selector.is_some() {
             return Ok(format_msaa_response(
@@ -561,6 +577,118 @@ pub(crate) fn handle_find_element(
             legacy_skipped_reason = Some("uia_incomplete_fail_closed");
         } else if inspection.stats.redacted_password_nodes > 0 {
             legacy_skipped_reason = Some("uia_redacted_password_fail_closed");
+        }
+    }
+
+    let mut virtualized_lookup_attempted = false;
+    let mut virtualized_lookup_status: Option<String> = None;
+    if virtualized_lookup
+        && matches.is_empty()
+        && !incomplete
+        && inspection.stats.redacted_password_nodes == 0
+    {
+        virtualized_lookup_attempted = true;
+        if backend.backend_kind() == "mock_synthetic" {
+            virtualized_lookup_status = Some("unsupported_on_mock".to_string());
+        } else if let Some(ref rs) = root_selector {
+            let container_sel = crate::uia::UiaControlSelector {
+                role: rs.role.clone(),
+                name: rs.name.clone(),
+                automation_id: rs.automation_id.clone(),
+                expected_bounds_px: None,
+                expected_runtime_id: None,
+            };
+            let (prop_id, prop_val) = if let Some(ref aid) = selector.automation_id {
+                (smh_windows_uia_patterns::UIA_AUTOMATION_ID_PROPERTY_ID, aid.as_str())
+            } else {
+                (
+                    smh_windows_uia_patterns::UIA_NAME_PROPERTY_ID,
+                    selector.name.as_deref().unwrap_or(""),
+                )
+            };
+            let vres = crate::uia::find_virtualized_item_uia(
+                &inspection.window,
+                &container_sel,
+                prop_id,
+                prop_val,
+                timeout_ms,
+            )?;
+            match vres.outcome {
+                crate::uia::VirtualizedLookupOutcome::Placeholder(info) => {
+                    let mut out = json!({
+                        "backend": backend.backend_kind(),
+                        "coordinate_space": "physical_pixels",
+                        "window": inspection.window,
+                        "status": "virtualized_placeholder",
+                        "found": true,
+                        "match_count": 1,
+                        "actionable": false,
+                        "realize_required": true,
+                        "virtualized_lookup_attempted": true,
+                        "virtualized_lookup_status": "placeholder_found",
+                        "complete": true,
+                        "truncated": false,
+                        "timed_out": false,
+                        "total_descendants": inspection.stats.total_descendants,
+                        "redacted_password_nodes": 0,
+                        "elapsed_ms": inspection.stats.elapsed_ms.saturating_add(vres.elapsed_ms),
+                        "element": info,
+                    });
+                    if include_ref {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "ref_unsupported_reason".into(),
+                                json!("virtualized_placeholder_requires_explicit_realize"),
+                            );
+                        }
+                    }
+                    return Ok(out);
+                }
+                crate::uia::VirtualizedLookupOutcome::Ambiguous { match_count_lower_bound } => {
+                    return Ok(json!({
+                        "backend": backend.backend_kind(),
+                        "coordinate_space": "physical_pixels",
+                        "window": inspection.window,
+                        "status": "ambiguous",
+                        "found": false,
+                        "match_count": match_count_lower_bound,
+                        "actionable": false,
+                        "virtualized_lookup_attempted": true,
+                        "virtualized_lookup_status": "ambiguous",
+                        "complete": true,
+                        "truncated": false,
+                        "timed_out": false,
+                        "total_descendants": inspection.stats.total_descendants,
+                        "redacted_password_nodes": 0,
+                        "elapsed_ms": inspection.stats.elapsed_ms.saturating_add(vres.elapsed_ms),
+                    }));
+                }
+                crate::uia::VirtualizedLookupOutcome::RedactedPassword => {
+                    return Ok(json!({
+                        "backend": backend.backend_kind(),
+                        "coordinate_space": "physical_pixels",
+                        "window": inspection.window,
+                        "status": "redacted",
+                        "found": false,
+                        "match_count": 0,
+                        "actionable": false,
+                        "virtualized_lookup_attempted": true,
+                        "virtualized_lookup_status": "redacted_password",
+                        "complete": true,
+                        "truncated": false,
+                        "timed_out": false,
+                        "total_descendants": inspection.stats.total_descendants,
+                        "redacted_password_nodes": 1,
+                        "elapsed_ms": inspection.stats.elapsed_ms.saturating_add(vres.elapsed_ms),
+                    }));
+                }
+                crate::uia::VirtualizedLookupOutcome::NotFound => {
+                    virtualized_lookup_status = Some("not_found".to_string());
+                }
+                crate::uia::VirtualizedLookupOutcome::Unsupported { reason } => {
+                    virtualized_lookup_status = Some(format!("unsupported: {reason}"));
+                }
+            }
         }
     }
 
@@ -690,6 +818,12 @@ pub(crate) fn handle_find_element(
         "elapsed_ms": inspection.stats.elapsed_ms,
     });
     if let Some(obj) = out.as_object_mut() {
+        if virtualized_lookup_attempted {
+            obj.insert("virtualized_lookup_attempted".into(), json!(true));
+            if let Some(vs) = virtualized_lookup_status {
+                obj.insert("virtualized_lookup_status".into(), json!(vs));
+            }
+        }
         if status == "not_found" && inspection.stats.total_descendants == 0 {
             obj.insert(
                 "sparse_tree_warning".into(),
@@ -2525,5 +2659,47 @@ mod tests {
         assert_eq!(unsup_role["status"], "unsupported");
         assert_eq!(unsup_role["found"], false);
         assert_eq!(unsup_role["unsupported_reason"], "unsupported_msaa_role(ComboBox)");
+    }
+
+    #[test]
+    fn step60a_virtualized_lookup_validation_and_mock_contract() {
+        let backend = crate::mock::MockGuiBackend;
+        let err_no_root = handle_find_element(&backend, &json!({
+            "hwnd": 1001,
+            "expected_pid": 4242,
+            "selector": { "name": "RowItem_0450" },
+            "virtualized_lookup": true
+        })).unwrap_err();
+        assert!(err_no_root.contains("root"));
+
+        let err_no_key = handle_find_element(&backend, &json!({
+            "hwnd": 1001,
+            "expected_pid": 4242,
+            "root": { "role": "List", "name": "VirtualList" },
+            "selector": { "role": "ListItem", "name_contains": "Row" },
+            "virtualized_lookup": true
+        })).unwrap_err();
+        assert!(err_no_key.contains("selector.name or selector.automation_id"));
+
+        let err_msaa = handle_find_element(&backend, &json!({
+            "hwnd": 1001,
+            "expected_pid": 4242,
+            "root": { "role": "List", "name": "VirtualList" },
+            "selector": { "name": "RowItem_0450" },
+            "legacy_mode": "msaa_only",
+            "virtualized_lookup": true
+        })).unwrap_err();
+        assert!(err_msaa.contains("msaa_only"));
+
+        let mock_res = handle_find_element(&backend, &json!({
+            "hwnd": 1001,
+            "expected_pid": 4242,
+            "root": { "role": "Document" },
+            "selector": { "name": "MissingVirtualItem" },
+            "virtualized_lookup": true
+        })).unwrap();
+        assert_eq!(mock_res["status"], "not_found");
+        assert_eq!(mock_res["virtualized_lookup_attempted"], true);
+        assert_eq!(mock_res["virtualized_lookup_status"], "unsupported_on_mock");
     }
 }

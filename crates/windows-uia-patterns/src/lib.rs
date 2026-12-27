@@ -84,6 +84,8 @@ pub const VTBL_RANGE_VALUE_CURRENT_MAXIMUM: usize = 6;
 pub const VTBL_RANGE_VALUE_CURRENT_MINIMUM: usize = 7;
 pub const VTBL_RANGE_VALUE_CURRENT_LARGE_CHANGE: usize = 8;
 pub const VTBL_RANGE_VALUE_CURRENT_SMALL_CHANGE: usize = 9;
+pub const VTBL_ITEM_CONTAINER_FIND_ITEM_BY_PROPERTY: usize = 3;
+pub const VTBL_VIRTUALIZED_ITEM_REALIZE: usize = 3;
 
 // UIA Property IDs (UIAutomationClient.h)
 // NOTE: UIA_ValueValuePropertyId (30045) is intentionally NOT exported for cache requests so
@@ -109,6 +111,26 @@ pub const UIA_EXPAND_COLLAPSE_PATTERN_ID: i32 = 10005;
 pub const UIA_SELECTION_ITEM_PATTERN_ID: i32 = 10010;
 pub const UIA_TOGGLE_PATTERN_ID: i32 = 10015;
 pub const UIA_SCROLL_ITEM_PATTERN_ID: i32 = 10017;
+pub const UIA_ITEM_CONTAINER_PATTERN_ID: i32 = 10019;
+pub const UIA_VIRTUALIZED_ITEM_PATTERN_ID: i32 = 10020;
+/// Windows SDK UIAutomationCore.h: `UIA_E_ELEMENTNOTAVAILABLE` (0x80040201).
+pub const UIA_E_ELEMENTNOTAVAILABLE: i32 = 0x80040201_u32 as i32;
+
+/// Fail-closed password probe policy for unrealized virtualized placeholders:
+/// WPF `ItemAutomationPeer` returns `UIA_E_ELEMENTNOTAVAILABLE` for `IsPassword` while unrealized
+/// (even though `Name`/`ControlType` and `VirtualizedItemPattern` are available).
+/// Only `UIA_E_ELEMENTNOTAVAILABLE` on an element confirmed to support `VirtualizedItemPattern`
+/// may proceed; any explicit `is_password != 0` or any other failing HRESULT fails closed.
+pub fn is_virtualized_placeholder_pw_redacted(
+    hr_pw: i32,
+    is_pw: i32,
+    supports_virtualized_item_pattern: bool,
+) -> bool {
+    if hr_pw >= 0 {
+        return is_pw != 0;
+    }
+    !(hr_pw == UIA_E_ELEMENTNOTAVAILABLE && supports_virtualized_item_pattern)
+}
 pub const UIA_SCROLL_PATTERN_NO_SCROLL: f64 = -1.0;
 
 #[repr(C)]
@@ -147,6 +169,16 @@ pub const IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN: ComGuid = ComGuid {
 pub const IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN: ComGuid = ComGuid {
     data1: 0x59213f4f, data2: 0x7346, data3: 0x49e5,
     data4: [0xb1, 0x20, 0x80, 0x55, 0x59, 0x87, 0xa1, 0x48],
+};
+/// `IID_IUIAutomationItemContainerPattern` = `c690fdb2-27a8-423c-812d-429773c9084e`.
+pub const IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN: ComGuid = ComGuid {
+    data1: 0xc690fdb2, data2: 0x27a8, data3: 0x423c,
+    data4: [0x81, 0x2d, 0x42, 0x97, 0x73, 0xc9, 0x08, 0x4e],
+};
+/// `IID_IUIAutomationVirtualizedItemPattern` = `6ba3d7a6-04cf-4f11-8793-a8d1cde9969f`.
+pub const IID_IUI_AUTOMATION_VIRTUALIZED_ITEM_PATTERN: ComGuid = ComGuid {
+    data1: 0x6ba3d7a6, data2: 0x04cf, data3: 0x4f11,
+    data4: [0x87, 0x93, 0xa8, 0xd1, 0xcd, 0xe9, 0x96, 0x9f],
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,11 +644,86 @@ mod com_impl {
         let hr = f(pat, value);
         if hr < 0 { Err(hr) } else { Ok(()) }
     }
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SysAllocStringLen(str_in: *const u16, ui: u32) -> *mut u16;
+        fn SysFreeString(bstr: *mut u16);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VariantBstrArg {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        data: [usize; 2],
+    }
+
+    /// Calls `IUIAutomationItemContainerPattern::FindItemByProperty` (vtable slot 3) with a `VT_BSTR` value.
+    /// Read-only lookup; does NOT call `Realize()`. Caller owns the returned `IUIAutomationElement*` if `Some`.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationItemContainerPattern` COM pointer and `start_after` must be
+    /// null or a valid `IUIAutomationElement` COM pointer.
+    pub unsafe fn find_item_by_string_property(
+        pat: *mut c_void,
+        start_after: *mut c_void,
+        property_id: i32,
+        value: &str,
+    ) -> Result<Option<*mut c_void>, HRESULT> {
+        const VT_BSTR: u16 = 8;
+        let utf16: Vec<u16> = value.encode_utf16().collect();
+        let bstr = SysAllocStringLen(utf16.as_ptr(), utf16.len() as u32);
+        if bstr.is_null() {
+            return Err(-2147024882_i32); // E_OUTOFMEMORY
+        }
+        let arg = VariantBstrArg {
+            vt: VT_BSTR,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data: [bstr as usize, 0],
+        };
+        let mut found: *mut c_void = std::ptr::null_mut();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            i32,
+            VariantBstrArg,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_fn(pat, VTBL_ITEM_CONTAINER_FIND_ITEM_BY_PROPERTY));
+        let hr = f(pat, start_after, property_id, arg, &mut found);
+        SysFreeString(bstr);
+        if hr < 0 {
+            if !found.is_null() {
+                release_com_ptr(found);
+            }
+            Err(hr)
+        } else if found.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(found))
+        }
+    }
+
+    /// Calls `IUIAutomationVirtualizedItemPattern::Realize` (vtable slot 3) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationVirtualizedItemPattern` COM pointer.
+    pub unsafe fn invoke_realize_virtualized_item(pat: *mut c_void) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_VIRTUALIZED_ITEM_REALIZE));
+        let hr = f(pat);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
 }
 
 #[cfg(windows)]
 pub use com_impl::{
-    invoke_collapse, invoke_expand, invoke_scroll, invoke_scroll_into_view, invoke_select,
+    find_item_by_string_property, invoke_collapse, invoke_expand, invoke_realize_virtualized_item,
+    invoke_scroll, invoke_scroll_into_view, invoke_select,
     invoke_set_range_value, invoke_toggle, query_cached_pattern_on_element,
     query_pattern_on_element, read_cached_expand_collapse_state, read_cached_is_selected,
     read_cached_toggle_state, read_expand_collapse_state, read_is_selected,
@@ -734,5 +841,20 @@ mod tests {
 
         let ro_snap = RangeValuePatternSnapshot { is_read_only: true, ..snap };
         assert!(validate_range_value_set(50.0, &ro_snap).unwrap_err().contains("read-only"));
+    }
+
+    #[test]
+    fn step60a_virtualized_pattern_constants_match_windows_sdk() {
+        assert_eq!(UIA_ITEM_CONTAINER_PATTERN_ID, 10019);
+        assert_eq!(UIA_VIRTUALIZED_ITEM_PATTERN_ID, 10020);
+        assert_eq!(VTBL_ITEM_CONTAINER_FIND_ITEM_BY_PROPERTY, 3);
+        assert_eq!(VTBL_VIRTUALIZED_ITEM_REALIZE, 3);
+        assert!(!is_virtualized_placeholder_pw_redacted(0, 0, false));
+        assert!(is_virtualized_placeholder_pw_redacted(0, 1, true));
+        assert!(!is_virtualized_placeholder_pw_redacted(UIA_E_ELEMENTNOTAVAILABLE, 1, true));
+        assert!(is_virtualized_placeholder_pw_redacted(UIA_E_ELEMENTNOTAVAILABLE, 0, false));
+        assert!(is_virtualized_placeholder_pw_redacted(0x80070005_u32 as i32, 0, true));
+        assert_eq!(IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN.data1, 0xc690fdb2);
+        assert_eq!(IID_IUI_AUTOMATION_VIRTUALIZED_ITEM_PATTERN.data1, 0x6ba3d7a6);
     }
 }

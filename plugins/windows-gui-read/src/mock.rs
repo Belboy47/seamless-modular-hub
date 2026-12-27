@@ -1001,6 +1001,8 @@ impl GuiBackend for MockGuiBackend {
                 pattern_hr: Some("0x00000000".to_string()),
                 state_hr: if m.role == "Slider" { Some("0x00000000".to_string()) } else { None },
             },
+                    item_container: crate::uia::ItemContainerPatternState::default(),
+            virtualized_item: crate::uia::VirtualizedItemPatternState::default(),
         };
         Ok(ControlStateInspection {
             window,

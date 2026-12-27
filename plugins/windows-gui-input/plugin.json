@@ -24,7 +24,8 @@
     "uia_expand_collapse",
     "uia_scroll",
     "uia_scroll_into_view",
-    "uia_set_range_value"
+    "uia_set_range_value",
+    "uia_realize_item"
   ],
   "command": ["../../target/debug/smh-plugin-windows-gui-input"]
 }

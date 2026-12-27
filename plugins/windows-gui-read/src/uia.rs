@@ -1456,6 +1456,20 @@ pub struct RangeValuePatternState {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct ItemContainerPatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct VirtualizedItemPatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct ControlPatternStates {
     pub toggle: TogglePatternState,
     pub selection_item: SelectionItemPatternState,
@@ -1463,6 +1477,8 @@ pub struct ControlPatternStates {
     pub scroll: ScrollPatternState,
     pub scroll_item: ScrollItemPatternState,
     pub range_value: RangeValuePatternState,
+    pub item_container: ItemContainerPatternState,
+    pub virtualized_item: VirtualizedItemPatternState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1498,7 +1514,7 @@ pub fn verify_control_value_uia(
 ) -> Result<ControlValueVerification, String> {
     match run_single_control_uia(window, &req.selector, req.timeout_ms, "verify_control_value", SingleControlMode::VerifyValue(req))? {
         SingleControlOutput::VerifyValue(v) => Ok(v),
-        SingleControlOutput::InspectState(_) => unreachable!(),
+        SingleControlOutput::InspectState(_) | SingleControlOutput::VirtualizedLookup(_) => unreachable!(),
     }
 }
 
@@ -1510,7 +1526,79 @@ pub fn inspect_control_state_uia(
 ) -> Result<ControlStateInspection, String> {
     match run_single_control_uia(window, &req.selector, req.timeout_ms, "inspect_control_state", SingleControlMode::InspectState)? {
         SingleControlOutput::InspectState(s) => Ok(s),
-        SingleControlOutput::VerifyValue(_) => unreachable!(),
+        SingleControlOutput::VerifyValue(_) | SingleControlOutput::VirtualizedLookup(_) => unreachable!(),
+    }
+}
+
+/// Outcome of an opt-in, strictly read-only `ItemContainerPattern::FindItemByProperty` lookup.
+/// NEVER calls `VirtualizedItemPattern::Realize()` or scrolls.
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualizedPlaceholderInfo {
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    pub is_offscreen: Option<bool>,
+    pub bounds_px: Option<RectPx>,
+    pub supports_virtualized_item_pattern: bool,
+    pub virtualized_pattern_hr: Option<String>,
+    pub item_container_hr: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum VirtualizedLookupOutcome {
+    Placeholder(VirtualizedPlaceholderInfo),
+    Ambiguous { match_count_lower_bound: usize },
+    NotFound,
+    Unsupported { reason: String },
+    RedactedPassword,
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualizedLookupResult {
+    pub outcome: VirtualizedLookupOutcome,
+    pub elapsed_ms: u64,
+}
+
+#[cfg(not(windows))]
+pub fn find_virtualized_item_uia(
+    _window: &WindowInfo,
+    _container: &UiaControlSelector,
+    _property_id: i32,
+    _value: &str,
+    _timeout_ms: u64,
+) -> Result<VirtualizedLookupResult, String> {
+    Ok(VirtualizedLookupResult {
+        outcome: VirtualizedLookupOutcome::Unsupported {
+            reason: "windows_uia_unavailable_on_this_platform".to_string(),
+        },
+        elapsed_ms: 0,
+    })
+}
+
+#[cfg(windows)]
+pub fn find_virtualized_item_uia(
+    window: &WindowInfo,
+    container: &UiaControlSelector,
+    property_id: i32,
+    value: &str,
+    timeout_ms: u64,
+) -> Result<VirtualizedLookupResult, String> {
+    match run_single_control_uia(
+        window.clone(),
+        container,
+        timeout_ms.clamp(MIN_TIMEOUT_MS, HARD_TIMEOUT_MS),
+        "find_element(virtualized_lookup)",
+        SingleControlMode::VirtualizedLookup { property_id, value },
+    ) {
+        Ok(SingleControlOutput::VirtualizedLookup(res)) => Ok(res),
+        Ok(_) => Err("internal mismatch in find_virtualized_item_uia".to_string()),
+        Err(e) if e.contains("matched 0") => Ok(VirtualizedLookupResult {
+            outcome: VirtualizedLookupOutcome::Unsupported {
+                reason: "container_not_found".to_string(),
+            },
+            elapsed_ms: 0,
+        }),
+        Err(e) => Err(e),
     }
 }
 
@@ -1518,6 +1606,7 @@ pub fn inspect_control_state_uia(
 enum SingleControlMode<'a> {
     VerifyValue(&'a VerifyControlValueRequest),
     InspectState,
+    VirtualizedLookup { property_id: i32, value: &'a str },
 }
 
 #[cfg(windows)]
@@ -1525,6 +1614,7 @@ enum SingleControlMode<'a> {
 enum SingleControlOutput {
     VerifyValue(ControlValueVerification),
     InspectState(ControlStateInspection),
+    VirtualizedLookup(VirtualizedLookupResult),
 }
 
 #[cfg(windows)]
@@ -2047,12 +2137,208 @@ fn run_single_control_uia(
                     }
                     smh_windows_uia_patterns::release_com_ptr(pat);
                 }
+                let (hr_ic, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_ITEM_CONTAINER_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN,
+                );
+                patterns.item_container.pattern_hr = Some(fmt_hr(hr_ic));
+                if let Some(pat) = pat_opt {
+                    patterns.item_container.supported = true;
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+                let (hr_vi, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_VIRTUALIZED_ITEM_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_VIRTUALIZED_ITEM_PATTERN,
+                );
+                patterns.virtualized_item.pattern_hr = Some(fmt_hr(hr_vi));
+                if let Some(pat) = pat_opt {
+                    patterns.virtualized_item.supported = true;
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
             }
             return Ok(SingleControlOutput::InspectState(ControlStateInspection {
                 window,
                 element: matched.info,
                 patterns,
                 diagnostics: diag,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }));
+        }
+        SingleControlMode::VirtualizedLookup { property_id, value } => {
+            let (hr_ic, ic_pat_opt) = unsafe {
+                smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_ITEM_CONTAINER_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN,
+                )
+            };
+            let ic_pat = match ic_pat_opt.and_then(ComPtr::new) {
+                Some(p) => p,
+                None => {
+                    return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                        outcome: VirtualizedLookupOutcome::Unsupported {
+                            reason: format!(
+                                "container_does_not_support_item_container_pattern (hr={})",
+                                fmt_hr(hr_ic)
+                            ),
+                        },
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }));
+                }
+            };
+            let first_raw = match unsafe {
+                smh_windows_uia_patterns::find_item_by_string_property(
+                    ic_pat.as_ptr(),
+                    ptr::null_mut(),
+                    property_id,
+                    value,
+                )
+            } {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                        outcome: VirtualizedLookupOutcome::NotFound,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }));
+                }
+                Err(hr) => {
+                    return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                        outcome: VirtualizedLookupOutcome::Unsupported {
+                            reason: format!("find_item_by_property_failed (hr={})", fmt_hr(hr)),
+                        },
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }));
+                }
+            };
+            let first = match ComPtr::new(first_raw) {
+                Some(e) => e,
+                None => {
+                    return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                        outcome: VirtualizedLookupOutcome::NotFound,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }));
+                }
+            };
+            if let Ok(Some(second_raw)) = unsafe {
+                smh_windows_uia_patterns::find_item_by_string_property(
+                    ic_pat.as_ptr(),
+                    first.as_ptr(),
+                    property_id,
+                    value,
+                )
+            } {
+                unsafe { smh_windows_uia_patterns::release_com_ptr(second_raw) };
+                return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                    outcome: VirtualizedLookupOutcome::Ambiguous {
+                        match_count_lower_bound: 2,
+                    },
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }));
+            }
+            let (hr_vi, vi_pat_opt) = unsafe {
+                smh_windows_uia_patterns::query_pattern_on_element(
+                    first.as_ptr(),
+                    smh_windows_uia_patterns::UIA_VIRTUALIZED_ITEM_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_VIRTUALIZED_ITEM_PATTERN,
+                )
+            };
+            let supports_virtualized_item_pattern = if let Some(pat) = vi_pat_opt {
+                unsafe { smh_windows_uia_patterns::release_com_ptr(pat) };
+                true
+            } else {
+                false
+            };
+            let mut is_pw: BOOL = 1;
+            let hr_pw = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(35));
+                f(first.as_ptr(), &mut is_pw)
+            };
+            if smh_windows_uia_patterns::is_virtualized_placeholder_pw_redacted(
+                hr_pw,
+                is_pw,
+                supports_virtualized_item_pattern,
+            ) {
+                return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                    outcome: VirtualizedLookupOutcome::RedactedPassword,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }));
+            }
+            let mut ct: i32 = 0;
+            let hr_ct = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(21));
+                f(first.as_ptr(), &mut ct)
+            };
+            let role = if hr_ct >= 0 {
+                control_type_name(ct).to_string()
+            } else {
+                "Custom".to_string()
+            };
+            let mut name_bstr: BSTR = ptr::null_mut();
+            let hr_name = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(23));
+                f(first.as_ptr(), &mut name_bstr)
+            };
+            let name = if hr_name >= 0 && !name_bstr.is_null() {
+                bstr_to_string_len_and_free(name_bstr).0
+            } else {
+                String::new()
+            };
+            let mut aid_bstr: BSTR = ptr::null_mut();
+            let hr_aid = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(29));
+                f(first.as_ptr(), &mut aid_bstr)
+            };
+            let automation_id = if hr_aid >= 0 && !aid_bstr.is_null() {
+                bstr_to_string_len_and_free(aid_bstr).0
+            } else {
+                String::new()
+            };
+            if is_password_like_control(&role, &name, false) {
+                return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                    outcome: VirtualizedLookupOutcome::RedactedPassword,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }));
+            }
+            let mut off: BOOL = 1;
+            let hr_off = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(38));
+                f(first.as_ptr(), &mut off)
+            };
+            let is_offscreen = if hr_off >= 0 { Some(off != 0) } else { None };
+            let mut rect = RECT::default();
+            let hr_rect = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT =
+                    std::mem::transmute(first.vtbl_fn(43));
+                f(first.as_ptr(), &mut rect)
+            };
+            let bounds_px = if hr_rect >= 0 && rect.right > rect.left && rect.bottom > rect.top {
+                Some(RectPx {
+                    x: rect.left,
+                    y: rect.top,
+                    width: (rect.right - rect.left) as u32,
+                    height: (rect.bottom - rect.top) as u32,
+                })
+            } else {
+                None
+            };
+            return Ok(SingleControlOutput::VirtualizedLookup(VirtualizedLookupResult {
+                outcome: VirtualizedLookupOutcome::Placeholder(VirtualizedPlaceholderInfo {
+                    role,
+                    name,
+                    automation_id,
+                    is_offscreen,
+                    bounds_px,
+                    supports_virtualized_item_pattern,
+                    virtualized_pattern_hr: Some(fmt_hr(hr_vi)),
+                    item_container_hr: fmt_hr(hr_ic),
+                }),
                 elapsed_ms: start.elapsed().as_millis() as u64,
             }));
         }
@@ -2208,6 +2494,7 @@ fn run_single_control_uia(
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,7 @@
 //! Input backend abstraction and guaranteed hold-release tracker.
 
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
+use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaRealizeItemOutcome, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -326,7 +326,16 @@ pub trait InputBackend {
         timeout_ms: u64,
         preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String>;    fn observe_uia_control_value_fresh(
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String>;
+    fn uia_realize_item(
+        &mut self,
+        target: &TargetWindowSpec,
+        container_selector: &UiaControlSelector,
+        item_selector: &UiaControlSelector,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaRealizeItemOutcome)>, String>;    fn observe_uia_control_value_fresh(
         &self,
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,

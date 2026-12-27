@@ -263,6 +263,24 @@ pub struct UiaScrollIntoViewOutcome {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UiaRealizeItemOutcome {
+    pub container: UiaElementInfo,
+    pub element: UiaElementInfo,
+    pub already_materialized: bool,
+    pub realized: bool,
+    pub supports_scroll_item_after: bool,
+    pub is_offscreen_after: Option<bool>,
+    pub bounds_after_px: Option<RectPx>,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UiaRangeValueState {
     pub value: f64,
     pub minimum: f64,
@@ -1992,13 +2010,174 @@ mod win_uia {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+
+    pub fn uia_realize_item_native(
+        hwnd: u64,
+        container_selector: &UiaControlSelector,
+        item_selector: &UiaControlSelector,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaRealizeItemOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let (prop_id, prop_val) = if let Some(ref aid) = item_selector.automation_id {
+            (smh_windows_uia_patterns::UIA_AUTOMATION_ID_PROPERTY_ID, aid.as_str())
+        } else if let Some(ref name) = item_selector.name {
+            (smh_windows_uia_patterns::UIA_NAME_PROPERTY_ID, name.as_str())
+        } else {
+            return Err("uia_realize_item requires exact selector.name or selector.automation_id".to_string());
+        };
+        let ic_iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN);
+        let (_com, container_elem, container_info, diagnostics) = resolve_unique_element_with_opts(
+            hwnd, container_selector, smh_windows_uia_patterns::UIA_ITEM_CONTAINER_PATTERN_ID, &ic_iid, deadline, false,
+        )?;
+        let (hr_ic, ic_pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                container_elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_ITEM_CONTAINER_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN,
+            )
+        };
+        if hr_ic < 0 {
+            return Err(format!("container does not support ItemContainerPattern (HRESULT 0x{:08x})", hr_ic as u32));
+        }
+        let ic_pat = ComPtr::new(ic_pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "container does not expose IUIAutomationItemContainerPattern".to_string())?;
+        let first_raw = unsafe {
+            smh_windows_uia_patterns::find_item_by_string_property(ic_pat.as_ptr(), ptr::null_mut(), prop_id, prop_val)
+        }
+        .map_err(|hr| format!("ItemContainerPattern::FindItemByProperty failed (HRESULT 0x{:08x})", hr as u32))?
+        .ok_or_else(|| "virtualized item not found in ItemContainer".to_string())?;
+        let first = ComPtr::new(first_raw)
+            .ok_or_else(|| "ItemContainerPattern::FindItemByProperty returned null element".to_string())?;
+
+        if let Ok(Some(second_raw)) = unsafe {
+            smh_windows_uia_patterns::find_item_by_string_property(ic_pat.as_ptr(), first.as_ptr(), prop_id, prop_val)
+        } {
+            unsafe { smh_windows_uia_patterns::release_com_ptr(second_raw) };
+            return Err("ambiguous virtualized item in ItemContainer: multiple items matched selector".to_string());
+        }
+
+        let (hr_vi, vi_pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                first.as_ptr(),
+                smh_windows_uia_patterns::UIA_VIRTUALIZED_ITEM_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_VIRTUALIZED_ITEM_PATTERN,
+            )
+        };
+        let supports_virtualized_item_pattern = hr_vi >= 0 && vi_pat_opt.is_some();
+        let mut is_pw: BOOL = 1;
+        let hr_pw = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(first.vtbl_fn(35));
+            f(first.as_ptr(), &mut is_pw)
+        };
+        if smh_windows_uia_patterns::is_virtualized_placeholder_pw_redacted(
+            hr_pw,
+            is_pw,
+            supports_virtualized_item_pattern,
+        ) {
+            if let Some(vp_raw) = vi_pat_opt {
+                unsafe { smh_windows_uia_patterns::release_com_ptr(vp_raw) };
+            }
+            return Err("refused uia_realize_item on password or protected control".to_string());
+        }
+
+        let mut ct: i32 = 0;
+        let hr_ct = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT = std::mem::transmute(first.vtbl_fn(21));
+            f(first.as_ptr(), &mut ct)
+        };
+        let role = if hr_ct >= 0 { control_type_name(ct).to_string() } else { "Custom".to_string() };
+        let mut name_bstr: BSTR = ptr::null_mut();
+        let hr_name = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(first.vtbl_fn(23));
+            f(first.as_ptr(), &mut name_bstr)
+        };
+        let name = if hr_name >= 0 && !name_bstr.is_null() { bstr_to_string_and_free(name_bstr) } else { String::new() };
+        let mut aid_bstr: BSTR = ptr::null_mut();
+        let hr_aid = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(first.vtbl_fn(29));
+            f(first.as_ptr(), &mut aid_bstr)
+        };
+        let automation_id = if hr_aid >= 0 && !aid_bstr.is_null() { bstr_to_string_and_free(aid_bstr) } else { String::new() };
+        if is_password_like_control(&role, &name) {
+            if let Some(vp_raw) = vi_pat_opt {
+                unsafe { smh_windows_uia_patterns::release_com_ptr(vp_raw) };
+            }
+            return Err("refused uia_realize_item on password-like control".to_string());
+        }
+
+        let (already_materialized, realized) = if hr_vi >= 0 {
+            if let Some(vp_raw) = vi_pat_opt {
+                let vp = ComPtr::new(vp_raw).ok_or_else(|| "VirtualizedItemPattern returned null".to_string())?;
+                pre_mutate_recheck()?;
+                unsafe { smh_windows_uia_patterns::invoke_realize_virtualized_item(vp.as_ptr()) }
+                    .map_err(|hr| format!("IUIAutomationVirtualizedItemPattern::Realize failed (HRESULT 0x{:08x})", hr as u32))?;
+                let mut is_pw_after: BOOL = 1;
+                let hr_pw_after = unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(first.vtbl_fn(35));
+                    f(first.as_ptr(), &mut is_pw_after)
+                };
+                if hr_pw_after < 0 || is_pw_after != 0 {
+                    return Err("refused uia_realize_item output: realized element is password or protected".to_string());
+                }
+                (false, true)
+            } else { (true, false) }
+        } else { (true, false) };
+
+        let mut off_after: BOOL = 1;
+        let hr_off_a = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(first.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_OFFSCREEN));
+            f(first.as_ptr(), &mut off_after)
+        };
+        let is_offscreen_after = if hr_off_a >= 0 { Some(off_after != 0) } else { None };
+        let mut rect_a = RECT::default();
+        let hr_rect_a = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT = std::mem::transmute(first.vtbl_fn(43));
+            f(first.as_ptr(), &mut rect_a)
+        };
+        let bounds_after_px = if hr_rect_a >= 0 && rect_a.right > rect_a.left && rect_a.bottom > rect_a.top {
+            Some(RectPx {
+                x: rect_a.left, y: rect_a.top,
+                width: (rect_a.right - rect_a.left) as u32,
+                height: (rect_a.bottom - rect_a.top) as u32,
+            })
+        } else { None };
+        let (_hr_si, si_pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                first.as_ptr(),
+                smh_windows_uia_patterns::UIA_SCROLL_ITEM_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN,
+            )
+        };
+        let supports_scroll_item_after = if let Some(p) = si_pat_opt {
+            unsafe { smh_windows_uia_patterns::release_com_ptr(p) };
+            true
+        } else { false };
+
+        let elem_info = UiaElementInfo {
+            role, name, automation_id,
+            bounds_px: bounds_after_px.unwrap_or(RectPx { x: 0, y: 0, width: 0, height: 0 }),
+        };
+        Ok(UiaRealizeItemOutcome {
+            container: container_info, element: elem_info,
+            already_materialized, realized, supports_scroll_item_after,
+            is_offscreen_after, bounds_after_px,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0, foreground_after_hwnd: 0, foreground_changed: false,
+            diagnostics, elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 #[cfg(windows)]
 pub use win_uia::{
     observe_control_value_fresh_native, observe_window_summary_fresh_native,
-    uia_expand_collapse_native, uia_invoke_native, uia_scroll_into_view_native, uia_scroll_native,
-    uia_select_native, uia_set_range_value_native, uia_set_value_native, uia_toggle_native,
+    uia_expand_collapse_native, uia_invoke_native, uia_realize_item_native,
+    uia_scroll_into_view_native, uia_scroll_native, uia_select_native,
+    uia_set_range_value_native, uia_set_value_native, uia_toggle_native,
 };
 
 #[cfg(all(test, windows))]

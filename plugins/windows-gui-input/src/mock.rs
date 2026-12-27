@@ -7,7 +7,7 @@ use crate::backend::{
     SessionActivityStatus, UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{build_value_observation, is_password_like_control, role_matches_observe_filter, truncate_diag_label, value_observation_error, window_observation_error, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaObservedNode, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaRangeValueState, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaScrollState, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation, MAX_DIAGNOSTIC_CANDIDATES, MAX_OBSERVE_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
+use crate::uia::{build_value_observation, is_password_like_control, role_matches_observe_filter, truncate_diag_label, value_observation_error, window_observation_error, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaObservedNode, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaRangeValueState, UiaRealizeItemOutcome, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaScrollState, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation, MAX_DIAGNOSTIC_CANDIDATES, MAX_OBSERVE_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -1704,6 +1704,55 @@ impl InputBackend for MockInputBackend {
             readback_scope: "same_com_element_immediate", independent_verification_required: true,
             foreground_before_hwnd: fg_before, foreground_after_hwnd: fg_after, foreground_changed: fg_before != fg_after,
             diagnostics: diag, elapsed_ms: 1,
+        })))
+    }
+    fn uia_realize_item(
+        &mut self,
+        target: &TargetWindowSpec,
+        container_selector: &UiaControlSelector,
+        item_selector: &UiaControlSelector,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaRealizeItemOutcome)>, String> {
+        if self.locked_desktop { return Err("interactive desktop is unavailable, locked, or on a secure desktop".into()); }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd).ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?.clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated { return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd)); }
+        if win.pid != target.expected_pid { return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid)); }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget { hwnd: win.hwnd, pid: win.pid, class_name: win.class_name.clone(), title: win.title.clone(), bounds_px: win.bounds_px };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let (c_idx, diag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, container_selector, false)?;
+        let container_ctrl = self.uia_controls[c_idx].clone();
+        let (i_idx, _idiag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, item_selector, true)?;
+        let item_ctrl = &self.uia_controls[i_idx];
+        if item_ctrl.is_password || is_password_like_control(&item_ctrl.role, &item_ctrl.name) {
+            return Err("refused uia_realize_item on password-like control".into());
+        }
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.session_activity_status();
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let imut = &mut self.uia_controls[i_idx];
+        let was_off = imut.is_offscreen;
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaRealizeItemOutcome {
+            container: UiaElementInfo { role: container_ctrl.role, name: container_ctrl.name, automation_id: container_ctrl.automation_id, bounds_px: container_ctrl.bounds_px },
+            element: UiaElementInfo { role: imut.role.clone(), name: imut.name.clone(), automation_id: imut.automation_id.clone(), bounds_px: imut.bounds_px },
+            already_materialized: !was_off,
+            realized: was_off,
+            supports_scroll_item_after: imut.supports_scroll_item,
+            is_offscreen_after: Some(imut.is_offscreen),
+            bounds_after_px: Some(imut.bounds_px),
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: fg_before,
+            foreground_after_hwnd: fg_before,
+            foreground_changed: false,
+            diagnostics: diag,
+            elapsed_ms: 1,
         })))
     }
     fn uia_scroll_into_view(

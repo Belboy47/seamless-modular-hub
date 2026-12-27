@@ -766,4 +766,41 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 2. **Parameter clarity & fidelity guidance (`src/gpu_capture.rs`)**:
    - Rejects ambiguous `"backend"` request parameter across `capture_screen`, `capture_element`, and `ocr_read` with explicit error pointing to `capture_backend`.
    - `list_capture_backends` exposes `request_parameter: "capture_backend"`, `rejected_aliases: ["backend"]`, and balanced `fidelity_guidance` (keeping `gdi` default and same-scope fallback constraints without claiming GDI missing text is universal or WGC avoids every OS capture limitation).
+---
 
+## STEP-60A — Virtualized UIA Controls & GUI Acceptance Verification (`dev/agent-comm-orchestration`)
+
+### Research & Own-vs-Reuse Decision
+- **Microsoft UIA SDK & Learn**: Verified against Windows SDK `10.0.26100.0\um\UIAutomationClient.h` (`UIA_ItemContainerPatternId = 10019`, `IID_IUIAutomationItemContainerPattern = c690fdb2-27a8-423c-812d-429773c9084e`, vtable slot 3 `FindItemByProperty`; `UIA_VirtualizedItemPatternId = 10020`, `IID_IUIAutomationVirtualizedItemPattern = 6ba3d7a6-04cf-4f11-8793-a8d1cde9969f`, vtable slot 3 `Realize`; `UIA_E_ELEMENTNOTAVAILABLE = 0x80040201`).
+- **Own vs Reuse**: Reused our existing shared `crates/windows-uia-patterns` crate with SDK-verified COM vtable slots (zero new dependencies; preserves `--locked --offline` and `--no-default-features`). Did **not** adopt FlaUI (MIT, C#/.NET; `ItemRealizer` mutates scroll state in a loop across all items, violating SMH's no-implicit-mutate-on-read rule), pywinauto (BSD-3-Clause, Python/comtypes runtime), or `microsoft/WinAppCli` (MIT preview CLI, not an embeddable bounded Rust plugin library).
+
+### Bounded Capability Added (Strict Read/Mutate Separation)
+1. **`crates/windows-uia-patterns/src/lib.rs`**: Added SDK-verified `ItemContainerPattern` / `VirtualizedItemPattern` constants, `UIA_E_ELEMENTNOTAVAILABLE`, `is_virtualized_placeholder_pw_redacted` (fail-closed password guard accommodating WPF `ItemAutomationPeer`'s `UIA_E_ELEMENTNOTAVAILABLE` on unrealized placeholders only when `VirtualizedItemPattern` is confirmed supported), `find_item_by_string_property` (read-only), and `invoke_realize_virtualized_item`.
+2. **`plugins/windows-gui-read`** (strictly read-only, **never** calls `Realize()` or scrolls):
+   - `inspect_control_state` now reports `patterns.item_container` and `patterns.virtualized_item`.
+   - `find_element` adds opt-in `virtualized_lookup: bool` (default `false`; requires explicit `root` container selector + exact `selector.name` or `selector.automation_id`; forbids `legacy_mode: "msaa_only"`). Runs only when materialized UIA search returns `not_found`, probes for ambiguity via a second `FindItemByProperty` call, enforces fail-closed password redaction, and returns `status: "virtualized_placeholder"`, `actionable: false`, `realize_required: true`, `ref: null`, `ref_unsupported_reason: "virtualized_placeholder_requires_explicit_realize"`.
+3. **`plugins/windows-gui-input`** (explicit caller-requested mutation):
+   - Added `uia_realize_item` (in `plugin.json`, `uia.rs`, `backend.rs`, `win32.rs`, `mock.rs`, `main.rs`, and `scripts/start-stage-gui-input-session.ps1`). Requires `target: {hwnd, expected_pid}`, `container_selector`, and exact `selector.name` or `selector.automation_id`. Enforces unique container + unique item + fail-closed password check before and after `Realize()` + `pre_mutate_recheck()`, invokes a single `VirtualizedItemPattern::Realize()` (or reports `already_materialized: true, mutated: false`), and reports post-realization `is_offscreen_after`, `bounds_after_px`, and `supports_scroll_item_after` with no auto-scroll or click/focus fallback.
+
+### Live Native Fixture Acceptance Matrix (`staging-opt`, non-activating own fixtures only)
+| Case | Fixture | Result | Wall Latency |
+|---|---|---|---|
+| `inspect_control_state` on `VirtualList500` | WPF 500-item virtualized `ListBox` | `item_container.supported=true`, `scroll.supported=true`, `virtualized_item.supported=false` | 188.57 ms |
+| `find_element` (`RowItem_0450`, default) | WPF virtualized `ListBox` | `status: "not_found"` | 119.77 ms |
+| `find_element` (`RowItem_0450`, `virtualized_lookup: true`, `include_ref: true`) | WPF virtualized `ListBox` | `status: "virtualized_placeholder"`, `actionable: false`, `realize_required: true`, `ref: null` | 152.78 ms |
+| Read-only proof (`find_element` default immediately after) | WPF virtualized `ListBox` | Still `status: "not_found"` (zero implicit `Realize()`) | 95.44 ms |
+| Ambiguous virtualized item (`DupItem` x2) | WPF virtualized `ListBox` | `status: "ambiguous"`, `match_count: 2` | 158.95 ms |
+| Missing virtualized item (`NoSuchRow_9999`) | WPF virtualized `ListBox` | `status: "not_found"` | 172.37 ms |
+| Target isolation (wrong `expected_pid`) | WPF fixture | Failed closed (`pid mismatch`) | 12.22 ms |
+| Explicit `uia_realize_item` (`RowItem_0450`) | WPF virtualized `ListBox` | `realized: true`, `mutated: true`, `supports_scroll_item_after: true`, `bounds_after_px: 481x25` | 133.14 ms |
+| Explicit `uia_scroll_into_view` (`ListItem`, `RowItem_0450`) | WPF virtualized `ListBox` | `ok: true`, `is_offscreen_after: false`, `bounds_after_px: 481x25` | 106.30 ms |
+| UIA vs OCR (`BannerText`: `SMH60A-VERIFY-7319`) | WPF fixture | UIA exact (`SMH60A-VERIFY-7319`, 99.32 ms) vs OCR misread `I` as `l` (`SMH60A-VERlFY-7319`, 48.37 ms) | 99.32 ms vs 48.37 ms |
+| Owner-drawn `ListBox` (`LegacyBeta`) UIA / MSAA fallback / MSAA-only | WinForms `OwnerDrawFixed` | UIA `unique` (131.89 ms), `msaa_fallback` `unique` (127.46 ms), `msaa_only` `not_found` (25.11 ms) | 25.11–131.89 ms |
+| `capture_element` GDI vs WGC (`OwnerDrawList` on `DISPLAY1`) | WinForms `OwnerDrawFixed` | Both `ok: true` | 123.07 ms (GDI) / 278.25 ms (WGC) |
+
+### Remaining Provider Limits & Reload Notice
+- **Provider limits**:
+  - Containers that do **not** implement `IUIAutomationItemContainerPattern` (e.g., Chromium/Electron virtual scrollers, custom canvas/WebGL lists, Win32 owner-data `LVS_OWNERDATA` without UIA `ItemContainer` provider) return `status: "unsupported"` (`container_does_not_support_item_container_pattern`) rather than silently scrolling.
+  - WPF `ItemsControl` deduplicates `ItemAutomationPeer` by CLR object reference; duplicate interned string literals share one peer in WPF's provider, whereas distinct item objects (`ListBoxItem`/view-models) are detected as `ambiguous`.
+  - WinForms `OwnerDrawFixed` `ListBox` items are exposed by Win32 UIA proxy but not by root-HWND MSAA walk unless the control implements custom `AccessibleObject` children.
+- **Activation / Reload Needed**: No live staging restart was performed. Activating `uia_realize_item` requires a local manifest reload/restart of `windows_gui_input`; activating `virtualized_lookup` and `item_container`/`virtualized_item` pattern inspection requires a `windows_gui_read` binary reload/restart.

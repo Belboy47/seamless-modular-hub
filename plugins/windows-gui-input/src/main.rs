@@ -181,6 +181,7 @@ fn handle_op(
         "uia_scroll" => handle_uia_scroll(backend, session_loader, args),
         "uia_scroll_into_view" => handle_uia_scroll_into_view(backend, session_loader, args),
         "uia_set_range_value" => handle_uia_set_range_value(backend, session_loader, args),
+        "uia_realize_item" => handle_uia_realize_item(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -1969,6 +1970,103 @@ fn handle_uia_scroll(
     });
     if let Some(rr) = resolved_ref { if let Some(m) = payload.as_object_mut() { m.insert("resolved_ref".into(), rr); } }
     Ok(payload)
+}
+
+fn parse_uia_selector_object(val: &Value, field_name: &str) -> Result<crate::uia::UiaControlSelector, String> {
+    let obj = val.as_object().ok_or_else(|| format!("{field_name} must be an object"))?;
+    let role = match obj.get("role") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| format!("{field_name}.role must be string"))?.trim().to_string()).filter(|s| !s.is_empty()),
+    };
+    let name = match obj.get("name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| format!("{field_name}.name must be string"))?.to_string()).filter(|s| !s.is_empty()),
+    };
+    let automation_id = match obj.get("automation_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| format!("{field_name}.automation_id must be string"))?.to_string()).filter(|s| !s.is_empty()),
+    };
+    if role.is_none() && name.is_none() && automation_id.is_none() {
+        return Err(format!("{field_name} must specify at least one of role, name, or automation_id"));
+    }
+    Ok(crate::uia::UiaControlSelector { role: role.unwrap_or_default(), name, automation_id, expected_bounds_px: None, expected_runtime_id: None })
+}
+
+fn handle_uia_realize_item(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_realize_item requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let container_val = args
+        .get("container_selector")
+        .ok_or_else(|| "uia_realize_item requires explicit 'container_selector' object targeting the ItemContainer".to_string())?;
+    let container_selector = parse_uia_selector_object(container_val, "container_selector")?;
+    let item_val = args
+        .get("selector")
+        .ok_or_else(|| "uia_realize_item requires explicit 'selector' object with exact name or automation_id".to_string())?;
+    let item_selector = parse_uia_selector_object(item_val, "selector")?;
+    if item_selector.name.is_none() && item_selector.automation_id.is_none() {
+        return Err("uia_realize_item requires exact selector.name or selector.automation_id".to_string());
+    }
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight") {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_realize_item",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_realize_item(
+        &target, &container_selector, &item_selector, timeout_ms, &preflight, &pre_mutate_recheck,
+    )? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_realize_item",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+    Ok(json!({
+        "backend": backend.backend_kind(), "op": "uia_realize_item",
+        "scope": session.scope.as_str(), "hwnd": verified.hwnd, "pid": verified.pid,
+        "denied": false, "mutated": outcome.realized,
+        "already_materialized": outcome.already_materialized,
+        "realized": outcome.realized,
+        "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "container": outcome.container,
+        "element": outcome.element,
+        "supports_scroll_item_after": outcome.supports_scroll_item_after,
+        "is_offscreen_after": outcome.is_offscreen_after,
+        "bounds_after_px": outcome.bounds_after_px,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics,
+        "elapsed_ms": outcome.elapsed_ms
+    }))
 }
 
 fn handle_uia_scroll_into_view(
@@ -5379,6 +5477,17 @@ Line 2",
             "selector": { "role": "ListItem", "name": "Offscreen Row", "automation_id": "offscreen_row" }
         })).unwrap();
         assert_eq!(siv["op"], "uia_scroll_into_view");
+        let bad_realize = handle_op(&mut backend, &desk_sess, "uia_realize_item", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "selector": { "name": "OffscreenRow" }
+        }));
+        assert!(bad_realize.unwrap_err().contains("container_selector"));
+        let bad_sel = handle_op(&mut backend, &desk_sess, "uia_realize_item", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "container_selector": { "role": "List" },
+            "selector": { "role": "ListItem" }
+        }));
+        assert!(bad_sel.unwrap_err().contains("selector.name or selector.automation_id"));
         assert_eq!(siv["mutated"], true);
         assert_eq!(siv["is_offscreen_before"], true);
         assert_eq!(siv["is_offscreen_after"], false);
