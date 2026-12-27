@@ -702,3 +702,32 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 | **`scale2x_pad16_catmull`** | 16/60 | 16/39 (**0.2037**) | 8/10 | 3/10 | 5/9 | 0/10 / **9/10 (0.0106)** | **0.09** | 5.43 | 5.59 / 23.52 |
 
 - In-memory Rust preprocessing adds only **`0.05-0.09 ms`** (vs 1.35-1.70 ms in GDI+ PowerShell) while lifting supported exact matches from `0/39` to `19/39` (`1.5x + 16px pad CatmullRom`, `10/10 en_tiny`, `5/10 en_dense`) and achieving `9/10` explicit JA-normalized (`CER 0.0106`) with lowest overall supported CER (`0.2037`) at `2.0x + 16px pad CatmullRom`.
+
+---
+
+## STEP-54A: Portable OCR Benchmark & Opt-in Read-Only Legacy MSAA Fallback (`plugins/windows-gui-read`)
+
+### 1. Portability Fix (`plugins/windows-gui-read/src/ocr.rs`)
+- Removed the hardcoded private absolute path from `bench_step53a_ocr_preprocessing_corpus` and replaced it with explicit caller-provided `SMH_OCR_BENCH_CORPUS_DIR` (documented PowerShell invocation, zero private absolute paths in tracked files).
+- Distinguished **exact raw** (`pred_raw == truth_raw`), **trimmed** (`pred_trim == truth_trim`), and **explicit JA-normalized** (`ja_norm`) match counts and CERs separately; kept preprocessing opt-in and zero silent normalization.
+
+### 2. Candidate Review & Research (Own vs. Reuse)
+- Reviewed read-only standalone lab `D:\Business\Projects\business-uia-legacy-lab` (`REPORT.md`, `README.md`, `RESEARCH.md`, `DEPENDENCIES.md`, `src/native/mod.rs`, `src/native/msaa.rs`, `examples/native_fixture.rs`, unpublished prototype using `windows 0.61.3` MIT/Apache-2.0).
+- Compared `windows-rs` (`Win32::UI::Accessibility`, MIT/Apache-2.0), `uiautomation-rs` (Apache-2.0), `pywinauto` (BSD-3-Clause), `FlaUI` (MIT), and `NVDA` (GPL-2.0-or-later).
+- Reused the proven MSAA safety design (`AccessibleObjectFromWindow(OBJID_CLIENT, IID_IAccessible)`, strict raw `HRESULT` `AccessibleChildren`, pre-allocation node caps, pre-name `STATE_SYSTEM_PROTECTED` fail-closed check, count-change & target-identity re-verification) via minimal direct `oleacc`/`oleaut32`/`ole32`/`user32` FFI in `plugins/windows-gui-read/src/msaa.rs` — zero new crate dependencies, keeping `--locked --offline` and `--no-default-features` builds clean.
+
+### 3. Opt-in Read-Only Legacy Fallback (`plugins/windows-gui-read/src/msaa.rs`, `src/step50c.rs`)
+- Added opt-in `legacy_mode` (`"off"` default | `"msaa_fallback"` | `"msaa_only"`), optional validated child `control_hwnd` (`control_hwnd == hwnd || IsChild(hwnd, control_hwnd)` under same `expected_pid`), `legacy_max_nodes` (default 64, hard cap 256), and `include_offscreen` (default `false`) to `find_element`.
+- Preserves UIA default 100%; `msaa_fallback` only runs after a complete, unredacted UIA `"not_found"` with no `automation_id` or `root_selector`.
+- Distinguishes `"unique"`, `"ambiguous"`, `"not_found"`, `"incomplete"` (`redacted_protected`, `node_budget_exceeded`, `call_budget_exceeded`, `name_budget_exceeded`, `timeout_exceeded`, `short_read`, `malformed_*`, `tree_changed_during_scan`, `stale_target`), and `"unsupported"`.
+- Never calls `get_accValue` or any mutating MSAA method; never issues actionable UIA snapshot refs for MSAA hits (`ref_unsupported_reason: "msaa_child_id_not_actionable"`); documents cooperative COM deadline caveat (`deadline_caveat`).
+
+### 4. Native Benign Fixture Verification (`staging-opt`)
+- Hidden self-owned Win32 popup (`BUTTON`, `LISTBOX` with preselected `"Archive"`, duplicate `LISTBOX`, `ES_PASSWORD` `EDIT`):
+  - Selected row `"Archive"`: recovered `Unique` (`ListItem`, `is_selected: true`, `msaa_child_id: 1`).
+  - Absent row: `NotFound` (0 false positives); duplicate rows: `Ambiguous(2)`.
+  - `ES_PASSWORD` control: fail-closed `Incomplete("redacted_protected")` with `redacted_password_nodes: 1`, `name_bytes_read: 0`.
+  - Node cap & wrong PID: rejected fail-closed (`node_budget_exceeded`, `stale_target`).
+- Native repeated latency (`bench_step54a_native_msaa_latency`, N=31, `staging-opt`):
+  - Hidden `LISTBOX` selected row: **`p50 = 0.833 ms`**, **`p95 = 1.234 ms`**.
+  - Hidden `BUTTON`: **`p50 = 0.167 ms`**, **`p95 = 0.190 ms`**.

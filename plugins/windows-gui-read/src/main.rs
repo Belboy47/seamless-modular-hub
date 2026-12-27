@@ -12,6 +12,7 @@
 mod codec;
 mod gpu_capture;
 mod mock;
+mod msaa;
 mod ocr;
 mod step50c;
 mod uia;

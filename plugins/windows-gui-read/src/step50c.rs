@@ -310,6 +310,190 @@ pub(crate) fn handle_find_element(
             ms
         }
     };
+    let legacy_mode = match args.get("legacy_mode") {
+        None | Some(Value::Null) => crate::msaa::LegacyMode::Off,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or("legacy_mode must be a string ('off', 'msaa_fallback', or 'msaa_only')")?;
+            crate::msaa::LegacyMode::parse(raw)?
+        }
+    };
+    let control_hwnd = match args.get("control_hwnd") {
+        None | Some(Value::Null) => hwnd,
+        Some(v) => v
+            .as_u64()
+            .filter(|&h| h > 0)
+            .ok_or("control_hwnd must be a positive integer")?,
+    };
+    let legacy_max_nodes = match args.get("legacy_max_nodes") {
+        None | Some(Value::Null) => crate::msaa::DEFAULT_MSAA_MAX_NODES,
+        Some(v) => {
+            let n = v.as_u64().ok_or("legacy_max_nodes must be integer")? as usize;
+            if n == 0 || n > crate::msaa::HARD_MSAA_MAX_NODES {
+                return Err(format!(
+                    "legacy_max_nodes must be within 1..={}",
+                    crate::msaa::HARD_MSAA_MAX_NODES
+                ));
+            }
+            n
+        }
+    };
+    let include_offscreen = match args.get("include_offscreen") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or("include_offscreen must be boolean")?,
+    };
+
+    let format_msaa_response = |msaa_res: crate::msaa::MsaaQueryResult,
+                                window_meta: Option<&WindowInfo>,
+                                uia_initial_status: Option<&str>|
+     -> Value {
+        let (status, found, match_count, element_val, candidates_val, reason_key, reason_val) =
+            match msaa_res.outcome {
+                crate::msaa::MsaaOutcome::Unique(node) => (
+                    "unique",
+                    true,
+                    1usize,
+                    Some(json!(node)),
+                    None,
+                    None,
+                    None,
+                ),
+                crate::msaa::MsaaOutcome::Ambiguous(nodes) => {
+                    let count = nodes.len();
+                    let preview: Vec<Value> =
+                        nodes.into_iter().take(max_candidates).map(|n| json!(n)).collect();
+                    ("ambiguous", false, count, None, Some(preview), None, None)
+                }
+                crate::msaa::MsaaOutcome::NotFound => {
+                    ("not_found", false, 0usize, None, None, None, None)
+                }
+                crate::msaa::MsaaOutcome::Unsupported { reason } => (
+                    "unsupported",
+                    false,
+                    0usize,
+                    None,
+                    None,
+                    Some("unsupported_reason"),
+                    Some(reason),
+                ),
+                crate::msaa::MsaaOutcome::Incomplete {
+                    reason,
+                    partial_matches,
+                } => {
+                    let count = partial_matches.len();
+                    let preview: Vec<Value> = partial_matches
+                        .into_iter()
+                        .take(max_candidates)
+                        .map(|n| json!(n))
+                        .collect();
+                    (
+                        "incomplete",
+                        false,
+                        count,
+                        None,
+                        if preview.is_empty() {
+                            None
+                        } else {
+                            Some(preview)
+                        },
+                        Some("incomplete_reason"),
+                        Some(reason),
+                    )
+                }
+            };
+        let is_complete = matches!(status, "unique" | "ambiguous" | "not_found");
+        let mut out = json!({
+            "backend": backend.backend_kind(),
+            "provider_used": "msaa",
+            "legacy_mode": legacy_mode.as_str(),
+            "legacy_fallback_attempted": true,
+            "coordinate_space": "physical_pixels",
+            "status": status,
+            "found": found,
+            "match_count": match_count,
+            "complete": is_complete,
+            "truncated": !is_complete && status == "incomplete",
+            "timed_out": reason_val.as_deref() == Some("timeout_exceeded"),
+            "redacted_password_nodes": msaa_res.usage.redacted_password_nodes,
+            "elapsed_ms": msaa_res.usage.elapsed_ms,
+            "legacy_usage": msaa_res.usage,
+            "deadline_caveat": crate::msaa::MSAA_DEADLINE_CAVEAT,
+        });
+        if let Some(obj) = out.as_object_mut() {
+            if let Some(w) = window_meta {
+                obj.insert("window".into(), json!(w));
+            } else {
+                obj.insert(
+                    "window".into(),
+                    json!({ "hwnd": hwnd, "control_hwnd": control_hwnd, "pid": expected_pid }),
+                );
+            }
+            if let Some(el) = element_val {
+                obj.insert("element".into(), el);
+                if include_ref {
+                    obj.insert(
+                        "ref_unsupported_reason".into(),
+                        json!("msaa_child_id_not_actionable"),
+                    );
+                }
+            }
+            if let Some(cands) = candidates_val {
+                obj.insert("candidates".into(), json!(cands));
+            }
+            if let (Some(k), Some(v)) = (reason_key, reason_val) {
+                obj.insert(k.into(), json!(v));
+            }
+            if let Some(prev) = uia_initial_status {
+                obj.insert("uia_initial_status".into(), json!(prev));
+            }
+        }
+        out
+    };
+
+    let msaa_limits = crate::msaa::MsaaLimits {
+        max_nodes: legacy_max_nodes,
+        timeout_ms: timeout_ms.min(crate::msaa::HARD_MSAA_TIMEOUT_MS),
+        ..crate::msaa::MsaaLimits::default()
+    };
+    let msaa_selector = crate::msaa::MsaaSelector {
+        role: selector.role.clone(),
+        name: selector.name.clone(),
+        name_contains: selector.name_contains.clone(),
+        expected_bounds_px: selector.expected_bounds_px.clone(),
+        include_offscreen,
+    };
+
+    if legacy_mode == crate::msaa::LegacyMode::MsaaOnly {
+        if selector.automation_id.is_some() || root_selector.is_some() {
+            return Ok(format_msaa_response(
+                crate::msaa::MsaaQueryResult {
+                    outcome: crate::msaa::MsaaOutcome::Unsupported {
+                        reason: "msaa_does_not_support_automation_id_or_root_scope".into(),
+                    },
+                    usage: crate::msaa::MsaaUsage {
+                        target_hwnd: control_hwnd,
+                        target_pid: expected_pid,
+                        inspected_nodes: 0,
+                        metered_calls: 0,
+                        name_bytes_read: 0,
+                        redacted_password_nodes: 0,
+                        elapsed_ms: 0,
+                    },
+                },
+                None,
+                None,
+            ));
+        }
+        let msaa_res = crate::msaa::query_msaa_control(
+            hwnd,
+            control_hwnd,
+            expected_pid,
+            &msaa_selector,
+            &msaa_limits,
+        );
+        return Ok(format_msaa_response(msaa_res, None, None));
+    }
 
     let prefilter_name = selector
         .name_contains
@@ -321,7 +505,7 @@ pub(crate) fn handle_find_element(
         max_text_chars: uia::DEFAULT_MAX_TEXT_CHARS,
         max_total_chars: uia::HARD_MAX_TOTAL_CHARS,
         timeout_ms,
-        include_offscreen: false,
+        include_offscreen,
         include_control_states,
         include_refs: true,
         interactive_only: false,
@@ -339,6 +523,34 @@ pub(crate) fn handle_find_element(
         .filter(|n| node_matches_find_selector(n, &selector))
         .collect();
     let incomplete = inspection.stats.truncated || inspection.stats.timed_out;
+
+    let mut legacy_skipped_reason: Option<&'static str> = None;
+    if legacy_mode == crate::msaa::LegacyMode::MsaaFallback {
+        if matches.is_empty() && !incomplete && inspection.stats.redacted_password_nodes == 0 {
+            if selector.automation_id.is_some() || root_selector.is_some() {
+                legacy_skipped_reason = Some("msaa_does_not_support_automation_id_or_root_scope");
+            } else if backend.backend_kind() == "mock_synthetic" {
+                legacy_skipped_reason = Some("mock_backend_no_native_msaa");
+            } else {
+                let msaa_res = crate::msaa::query_msaa_control(
+                    hwnd,
+                    control_hwnd,
+                    expected_pid,
+                    &msaa_selector,
+                    &msaa_limits,
+                );
+                return Ok(format_msaa_response(
+                    msaa_res,
+                    Some(&inspection.window),
+                    Some("not_found"),
+                ));
+            }
+        } else if incomplete {
+            legacy_skipped_reason = Some("uia_incomplete_fail_closed");
+        } else if inspection.stats.redacted_password_nodes > 0 {
+            legacy_skipped_reason = Some("uia_redacted_password_fail_closed");
+        }
+    }
 
     let (status, found, element_val, candidates_val, snapshot_meta) =
         if matches.len() == 1 && !incomplete {
@@ -382,7 +594,7 @@ pub(crate) fn handle_find_element(
                     value_sha256,
                 };
                 let query_sig = SnapshotQuerySignature {
-                    include_offscreen: false,
+                    include_offscreen,
                     include_control_states,
                     interactive_only: false,
                     roles: opts.roles.clone(),
@@ -466,6 +678,14 @@ pub(crate) fn handle_find_element(
         "elapsed_ms": inspection.stats.elapsed_ms,
     });
     if let Some(obj) = out.as_object_mut() {
+        if legacy_mode != crate::msaa::LegacyMode::Off {
+            obj.insert("provider_used".into(), json!("uia"));
+            obj.insert("legacy_mode".into(), json!(legacy_mode.as_str()));
+            obj.insert("legacy_fallback_attempted".into(), json!(false));
+            if let Some(reason) = legacy_skipped_reason {
+                obj.insert("legacy_fallback_skipped_reason".into(), json!(reason));
+            }
+        }
         if let Some(el) = element_val {
             obj.insert("element".into(), el);
         }
@@ -2154,5 +2374,96 @@ mod tests {
         assert_eq!(res2["attempts"], 1);
         assert_eq!(res2["skipped_due_to_insufficient_budget"], true);
         assert!(res2["overshoot_ms"].as_u64().unwrap() >= 30);
+    }
+
+    #[test]
+    fn step54a_find_element_legacy_mode_contract_and_fail_closed() {
+        let backend = ScriptedStep50cBackend::new();
+
+        // 1. Default omits legacy_mode -> UIA-only behavior unchanged
+        let default_res = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(default_res["status"], "unique");
+        assert!(default_res.get("legacy_mode").is_none());
+
+        // 2. Invalid legacy_mode rejected
+        assert!(handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" },
+                "legacy_mode": "unknown_mode"
+            }),
+            None,
+        )
+        .is_err());
+
+        // 3. msaa_only with automation_id -> explicit unsupported
+        let unsup = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "automation_id": "btn_submit" },
+                "legacy_mode": "msaa_only"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(unsup["status"], "unsupported");
+        assert_eq!(unsup["found"], false);
+        assert_eq!(unsup["provider_used"], "msaa");
+        assert_eq!(
+            unsup["unsupported_reason"],
+            "msaa_does_not_support_automation_id_or_root_scope"
+        );
+
+        // 4. msaa_fallback on UIA unique hit -> stays on UIA, does not call MSAA
+        let uia_hit = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" },
+                "legacy_mode": "msaa_fallback"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(uia_hit["status"], "unique");
+        assert_eq!(uia_hit["provider_used"], "uia");
+        assert_eq!(uia_hit["legacy_fallback_attempted"], false);
+
+        // 5. msaa_fallback on truncated UIA -> fails closed without switching providers
+        *backend.truncated.lock().unwrap() = true;
+        let trunc = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Missing" },
+                "legacy_mode": "msaa_fallback"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(trunc["status"], "incomplete");
+        assert_eq!(trunc["provider_used"], "uia");
+        assert_eq!(trunc["legacy_fallback_attempted"], false);
+        assert_eq!(trunc["legacy_fallback_skipped_reason"], "uia_incomplete_fail_closed");
     }
 }

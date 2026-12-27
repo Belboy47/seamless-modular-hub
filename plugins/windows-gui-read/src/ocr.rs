@@ -2089,31 +2089,98 @@ mod tests {
         assert_eq!(wb["height"], 10);
     }
 
+    /// Manual STEP-53A/54A native Rust `fast_image_resize` + `WinRtOcrBackend` corpus benchmark.
+    ///
+    /// Usage (PowerShell):
+    /// ```powershell
+    /// $env:SMH_OCR_BENCH_CORPUS_DIR = "<path-to-synthetic-ocr-corpus>"
+    /// cargo test -p smh-plugin-windows-gui-read --profile staging-opt --locked --offline bench_step53a_ocr_preprocessing_corpus -- --ignored --nocapture
+    /// ```
     #[test]
-    #[ignore = "Manual STEP-53A native Rust fast_image_resize + WinRtOcrBackend corpus benchmark"]
+    #[ignore = "Manual OCR preprocessing benchmark; requires SMH_OCR_BENCH_CORPUS_DIR=<corpus_dir> containing manifest.json"]
     fn bench_step53a_ocr_preprocessing_corpus() {
-        let corpus_dir = std::path::Path::new(
-            r"C:\Users\Tina\.gemini\antigravity\brain\0ee590eb-7e15-481d-87bb-62eb5e0e2425\scratch\smh-ocr-bench\corpus",
-        );
-        let manifest_raw = std::fs::read_to_string(corpus_dir.join("manifest.json")).unwrap();
+        let corpus_dir_str = std::env::var("SMH_OCR_BENCH_CORPUS_DIR").unwrap_or_else(|_| {
+            panic!(
+                "SMH_OCR_BENCH_CORPUS_DIR is not set. Run with:\n  $env:SMH_OCR_BENCH_CORPUS_DIR='<path-to-corpus>'; cargo test -p smh-plugin-windows-gui-read --profile staging-opt --locked --offline bench_step53a_ocr_preprocessing_corpus -- --ignored --nocapture"
+            )
+        });
+        let corpus_dir = std::path::PathBuf::from(&corpus_dir_str);
+        let manifest_path = corpus_dir.join("manifest.json");
+        let manifest_raw = std::fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read manifest at {}: {e}",
+                manifest_path.display()
+            )
+        });
         let manifest: Vec<Value> = serde_json::from_str(&manifest_raw).unwrap();
+        assert!(!manifest.is_empty(), "OCR benchmark manifest is empty");
         let ocr = WinRtOcrBackend;
 
         let configs: Vec<(&str, OcrPreprocessConfig, crate::codec::ResizeFilter)> = vec![
-            ("raw", OcrPreprocessConfig::default(), crate::codec::ResizeFilter::Bilinear),
-            ("pad16_only", OcrPreprocessConfig { scale: 1.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::Bilinear),
-            ("scale2x_only_catmull", OcrPreprocessConfig { scale: 2.0, padding_px: 0, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
-            ("scale1.5_pad16_catmull", OcrPreprocessConfig { scale: 1.5, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
-            ("scale2x_pad16_bilinear", OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::Bilinear),
-            ("scale2x_pad16_catmull", OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
+            (
+                "raw",
+                OcrPreprocessConfig::default(),
+                crate::codec::ResizeFilter::Bilinear,
+            ),
+            (
+                "pad16_only",
+                OcrPreprocessConfig {
+                    scale: 1.0,
+                    padding_px: 16,
+                    border: OcrBorderMode::Corner,
+                },
+                crate::codec::ResizeFilter::Bilinear,
+            ),
+            (
+                "scale2x_only_catmull",
+                OcrPreprocessConfig {
+                    scale: 2.0,
+                    padding_px: 0,
+                    border: OcrBorderMode::Corner,
+                },
+                crate::codec::ResizeFilter::CatmullRom,
+            ),
+            (
+                "scale1.5_pad16_catmull",
+                OcrPreprocessConfig {
+                    scale: 1.5,
+                    padding_px: 16,
+                    border: OcrBorderMode::Corner,
+                },
+                crate::codec::ResizeFilter::CatmullRom,
+            ),
+            (
+                "scale2x_pad16_bilinear",
+                OcrPreprocessConfig {
+                    scale: 2.0,
+                    padding_px: 16,
+                    border: OcrBorderMode::Corner,
+                },
+                crate::codec::ResizeFilter::Bilinear,
+            ),
+            (
+                "scale2x_pad16_catmull",
+                OcrPreprocessConfig {
+                    scale: 2.0,
+                    padding_px: 16,
+                    border: OcrBorderMode::Corner,
+                },
+                crate::codec::ResizeFilter::CatmullRom,
+            ),
         ];
 
         fn lev(a: &str, b: &str) -> usize {
             let av: Vec<char> = a.chars().collect();
             let bv: Vec<char> = b.chars().collect();
-            if av == bv { return 0; }
-            if av.is_empty() { return bv.len(); }
-            if bv.is_empty() { return av.len(); }
+            if av == bv {
+                return 0;
+            }
+            if av.is_empty() {
+                return bv.len();
+            }
+            if bv.is_empty() {
+                return av.len();
+            }
             let mut prev: Vec<usize> = (0..=bv.len()).collect();
             for (i, ca) in av.iter().enumerate() {
                 let mut curr = vec![i + 1];
@@ -2132,28 +2199,46 @@ mod tests {
             s[idx.min(s.len() - 1)]
         }
 
-        let first_png = std::fs::read(corpus_dir.join(manifest[0]["file"].as_str().unwrap())).unwrap();
+        let first_png =
+            std::fs::read(corpus_dir.join(manifest[0]["file"].as_str().unwrap())).unwrap();
         let t_cold = Instant::now();
         let img0 = decode_png_bounded(&first_png).unwrap();
         let (img0_p, _) = apply_ocr_preprocess(
             img0,
-            OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner },
+            OcrPreprocessConfig {
+                scale: 2.0,
+                padding_px: 16,
+                border: OcrBorderMode::Corner,
+            },
             crate::codec::ResizeFilter::CatmullRom,
             4096,
-        ).unwrap();
+        )
+        .unwrap();
         let _ = ocr.recognize_rgb(&img0_p, Some("en-US"), 5000).unwrap();
-        println!("RUST_COLD_FIRST_CALL_2X_PAD16_MS={:.2}", t_cold.elapsed().as_secs_f64() * 1000.0);
+        println!(
+            "RUST_COLD_FIRST_CALL_2X_PAD16_MS={:.2}",
+            t_cold.elapsed().as_secs_f64() * 1000.0
+        );
 
         for (name, cfg, filt) in configs {
-            let (mut exact_all, mut exact_sup, mut exact_en_tiny, mut exact_en_dense, mut exact_edge_sup, mut exact_ja_raw, mut exact_ja_norm) = (0, 0, 0, 0, 0, 0, 0);
-            let (mut edits_sup, mut chars_sup, mut edits_ja_norm, mut chars_ja_norm) = (0, 0, 0, 0);
+            let (mut exact_raw_all, mut exact_raw_sup, mut exact_trim_all, mut exact_trim_sup) =
+                (0usize, 0usize, 0usize, 0usize);
+            let (mut exact_en_tiny, mut exact_en_dense, mut exact_edge_sup) =
+                (0usize, 0usize, 0usize);
+            let (mut exact_ja_raw, mut exact_ja_norm, mut total_sup, mut total_unsup) =
+                (0usize, 0usize, 0usize, 0usize);
+            let (mut edits_raw_sup, mut chars_raw_sup, mut edits_trim_sup, mut chars_trim_sup) =
+                (0usize, 0usize, 0usize, 0usize);
+            let (mut edits_ja_norm, mut chars_ja_norm) = (0usize, 0usize);
             let (mut prep_ms_v, mut ocr_ms_v, mut tot_ms_v) = (Vec::new(), Vec::new(), Vec::new());
 
             for item in &manifest {
-                let png_bytes = std::fs::read(corpus_dir.join(item["file"].as_str().unwrap())).unwrap();
+                let png_bytes =
+                    std::fs::read(corpus_dir.join(item["file"].as_str().unwrap())).unwrap();
                 let lang = item["lang"].as_str().unwrap();
                 let bucket = item["bucket"].as_str().unwrap();
-                let truth = item["truth"].as_str().unwrap().trim();
+                let truth_raw = item["truth"].as_str().unwrap();
+                let truth_trim = truth_raw.trim();
                 let req_lang = if lang == "ja" { "ja" } else { "en-US" };
 
                 let t_tot = Instant::now();
@@ -2170,32 +2255,64 @@ mod tests {
                 ocr_ms_v.push(o_ms);
                 tot_ms_v.push(tot_ms);
 
-                let pred: String = res.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-                let pred_t = pred.trim();
+                let pred_raw: String = res
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let pred_trim = pred_raw.trim();
                 let is_sup = !lang.starts_with("fa") && bucket != "mixed_en_fa";
-                if pred_t == truth {
-                    exact_all += 1;
-                    if is_sup { exact_sup += 1; }
-                    if bucket == "en_tiny_ui" { exact_en_tiny += 1; }
-                    if bucket == "en_dense_mono" { exact_en_dense += 1; }
-                    if bucket == "edge_contrast" && !lang.starts_with("fa") { exact_edge_sup += 1; }
-                    if bucket == "ja_ui" { exact_ja_raw += 1; }
+                if is_sup {
+                    total_sup += 1;
+                } else {
+                    total_unsup += 1;
+                }
+                if pred_raw == truth_raw {
+                    exact_raw_all += 1;
+                    if is_sup {
+                        exact_raw_sup += 1;
+                    }
+                    if bucket == "ja_ui" {
+                        exact_ja_raw += 1;
+                    }
+                }
+                if pred_trim == truth_trim {
+                    exact_trim_all += 1;
+                    if is_sup {
+                        exact_trim_sup += 1;
+                    }
+                    if bucket == "en_tiny_ui" {
+                        exact_en_tiny += 1;
+                    }
+                    if bucket == "en_dense_mono" {
+                        exact_en_dense += 1;
+                    }
+                    if bucket == "edge_contrast" && !lang.starts_with("fa") {
+                        exact_edge_sup += 1;
+                    }
                 }
                 if is_sup {
-                    edits_sup += lev(truth, pred_t);
-                    chars_sup += truth.chars().count().max(1);
+                    edits_raw_sup += lev(truth_raw, &pred_raw);
+                    chars_raw_sup += truth_raw.chars().count().max(1);
+                    edits_trim_sup += lev(truth_trim, pred_trim);
+                    chars_trim_sup += truth_trim.chars().count().max(1);
                 }
                 if bucket == "ja_ui" {
-                    let tn: String = truth.chars().filter(|c| !c.is_whitespace()).collect();
-                    let pn: String = pred_t.chars().filter(|c| !c.is_whitespace()).collect();
-                    if tn == pn { exact_ja_norm += 1; }
+                    let tn: String = truth_trim.chars().filter(|c| !c.is_whitespace()).collect();
+                    let pn: String = pred_trim.chars().filter(|c| !c.is_whitespace()).collect();
+                    if tn == pn {
+                        exact_ja_norm += 1;
+                    }
                     edits_ja_norm += lev(&tn, &pn);
                     chars_ja_norm += tn.chars().count().max(1);
                 }
             }
             println!(
-                "MODE={name} all={exact_all}/60 sup={exact_sup}/39(cer={:.4}) en_tiny={exact_en_tiny}/10 en_dense={exact_en_dense}/10 edge_sup={exact_edge_sup}/9 ja_raw={exact_ja_raw}/10 ja_norm={exact_ja_norm}/10(cer={:.4}) prep_p50={:.2}ms ocr_p50={:.2}ms tot_p50={:.2}ms tot_p95={:.2}ms",
-                edits_sup as f64 / chars_sup.max(1) as f64,
+                "MODE={name} total={} sup={total_sup} unsup={total_unsup} exact_raw_all={exact_raw_all} exact_raw_sup={exact_raw_sup}/{total_sup}(cer={:.4}) exact_trim_all={exact_trim_all} exact_trim_sup={exact_trim_sup}/{total_sup}(cer={:.4}) en_tiny_trim={exact_en_tiny}/10 en_dense_trim={exact_en_dense}/10 edge_sup_trim={exact_edge_sup}/9 ja_raw={exact_ja_raw}/10 ja_norm={exact_ja_norm}/10(cer={:.4}) prep_p50={:.2}ms ocr_p50={:.2}ms tot_p50={:.2}ms tot_p95={:.2}ms",
+                manifest.len(),
+                edits_raw_sup as f64 / chars_raw_sup.max(1) as f64,
+                edits_trim_sup as f64 / chars_trim_sup.max(1) as f64,
                 edits_ja_norm as f64 / chars_ja_norm.max(1) as f64,
                 pct(&prep_ms_v, 50.0),
                 pct(&ocr_ms_v, 50.0),
