@@ -26,6 +26,8 @@ use win32::GuiBackend;
 const DEFAULT_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Hard ceiling matching SMH's `MAX_ARTIFACT_BYTES` (8 MiB).
 const HARD_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+/// Raw byte chunk size of SMH's `read_plugin_artifact` (32 KiB).
+const ARTIFACT_CHUNK_RAW_BYTES: usize = 32 * 1024;
 
 fn handle_op(
     backend: &dyn GuiBackend,
@@ -188,6 +190,19 @@ fn handle_capture(
         },
     };
 
+    let jpeg_subsampling = match args.get("jpeg_subsampling") {
+        None | Some(Value::Null) => codec::JpegSubsampling::Sub420,
+        Some(v) => {
+            if ext == "png" {
+                return Err("jpeg_subsampling is only supported when format is 'jpeg'".into());
+            }
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "jpeg_subsampling must be '420' or '444'".to_string())?;
+            codec::JpegSubsampling::parse(raw)?
+        }
+    };
+
     let max_width = match args.get("max_width") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
@@ -216,6 +231,8 @@ fn handle_capture(
         },
     };
 
+    let t_total = std::time::Instant::now();
+    let t_capture = std::time::Instant::now();
     let frame = match target_type {
         "display" => {
             let Some(display_id) = args
@@ -241,8 +258,10 @@ fn handle_capture(
         }
     };
 
-        let source_width_px = frame.image.width;
+    let capture_ms = t_capture.elapsed().as_millis() as u64;
+    let source_width_px = frame.image.width;
     let source_height_px = frame.image.height;
+    let t_crop = std::time::Instant::now();
     let (cropped_img, origin_x, origin_y) = if let Some(ref crop) = crop_rect_px {
         let (rx, ry, cw, ch) = translate_crop_rect_to_target(
             crop,
@@ -255,16 +274,22 @@ fn handle_capture(
     } else {
         (frame.image, frame.target_bounds_px.x, frame.target_bounds_px.y)
     };
+    let crop_ms = t_crop.elapsed().as_millis() as u64;
     let pre_scale_width_px = cropped_img.width;
     let pre_scale_height_px = cropped_img.height;
+    let t_downscale = std::time::Instant::now();
     let scaled = cropped_img.downscale_if_needed(max_width, max_height);
+    let downscale_ms = t_downscale.elapsed().as_millis() as u64;
     let scale_x = pre_scale_width_px as f64 / scaled.width as f64;
     let scale_y = pre_scale_height_px as f64 / scaled.height as f64;
+    let t_encode = std::time::Instant::now();
     let encoded = if ext == "png" {
         codec::encode_png(&scaled)?
     } else {
-        codec::encode_jpeg(&scaled, quality)?
+        codec::encode_jpeg_with_subsampling(&scaled, quality, jpeg_subsampling)?
     };
+    let encode_ms = t_encode.elapsed().as_millis() as u64;
+    let estimated_artifact_chunks = encoded.len().div_ceil(ARTIFACT_CHUNK_RAW_BYTES).max(1);
 
     if encoded.len() > max_bytes {
         return Err(format!(
@@ -301,7 +326,17 @@ fn handle_capture(
         "dpi_y": frame.dpi_y,
         "scale_factor": frame.scale_factor,
         "format": if ext == "png" { "png" } else { "jpeg" },
+        "jpeg_subsampling": if ext == "png" { Value::Null } else { json!(jpeg_subsampling.as_str()) },
         "encoded_bytes": encoded.len(),
+        "artifact_chunk_bytes": ARTIFACT_CHUNK_RAW_BYTES,
+        "estimated_artifact_chunks": estimated_artifact_chunks,
+        "timings_ms": {
+            "capture_ms": capture_ms,
+            "crop_ms": crop_ms,
+            "downscale_ms": downscale_ms,
+            "encode_ms": encode_ms,
+            "total_ms": t_total.elapsed().as_millis() as u64
+        },
         "smh_artifact_stage": {
             "file": filename,
             "mime_type": mime_type
@@ -1403,5 +1438,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("pid mismatch"));
+    }
+
+    #[test]
+    fn capture_screen_supports_jpeg_420_444_timings_and_chunk_metadata() {
+        let backend = mock::MockGuiBackend;
+        let stage = temp_stage_dir("jpeg_subsampling");
+
+        let j420 = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({ "target_type": "window", "hwnd": 1001, "format": "jpeg", "quality": 80 }),
+            Some(&stage),
+        )
+        .unwrap();
+        assert_eq!(j420["jpeg_subsampling"], "420");
+        assert_eq!(j420["artifact_chunk_bytes"], ARTIFACT_CHUNK_RAW_BYTES);
+        assert!(j420["estimated_artifact_chunks"].as_u64().unwrap() >= 1);
+        assert!(j420["timings_ms"]["total_ms"].is_u64());
+        assert!(j420["timings_ms"]["encode_ms"].is_u64());
+
+        let j444 = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1001,
+                "format": "jpeg",
+                "quality": 80,
+                "jpeg_subsampling": "444"
+            }),
+            Some(&stage),
+        )
+        .unwrap();
+        assert_eq!(j444["jpeg_subsampling"], "444");
+        assert!(j444["encoded_bytes"].as_u64().unwrap() > 0);
+
+        let png_err = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "window",
+                "hwnd": 1001,
+                "format": "png",
+                "jpeg_subsampling": "444"
+            }),
+            Some(&stage),
+        )
+        .unwrap_err();
+        assert!(png_err.contains("only supported when format is 'jpeg'"));
     }
 }

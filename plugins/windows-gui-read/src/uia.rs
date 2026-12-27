@@ -821,6 +821,32 @@ pub struct ControlValueComparison {
     pub actual_sha256: Option<String>,
 }
 
+/// Strict, bounded UTF-16 decode result for `verify_control_value`.
+/// Never uses lossy replacement (`U+FFFD`) and caps allocation before decoding when
+/// `units.len() > max_utf8_bytes` (since every UTF-16 code unit encodes to >= 1 UTF-8 byte).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedUtf16Decode {
+    Valid(String),
+    Truncated { utf16_units: usize },
+    InvalidUtf16 { utf16_units: usize },
+}
+
+pub fn decode_utf16_bounded(units: &[u16], max_utf8_bytes: usize) -> BoundedUtf16Decode {
+    if units.len() > max_utf8_bytes {
+        return BoundedUtf16Decode::Truncated { utf16_units: units.len() };
+    }
+    match String::from_utf16(units) {
+        Ok(text) => {
+            if text.len() > max_utf8_bytes {
+                BoundedUtf16Decode::Truncated { utf16_units: units.len() }
+            } else {
+                BoundedUtf16Decode::Valid(text)
+            }
+        }
+        Err(_) => BoundedUtf16Decode::InvalidUtf16 { utf16_units: units.len() },
+    }
+}
+
 /// Pure comparison helper for `verify_control_value`.
 /// Guarantees that a truncated value (`source_truncated || actual.len() > MAX_VERIFY_VALUE_UTF8_BYTES`)
 /// NEVER reports `exact_match = true` or `normalized_lf_match = Some(true)`.
@@ -987,6 +1013,26 @@ pub fn verify_control_value_uia(
             let out = String::from_utf16_lossy(slice);
             SysFreeString(bstr);
             (out, len)
+        }
+    }
+    fn bstr_to_bounded_utf16_and_free(
+        bstr: BSTR,
+        max_utf8_bytes: usize,
+        text_range_cap: Option<usize>,
+    ) -> BoundedUtf16Decode {
+        if bstr.is_null() {
+            return BoundedUtf16Decode::Valid(String::new());
+        }
+        unsafe {
+            let len = SysStringLen(bstr) as usize;
+            if len > max_utf8_bytes || text_range_cap.is_some_and(|cap| len >= cap) {
+                SysFreeString(bstr);
+                return BoundedUtf16Decode::Truncated { utf16_units: len };
+            }
+            let slice = std::slice::from_raw_parts(bstr, len);
+            let decoded = decode_utf16_bounded(slice, max_utf8_bytes);
+            SysFreeString(bstr);
+            decoded
         }
     }
     fn fmt_hr(hr: HRESULT) -> String { format!("0x{:08x}", hr as u32) }
@@ -1274,7 +1320,7 @@ pub fn verify_control_value_uia(
     };
     pattern_status.value_pattern_hr = Some(fmt_hr(hr_vpat));
 
-    let value_pat_result: Option<String> = if hr_vpat >= 0 {
+    let value_pat_result: Option<BoundedUtf16Decode> = if hr_vpat >= 0 {
         if let Some(pat) = ComPtr::new(val_pat_raw) {
             let mut val_bstr: BSTR = ptr::null_mut();
             let hr_vget = unsafe {
@@ -1283,16 +1329,19 @@ pub fn verify_control_value_uia(
                 f(pat.as_ptr(), &mut val_bstr)
             };
             pattern_status.value_get_hr = Some(fmt_hr(hr_vget));
-            if hr_vget >= 0 { Some(bstr_to_string_len_and_free(val_bstr).0) } else { None }
+            if hr_vget >= 0 {
+                Some(bstr_to_bounded_utf16_and_free(val_bstr, MAX_VERIFY_VALUE_UTF8_BYTES, None))
+            } else { None }
         } else { None }
     } else { None };
 
     // 2. Fallback read: IUIAutomationTextPattern::get_DocumentRange (vtbl[7]) ->
     //    IUIAutomationTextRange::GetText(MAX_TEXT_RANGE_GET_TEXT_UNITS) (vtbl[12]).
-    let mut text_pat_result: Option<(String, bool)> = None;
-    let need_text_fallback = match value_pat_result.as_deref() {
+    let mut text_pat_result: Option<BoundedUtf16Decode> = None;
+    let need_text_fallback = match value_pat_result.as_ref() {
         None => true,
-        Some(s) => s.is_empty(),
+        Some(BoundedUtf16Decode::Valid(s)) => s.is_empty(),
+        Some(BoundedUtf16Decode::Truncated { .. } | BoundedUtf16Decode::InvalidUtf16 { .. }) => false,
     };
     if need_text_fallback {
         let mut txt_pat_raw: *mut c_void = ptr::null_mut();
@@ -1321,9 +1370,11 @@ pub fn verify_control_value_uia(
                         };
                         pattern_status.text_range_get_hr = Some(fmt_hr(hr_gt));
                         if hr_gt >= 0 {
-                            let (text, utf16_len) = bstr_to_string_len_and_free(text_bstr);
-                            let src_truncated = utf16_len >= MAX_TEXT_RANGE_GET_TEXT_UNITS as usize;
-                            text_pat_result = Some((text, src_truncated));
+                            text_pat_result = Some(bstr_to_bounded_utf16_and_free(
+                                text_bstr,
+                                MAX_VERIFY_VALUE_UTF8_BYTES,
+                                Some(MAX_TEXT_RANGE_GET_TEXT_UNITS as usize),
+                            ));
                         }
                     }
                 }
@@ -1332,19 +1383,19 @@ pub fn verify_control_value_uia(
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let selected: Option<(&'static str, String, bool)> = match (value_pat_result, text_pat_result) {
-        (Some(v), Some((t, t_trunc))) if v.is_empty() && (!t.is_empty() || t_trunc) => {
-            Some(("text_pattern", t, t_trunc))
+    let selected: Option<(&'static str, BoundedUtf16Decode)> = match (value_pat_result, text_pat_result) {
+        (Some(BoundedUtf16Decode::Valid(v)), Some(t)) if v.is_empty() && !matches!(&t, BoundedUtf16Decode::Valid(ts) if ts.is_empty()) => {
+            Some(("text_pattern", t))
         }
-        (Some(v), _) => Some(("value_pattern", v, false)),
-        (None, Some((t, t_trunc))) => Some(("text_pattern", t, t_trunc)),
+        (Some(v), _) => Some(("value_pattern", v)),
+        (None, Some(t)) => Some(("text_pattern", t)),
         (None, None) => None,
     };
 
     match selected {
-        Some((source, actual, src_truncated)) => {
+        Some((source, BoundedUtf16Decode::Valid(actual))) => {
             let cmp = evaluate_control_value_match(
-                &actual, src_truncated, req.expected_value.as_deref(), &req.expected_sha256,
+                &actual, false, req.expected_value.as_deref(), &req.expected_sha256,
             );
             Ok(ControlValueVerification {
                 window, element: matched.info, value_source: source.to_string(),
@@ -1352,6 +1403,34 @@ pub fn verify_control_value_uia(
                 truncated: cmp.truncated, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
                 actual_utf8_bytes: cmp.actual_utf8_bytes, expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: cmp.actual_sha256, expected_sha256: req.expected_sha256.clone(),
+                pattern_status, diagnostics: diag, elapsed_ms,
+            })
+        }
+        Some((source, BoundedUtf16Decode::Truncated { utf16_units })) => {
+            pattern_status.error = Some(format!(
+                "control value exceeded {} byte UTF-8 cap before allocation ({} UTF-16 units)",
+                MAX_VERIFY_VALUE_UTF8_BYTES, utf16_units
+            ));
+            Ok(ControlValueVerification {
+                window, element: matched.info, value_source: source.to_string(),
+                exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
+                truncated: true, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
+                actual_utf8_bytes: utf16_units, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
+                pattern_status, diagnostics: diag, elapsed_ms,
+            })
+        }
+        Some((source, BoundedUtf16Decode::InvalidUtf16 { utf16_units })) => {
+            pattern_status.error = Some(format!(
+                "control value contains invalid UTF-16 (unpaired surrogate; {} UTF-16 units); failing closed without lossy replacement",
+                utf16_units
+            ));
+            Ok(ControlValueVerification {
+                window, element: matched.info, value_source: source.to_string(),
+                exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
+                truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
+                actual_utf8_bytes: 0, expected_utf8_bytes: req.expected_utf8_bytes,
+                actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
             })
         }
@@ -1413,5 +1492,33 @@ mod tests {
         assert_eq!(stats.returned_nodes, 1);
         assert_eq!(nodes[0].role, "Button");
         assert_eq!(nodes[0].name, "Send");
+    }
+
+    #[test]
+    fn decode_utf16_bounded_rejects_unpaired_surrogates_and_caps_before_allocation() {
+        // Unpaired high surrogate must fail closed (never produce U+FFFD).
+        let bad = [0x0041u16, 0xD800u16, 0x0042u16];
+        assert_eq!(
+            decode_utf16_bounded(&bad, MAX_VERIFY_VALUE_UTF8_BYTES),
+            BoundedUtf16Decode::InvalidUtf16 { utf16_units: 3 }
+        );
+        // Valid surrogate pair (?? = U+1F680 = 0xD83D 0xDE80) decodes cleanly.
+        let rocket = [0xD83Du16, 0xDE80u16];
+        assert_eq!(
+            decode_utf16_bounded(&rocket, MAX_VERIFY_VALUE_UTF8_BYTES),
+            BoundedUtf16Decode::Valid("\u{1F680}".to_string())
+        );
+        // Pre-allocation cap: > 32 KiB UTF-16 units returns Truncated immediately.
+        let too_many_units = vec![0x0041u16; MAX_VERIFY_VALUE_UTF8_BYTES + 1];
+        assert_eq!(
+            decode_utf16_bounded(&too_many_units, MAX_VERIFY_VALUE_UTF8_BYTES),
+            BoundedUtf16Decode::Truncated { utf16_units: MAX_VERIFY_VALUE_UTF8_BYTES + 1 }
+        );
+        // Multi-byte UTF-8 overflow: 12,000 CJK chars (12,000 UTF-16 units -> 36,000 UTF-8 bytes > 32,768).
+        let cjk_overflow = vec![0x65E5u16; 12_000];
+        assert_eq!(
+            decode_utf16_bounded(&cjk_overflow, MAX_VERIFY_VALUE_UTF8_BYTES),
+            BoundedUtf16Decode::Truncated { utf16_units: 12_000 }
+        );
     }
 }

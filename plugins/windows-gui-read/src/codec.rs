@@ -123,8 +123,51 @@ pub fn encode_png(img: &RawRgbImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Encodes an RGB24 image as a baseline JFIF JPEG via `vstroebel/jpeg-encoder`.
+/// Explicit JPEG chroma subsampling mode (`420` for smallest size, `444` for chroma fidelity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JpegSubsampling {
+    Sub420,
+    Sub444,
+}
+
+impl JpegSubsampling {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "420" | "4:2:0" => Ok(Self::Sub420),
+            "444" | "4:4:4" => Ok(Self::Sub444),
+            other => Err(format!(
+                "unsupported jpeg_subsampling '{other}' (expected '420' or '444')"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sub420 => "420",
+            Self::Sub444 => "444",
+        }
+    }
+
+    fn to_sampling_factor(self) -> jpeg_encoder::SamplingFactor {
+        match self {
+            Self::Sub420 => jpeg_encoder::SamplingFactor::R_4_2_0,
+            Self::Sub444 => jpeg_encoder::SamplingFactor::R_4_4_4,
+        }
+    }
+}
+
+/// Encodes an RGB24 image as a baseline JFIF JPEG via `vstroebel/jpeg-encoder` (default 4:2:0).
+#[allow(dead_code)]
 pub fn encode_jpeg(img: &RawRgbImage, quality: u8) -> Result<Vec<u8>, String> {
+    encode_jpeg_with_subsampling(img, quality, JpegSubsampling::Sub420)
+}
+
+/// Encodes an RGB24 image as a baseline JFIF JPEG with explicit chroma subsampling (`420` or `444`).
+pub fn encode_jpeg_with_subsampling(
+    img: &RawRgbImage,
+    quality: u8,
+    subsampling: JpegSubsampling,
+) -> Result<Vec<u8>, String> {
     if img.width == 0 || img.height == 0 {
         return Err("image dimensions must be positive".to_string());
     }
@@ -141,7 +184,7 @@ pub fn encode_jpeg(img: &RawRgbImage, quality: u8) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    encoder.set_sampling_factor(subsampling.to_sampling_factor());
     encoder.set_optimized_huffman_tables(true);
     encoder
         .encode(&img.rgb, width, height, jpeg_encoder::ColorType::Rgb)
@@ -193,5 +236,32 @@ mod tests {
         let small = img.downscale_if_needed(Some(32), Some(32));
         assert_eq!(small.width, 32);
         assert_eq!(small.height, 24);
+    }
+
+    #[test]
+    fn encodes_jpeg_420_and_444_subsampling_modes() {
+        fn sof0_y_sampling_byte(jpeg: &[u8]) -> Option<u8> {
+            let mut i = 2;
+            while i + 4 < jpeg.len() {
+                if jpeg[i] != 0xFF { return None; }
+                let marker = jpeg[i + 1];
+                let seg_len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+                if marker == 0xC0 && i + 12 < jpeg.len() {
+                    // SOF0: len(2) + precision(1) + height(2) + width(2) + ncomp(1) + comp1_id(1) + comp1_sampling(1)
+                    return Some(jpeg[i + 11]);
+                }
+                i += 2 + seg_len;
+            }
+            None
+        }
+
+        let img = sample_rgb(64, 48);
+        let j420 = encode_jpeg_with_subsampling(&img, 80, JpegSubsampling::Sub420).unwrap();
+        let j444 = encode_jpeg_with_subsampling(&img, 80, JpegSubsampling::Sub444).unwrap();
+        assert_eq!(sof0_y_sampling_byte(&j420), Some(0x22)); // 2x2 luma = 4:2:0
+        assert_eq!(sof0_y_sampling_byte(&j444), Some(0x11)); // 1x1 luma = 4:4:4
+        assert_eq!(JpegSubsampling::parse("420").unwrap(), JpegSubsampling::Sub420);
+        assert_eq!(JpegSubsampling::parse("4:4:4").unwrap(), JpegSubsampling::Sub444);
+        assert!(JpegSubsampling::parse("422").is_err());
     }
 }
