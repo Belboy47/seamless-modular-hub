@@ -400,3 +400,58 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 - Live benign native read-only check on `ChatGPT` (`hwnd=264802`, `pid=25136`, `Edit "Ask ChatGPT"`): `inspect_control_state` returned all 6 pattern probes cleanly (`scroll_item.supported=true`, `pattern_hr=0x00000000`).
 - **Live activation note**: Existing `owner_bound` staging session was NOT restarted. `windows_gui_read` picks up the extended `inspect_control_state` immediately on per-RPC spawn; to expose the 4 new `windows_gui_input` ops live, Sina must re-run `scripts/start-stage-gui-input-session.ps1` (regenerating the staged manifest with the 4 new op names) and restart the staging client.
 - **Queued (unchanged)**: `find_element`/`capture_element`, bounded wait, OCR, WGC/DXGI; persistent worker remains deferred (~28 ms combined spawn+COM cost).
+
+---
+
+## STEP-50C: Precise Element Discovery, Element Capture & Bounded UI-State Waits (`dev/agent-comm-orchestration`)
+
+### 1. Research, Sources, Licenses & Own-vs-Reuse Judgment
+- **Microsoft UIA**:
+  - `IUIAutomationElement` (`FindFirst`, `FindAll`, `GetRuntimeId`, `CurrentBoundingRectangle`): `https://learn.microsoft.com/en-us/previous-versions/dd319271(v=vs.85)`
+- **WinAppCli (`microsoft/winappCli`, MIT)**:
+  - UI Automation CLI docs (`winapp ui search`, `wait-for`, `screenshot`, `--root`, `--type`, window-only default vs `--capture-screen` opt-in): `https://github.com/microsoft/winappCli/blob/main/docs/ui-automation.md` and `https://learn.microsoft.com/en-us/windows/apps/dev-tools/winapp-cli/ui-automation`
+- **Playwright MCP (`microsoft/playwright-mcp`, Apache-2.0)**:
+  - `browser_wait_for`, `browser_take_screenshot` (`element` + `ref`), fresh accessibility snapshots: `https://github.com/microsoft/playwright-mcp`
+- **agent-browser (`vercel-labs/agent-browser`, Apache-2.0)**:
+  - `@eN` refs, `find`, `wait`, `screenshot`, fail-closed on hidden/disabled/obscured elements: `https://github.com/vercel-labs/agent-browser`
+  - Timeout/hang lesson (per-stage watchdog bounds so hung native calls degrade cleanly instead of wedging): `https://github.com/vercel-labs/agent-browser/issues/1437`
+- **Qwen / `cua-driver` & Legacy MSAA (`IAccessible`) Comparison**:
+  - `trycua/cua` `cua-driver` Windows skill (`cua-driver.exe`): `https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/Skills/cua-driver/WINDOWS.md`
+  - **Documented Limits**: UIA already bridges standard Win32/MSAA controls via Microsoft's built-in MSAA-to-UIA proxy. Adding raw `IAccessible` or legacy Win32 child-HWND fallbacks lacks uniform runtime IDs, pattern contracts, and per-monitor DPI reliability and risks hangs/partial trees. STEP-50C stays strictly on UIA; legacy/virtualized/owner-drawn controls remain explicitly documented and queued rather than doing a broad legacy automation rewrite.
+- **Decision (Own / Reuse Internal)**: Zero new crates (`--locked --offline`); new modular `plugins/windows-gui-read/src/step50c.rs` composes existing `GuiBackend` UIA traversal/cache (`inspect_window_text`, `inspect_control_state`, `verify_control_value`), window-only GDI capture/crop/codec/artifact staging (`handle_capture`), and shared `crates/windows-uia-patterns::snapshots`.
+
+### 2. New Read-Only Operations (`plugins/windows-gui-read`)
+All three operations are strictly read-only (zero mutation, zero focus change, zero watchers, zero autonomous retries, zero semantic decisions):
+- **`find_element`**:
+  - Requires exact `hwnd` + `expected_pid` (enforcing single-window scope when active) and explicit typed `selector` (at least one of `role`, `name`, `name_contains`, `automation_id`, plus optional `expected_bounds_px`), with optional bounded container scope (`root_role`/`root_name`/`root_automation_id` or `root: {...}`), opt-in `use_cache`, and `include_control_states`.
+  - Returns truthful `status` (`"unique"`, `"ambiguous"`, `"not_found"`, `"incomplete"`) with bounded candidate preview (`max_candidates: 1..=10`, default `5`), avoiding full-tree payload.
+  - Opt-in `include_ref: true` persists a compact 1-node `UiSnapshot` (`ref: "e1"`) only when `status == "unique"` and complete (`!truncated && !timed_out`).
+- **`capture_element`**:
+  - Accepts mutually exclusive exact `selector` or `element_ref` (`{ snapshot_id, ref }`), resolves fresh element bounds via `inspect_control_state` (enforcing PID, non-offscreen, non-password/protected, uniqueness, and stale runtime ID checks).
+  - Computes padded crop (`padding_px: 0..=64`, default `0`) using signed 64-bit arithmetic (`clamp_padded_element_crop`) for negative multi-monitor origins and mixed DPI, clamped strictly inside the validated target window bounds (**window-only capture; no implicit desktop fallback or occluder exposure**).
+  - Reuses existing PNG/JPEG codecs, size caps, metadata, and `smh_artifact_stage` staging. Fails closed on stale, ambiguous, offscreen, zero/invalid bounds, out-of-window, or password/protected controls.
+- **`wait_for_ui_state`**:
+  - Explicit mechanical predicates: `control_present`, `control_absent`, `control_enabled`, `control_disabled`, `toggle_state`, `is_selected`, `expand_collapse_state`, `value_equals` (fresh exact SHA-256 verification), `range_value_equals` (finite number + non-negative tolerance).
+  - Strict bounds: `timeout_ms` (`100..=10_000`, default `2000`), `interval_ms` (`50..=1000`, default `150`), `max_attempts` (`1..=50`, default `20`), `per_attempt_timeout_ms` (`200..=3000`, default `1000`).
+  - Re-verifies live target window/PID identity on every attempt (`status: "target_invalid"` if lost/changed). Truthful status: `"matched"`, `"timeout"`, `"incomplete"`, `"read_error"`, `"target_invalid"`. **Never infers `control_absent` from a failed, timed-out, or truncated read.**
+  - **Synchronous COM Caveat**: Individual Win32 UIA COM calls are synchronous and cannot be preempted mid-call; wall-clock timeout is enforced between attempts and bounded externally by the SMH plugin RPC timeout.
+
+### 3. Native Worker Measurements (`target/staging-opt/smh-plugin-windows-gui-read.exe`, ChatGPT `hwnd=264802`, `pid=25136`)
+Measured directly via stdio JSON-RPC on `windows-stage` (native/worker only; no provider/model wall speedup claimed):
+- `inspect_window_text` (default full tree): `17,388` bytes (122 nodes), `native_ms=360`, `wall_ms=435`.
+- `find_element` (direct, `Edit "Ask ChatGPT"`): `751` bytes (**95.7% smaller JSON payload**), `status=unique`, `native_ms=124`, `wall_ms=139`.
+- `find_element` (`use_cache=true`, `include_ref=true`): `949` bytes, `status=unique`, `cache=request_local`, `ref=e1`, `native_ms=190`, `wall_ms=208`.
+- `capture_screen` (window JPEG q80): `160,354` bytes (**5 chunks**, `1920x1080`), `total_ms=41`, `wall_ms=53`.
+- `capture_element` (via `element_ref`, `padding_px=8`, JPEG q80): `2,404` bytes (**98.5% smaller image payload, 1 chunk vs 5**, `504x79`), `resolve_ms=127`, `total_ms=153`, `wall_ms=165`.
+- `wait_for_ui_state` (`control_present`, `Edit "Ask ChatGPT"`): `status=matched`, `attempts=1`, `elapsed_ms=194`, `wall_ms=206`.
+- `wait_for_ui_state` (`control_present`, nonexistent button, `timeout_ms=300`, `max_attempts=2`): `status=incomplete` (2nd attempt clamped below UIA read time, truthfully reporting `incomplete` without inferring absence), `attempts=2`, `elapsed_ms=425`, `wall_ms=437`.
+
+### 4. Validation & Combined Local Reload Instructions (STEP-50B + STEP-50C)
+- Workspace tests: **144 passed, 0 failed** (`cargo test --workspace --locked --offline`).
+- Clippy: **0 warnings** (`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`).
+- Built both `debug` and `staging-opt` profiles (`--locked --offline`) for `smh-plugin-windows-gui-read`; registered `find_element`, `capture_element`, `wait_for_ui_state` in `plugins/windows-gui-read/plugin.json` and `scripts/start-stage-gui-input-session.ps1`.
+- **Combined Local Reload for STEP-50B + STEP-50C** (existing `owner_bound` staging session was NOT restarted):
+  1. In the foreground staging terminal on `windows-stage`, press `Ctrl+C` (or run the local Stop switch) to end the current `owner_bound` staging session cleanly.
+  2. Re-run `.\scripts\start-stage-gui-input-session.ps1 -BuildProfile staging-opt` (this regenerates the staged plugin manifests exposing both STEP-50B's 4 `windows_gui_input` ops — `uia_expand_collapse`, `uia_scroll`, `uia_scroll_into_view`, `uia_set_range_value` — and STEP-50C's 3 `windows_gui_read` ops — `find_element`, `capture_element`, `wait_for_ui_state` — and starts a fresh `owner_bound` staging client).
+  3. No hub restart or ACL/config change is required unless plugin ACLs are explicitly customized beyond the staged manifests.
+- **Queued (unchanged)**: OCR (STEP-51), WGC/DXGI (STEP-52), resize/image delivery improvements, remaining legacy/virtualized controls, and final GUI acceptance.

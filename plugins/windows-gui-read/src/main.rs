@@ -11,6 +11,7 @@
 
 mod codec;
 mod mock;
+mod step50c;
 mod uia;
 mod win32;
 
@@ -66,6 +67,9 @@ fn handle_op(
         "inspect_window_text" => handle_inspect_window_text(backend, args),
         "verify_control_value" => handle_verify_control_value(backend, args),
         "inspect_control_state" => handle_inspect_control_state(backend, args),
+        "find_element" => step50c::handle_find_element(backend, args),
+        "capture_element" => step50c::handle_capture_element(backend, args, staging_dir),
+        "wait_for_ui_state" => step50c::handle_wait_for_ui_state(backend, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -155,7 +159,7 @@ fn translate_crop_rect_to_target(
     Ok((rel_x, rel_y, crop.width, crop.height))
 }
 
-fn handle_capture(
+pub(crate) fn handle_capture(
     backend: &dyn GuiBackend,
     args: &Value,
     staging_dir: Option<&Path>,
@@ -392,7 +396,7 @@ fn handle_capture(
     }))
 }
 
-fn enforce_window_scope_with_env(
+pub(crate) fn enforce_window_scope_with_env(
     hwnd: u64,
     scope_env: Option<&str>,
     allowed_hwnd_env: Option<&str>,
@@ -935,7 +939,7 @@ fn handle_inspect_window_text(
     }
 }
 
-fn parse_selector_or_element_ref(
+pub(crate) fn parse_selector_or_element_ref(
     backend: &dyn GuiBackend,
     args: &Value,
     hwnd: u64,
@@ -2313,7 +2317,7 @@ mod tests {
     }
 
 
-    static SNAPSHOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static SNAPSHOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn snapshot_refs_opt_in_and_fail_closed_resolution() {
