@@ -355,6 +355,15 @@ mod win_impl {
             y1: i32,
             rop: DWORD,
         ) -> BOOL;
+        fn CreateDIBSection(
+            hdc: HDC,
+            pbmi: *const BITMAPINFO,
+            usage: UINT,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: DWORD,
+        ) -> HBITMAP;
+        fn GdiFlush() -> BOOL;
         fn GetDIBits(
             hdc: HDC,
             hbm: HBITMAP,
@@ -1095,5 +1104,296 @@ mod win_impl {
                 is_visible: true,
             };
             Ok(window)
+    }
+
+    pub(crate) fn capture_rect_gdi_dib_section(
+        src_hwnd: Option<HWND>,
+        rect: &RectPx,
+    ) -> Result<(RawRgbImage, crate::gpu_capture::CaptureBackendMeta), String> {
+        let (_pixel_count, bgra_bytes, _rgb_bytes) = validate_capture_bounds(rect)?;
+        let width_i32 = i32::try_from(rect.width)
+            .map_err(|_| "capture target width overflows i32".to_string())?;
+        let height_i32 = i32::try_from(rect.height)
+            .map_err(|_| "capture target height overflows i32".to_string())?;
+        let t_init = std::time::Instant::now();
+        unsafe {
+            let screen_dc_raw = GetDC(ptr::null_mut());
+            if screen_dc_raw.is_null() {
+                return Err("GetDC(NULL) failed".to_string());
+            }
+            let screen_dc = ScreenDcGuard(screen_dc_raw);
+
+            let mem_dc_raw = CreateCompatibleDC(screen_dc.0);
+            if mem_dc_raw.is_null() {
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let mem_dc = MemDcGuard(mem_dc_raw);
+
+            let bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+                    bi_width: width_i32 as LONG,
+                    bi_height: -(height_i32 as LONG), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits_ptr: *mut c_void = ptr::null_mut();
+            let bmp_raw = CreateDIBSection(
+                mem_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                ptr::null_mut(),
+                0,
+            );
+            if bmp_raw.is_null() || bits_ptr.is_null() {
+                return Err("CreateDIBSection failed".to_string());
+            }
+            let bmp = BitmapGuard(bmp_raw);
+
+            let old_obj = SelectObject(mem_dc.0, bmp.0);
+            if is_gdi_select_error(old_obj) {
+                return Err("SelectObject failed when selecting DIBSection bitmap".to_string());
+            }
+            let mut selected = SelectedBitmapGuard {
+                mem_dc: mem_dc.0,
+                old_obj,
+                restored: false,
+            };
+            let init_ms = t_init.elapsed().as_millis() as u64;
+
+            let t_acq = std::time::Instant::now();
+            let ok = if let Some(hwnd) = src_hwnd {
+                // Fail closed on window-specific capture: never fall back to desktop BitBlt.
+                PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) != 0
+            } else {
+                BitBlt(
+                    mem_dc.0,
+                    0,
+                    0,
+                    width_i32,
+                    height_i32,
+                    screen_dc.0,
+                    rect.x,
+                    rect.y,
+                    SRCCOPY | CAPTUREBLT,
+                ) != 0
+            };
+            if !ok {
+                return if src_hwnd.is_some() {
+                    Err(
+                        "window capture failed (PrintWindow on DIBSection returned false; desktop fallback is disabled)"
+                            .to_string(),
+                    )
+                } else {
+                    Err("display capture failed (BitBlt on DIBSection returned false)".to_string())
+                };
+            }
+            // Microsoft CreateDIBSection contract: call GdiFlush before reading DIB bits directly.
+            if GdiFlush() == 0 {
+                return Err("GdiFlush failed before reading CreateDIBSection pixels".to_string());
+            }
+            let acquire_ms = t_acq.elapsed().as_millis() as u64;
+
+            let t_read = std::time::Instant::now();
+            let row_pitch = (rect.width as usize) * 4;
+            let bgra_slice = std::slice::from_raw_parts(bits_ptr as *const u8, bgra_bytes);
+            let img = crate::gpu_capture::bgra_pitched_to_rgb(
+                bgra_slice,
+                rect.width,
+                rect.height,
+                row_pitch,
+            )?;
+            let readback_ms = t_read.elapsed().as_millis() as u64;
+            selected.restore()?;
+
+            let meta = crate::gpu_capture::CaptureBackendMeta {
+                requested_backend: crate::gpu_capture::CaptureBackendKind::GdiDibSection.as_str(),
+                actual_backend: crate::gpu_capture::CaptureBackendKind::GdiDibSection.as_str(),
+                fallback_used: false,
+                fallback_reason: None,
+                init_ms,
+                acquire_ms,
+                readback_ms,
+                pixel_format: "GDI_DIBSECTION_32BPP_BGRA",
+                row_pitch_bytes: Some(row_pitch as u32),
+                hdr_detected: false,
+                frame_fresh: Some(true),
+                dirty_rects_count: None,
+                move_rects_count: None,
+                capture_indicator_bypassed: false,
+            };
+            Ok((img, meta))
+        }
+    }
+
+    pub(crate) fn capture_window_dib_section_impl(
+        hwnd_val: u64,
+    ) -> Result<(CapturedFrame, crate::gpu_capture::CaptureBackendMeta), String> {
+        set_per_monitor_dpi_aware();
+        let hwnd = hwnd_val as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+            return Err(format!("window hwnd {hwnd_val} does not exist"));
+        }
+        if unsafe { IsIconic(hwnd) != 0 } {
+            return Err(format!(
+                "window hwnd {hwnd_val} is minimized and cannot be captured"
+            ));
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) == 0 } {
+            return Err(format!("GetWindowRect failed for hwnd {hwnd_val}"));
+        }
+        let w_i32 = rect.right.checked_sub(rect.left).ok_or("invalid width")?;
+        let h_i32 = rect.bottom.checked_sub(rect.top).ok_or("invalid height")?;
+        if w_i32 <= 0 || h_i32 <= 0 {
+            return Err(format!(
+                "window hwnd {hwnd_val} has non-positive dimensions ({w_i32}x{h_i32})"
+            ));
+        }
+        let bounds_px = RectPx {
+            x: rect.left,
+            y: rect.top,
+            width: w_i32 as u32,
+            height: h_i32 as u32,
+        };
+        let (image, meta) = capture_rect_gdi_dib_section(Some(hwnd), &bounds_px)?;
+        let dpi = window_dpi(hwnd);
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        Ok((
+            CapturedFrame {
+                image,
+                target_bounds_px: bounds_px,
+                dpi_x: dpi,
+                dpi_y: dpi,
+                scale_factor: (dpi as f64 / 96.0 * 100.0).round() / 100.0,
+                display_id: monitor_display_id(hmon),
+                hwnd: Some(hwnd_val),
+            },
+            meta,
+        ))
+    }
+
+    pub(crate) fn capture_display_dib_section_impl(
+        backend: &dyn GuiBackend,
+        display_id: &str,
+        crop_rect: Option<&RectPx>,
+    ) -> Result<(CapturedFrame, bool, crate::gpu_capture::CaptureBackendMeta), String> {
+        let displays = backend.list_displays()?;
+        let Some(d) = displays.into_iter().find(|d| d.id == display_id) else {
+            return Err(format!("unknown display_id: {display_id}"));
+        };
+        let (cap_rect, direct) = if let Some(crop) = crop_rect {
+            validate_crop_within_bounds(crop, &d.bounds_px)?;
+            (crop.clone(), true)
+        } else {
+            (d.bounds_px.clone(), false)
+        };
+        let (image, meta) = capture_rect_gdi_dib_section(None, &cap_rect)?;
+        Ok((
+            CapturedFrame {
+                image,
+                target_bounds_px: d.bounds_px,
+                dpi_x: d.dpi_x,
+                dpi_y: d.dpi_y,
+                scale_factor: d.scale_factor,
+                display_id: Some(d.id),
+                hwnd: None,
+            },
+            direct,
+            meta,
+        ))
+    }
+
+    pub(crate) fn capture_desktop_dib_section_impl(
+        crop_rect: Option<&RectPx>,
+    ) -> Result<(CapturedFrame, bool, crate::gpu_capture::CaptureBackendMeta), String> {
+        set_per_monitor_dpi_aware();
+        let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if w <= 0 || h <= 0 {
+            return Err(format!("virtual desktop has non-positive dimensions ({w}x{h})"));
+        }
+        let bounds_px = RectPx {
+            x,
+            y,
+            width: w as u32,
+            height: h as u32,
+        };
+        let (cap_rect, direct) = if let Some(crop) = crop_rect {
+            validate_crop_within_bounds(crop, &bounds_px)?;
+            (crop.clone(), true)
+        } else {
+            (bounds_px.clone(), false)
+        };
+        let (image, meta) = capture_rect_gdi_dib_section(None, &cap_rect)?;
+        Ok((
+            CapturedFrame {
+                image,
+                target_bounds_px: bounds_px,
+                dpi_x: 96,
+                dpi_y: 96,
+                scale_factor: 1.0,
+                display_id: None,
+                hwnd: None,
+            },
+            direct,
+            meta,
+        ))
+    }
+}
+
+pub(crate) fn capture_window_dib_section_native(
+    _backend: &dyn GuiBackend,
+    hwnd: u64,
+) -> Result<(CapturedFrame, crate::gpu_capture::CaptureBackendMeta), String> {
+    #[cfg(windows)]
+    {
+        win_impl::capture_window_dib_section_impl(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err("unsupported platform: gdi_dib_section requires Windows".into())
+    }
+}
+
+pub(crate) fn capture_display_dib_section_native(
+    backend: &dyn GuiBackend,
+    display_id: &str,
+    crop_rect: Option<&RectPx>,
+) -> Result<(CapturedFrame, bool, crate::gpu_capture::CaptureBackendMeta), String> {
+    #[cfg(windows)]
+    {
+        win_impl::capture_display_dib_section_impl(backend, display_id, crop_rect)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (backend, display_id, crop_rect);
+        Err("unsupported platform: gdi_dib_section requires Windows".into())
+    }
+}
+
+pub(crate) fn capture_desktop_dib_section_native(
+    crop_rect: Option<&RectPx>,
+) -> Result<(CapturedFrame, bool, crate::gpu_capture::CaptureBackendMeta), String> {
+    #[cfg(windows)]
+    {
+        win_impl::capture_desktop_dib_section_impl(crop_rect)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = crop_rect;
+        Err("unsupported platform: gdi_dib_section requires Windows".into())
     }
 }

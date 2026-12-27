@@ -1,4 +1,4 @@
-﻿//! STEP-51: Caller-requested local-only OCR (`list_ocr_languages`, `ocr_read`)
+//! STEP-51: Caller-requested local-only OCR (`list_ocr_languages`, `ocr_read`)
 //! backed by Windows built-in `Windows.Media.Ocr` (WinRT COM FFI, zero new crates).
 //!
 //! Policy:
@@ -1262,7 +1262,8 @@ pub(crate) fn handle_ocr_read_with_backend(
                 pre_proc_creation,
                 &win,
             )?;
-            let frame = backend.capture_window(hwnd)?;
+            let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
+            let (frame, _backend_meta) = crate::gpu_capture::capture_window_with_backend(backend, hwnd, backend_req)?;
             let mut image = frame.image;
             let mut ox = frame.target_bounds_px.x;
             let mut oy = frame.target_bounds_px.y;
@@ -1334,7 +1335,8 @@ pub(crate) fn handle_ocr_read_with_backend(
                 pre_proc_creation,
                 &state_res.window,
             )?;
-            let frame = backend.capture_window(hwnd)?;
+            let backend_req = crate::gpu_capture::parse_capture_backend_request(args)?;
+            let (frame, _backend_meta) = crate::gpu_capture::capture_window_with_backend(backend, hwnd, backend_req)?;
             let (rx, ry, rw, rh) = translate_crop_rect_to_target(
                 &crop_rect,
                 &frame.target_bounds_px,

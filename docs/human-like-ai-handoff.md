@@ -359,7 +359,7 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 - Rebuilt `debug` + `staging-opt` for `smh-plugin-windows-gui-read` (per-RPC, no live restart required).
 - **Queued (not dropped)**: fix latent `observe_value_fresh_native` `TextPattern` vtable slots (8->7, 6->12) in `windows-gui-input`, additional controls, `find_element`/`capture_element`, OCR, WGC/DXGI.
 
-## STEP-50B — TextPattern Correctness & Additional Target-Directed Desktop Controls
+## STEP-50B ï¿½ TextPattern Correctness & Additional Target-Directed Desktop Controls
 
 ### 1. Research, Licenses, and Own-vs-Reuse Judgment
 - **Microsoft Windows UIA References (SDK `10.0.26100.0`, `UIAutomationClient.h` / `UIAutomationCore.h`)**:
@@ -368,16 +368,16 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
   - `IUIAutomationScrollItemPattern` (`UIA_ScrollItemPatternId = 10017`, IID `b488300f-d015-4f19-9c29-bb595e3645ef`, slot `[3] ScrollIntoView`): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollitempattern`
   - `IUIAutomationRangeValuePattern` (`UIA_RangeValuePatternId = 10003`, IID `59213f4f-7346-49e5-b120-80555987a148`, slots `[3] SetValue`, `[4..=9]` value/is_read_only/max/min/large_change/small_change): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationrangevaluepattern-setvalue`
 - **Ecosystem Comparison**:
-  - `microsoft/windows-rs` (**MIT OR Apache-2.0**, `https://github.com/microsoft/windows-rs`) — official bindings, heavy transitive footprint.
-  - `leexgone/uiautomation-rs` (**Apache-2.0**, `https://github.com/leexgone/uiautomation-rs`) — ergonomic wrappers over `windows-rs`.
-  - `pywinauto/pywinauto` (**BSD-3-Clause**, `https://github.com/pywinauto/pywinauto`) — Python UIA control wrappers (`uia_controls.py`).
-  - `microsoft/winappCli` (**MIT**, `https://github.com/microsoft/winappcli`) — Windows app CLI tooling.
+  - `microsoft/windows-rs` (**MIT OR Apache-2.0**, `https://github.com/microsoft/windows-rs`) ï¿½ official bindings, heavy transitive footprint.
+  - `leexgone/uiautomation-rs` (**Apache-2.0**, `https://github.com/leexgone/uiautomation-rs`) ï¿½ ergonomic wrappers over `windows-rs`.
+  - `pywinauto/pywinauto` (**BSD-3-Clause**, `https://github.com/pywinauto/pywinauto`) ï¿½ Python UIA control wrappers (`uia_controls.py`).
+  - `microsoft/winappCli` (**MIT**, `https://github.com/microsoft/winappcli`) ï¿½ Windows app CLI tooling.
 - **Decision (Own)**: Zero new crates (`--locked --offline`); extend shared `crates/windows-uia-patterns` with SDK-verified COM constants, IIDs, vtable slots, and safe-contract helpers reused by both `windows-gui-read` and `windows-gui-input`.
 
 ### 2. TextPattern Vtable Bug Fix & COM Slot Audit
 - Fixed `observe_control_value_fresh_native` in `plugins/windows-gui-input/src/uia.rs`:
-  - `IUIAutomationTextPattern::get_DocumentRange`: slot `8` (wrong — `get_SupportedTextSelection`) -> `VTBL_TEXT_PATTERN_DOCUMENT_RANGE` (`7`).
-  - `IUIAutomationTextRange::GetText`: slot `6` (wrong — `CompareEndpoints`) -> `VTBL_TEXT_RANGE_GET_TEXT` (`12`).
+  - `IUIAutomationTextPattern::get_DocumentRange`: slot `8` (wrong ï¿½ `get_SupportedTextSelection`) -> `VTBL_TEXT_PATTERN_DOCUMENT_RANGE` (`7`).
+  - `IUIAutomationTextRange::GetText`: slot `6` (wrong ï¿½ `CompareEndpoints`) -> `VTBL_TEXT_RANGE_GET_TEXT` (`12`).
   - Added direct `VTBL_ELEM_CURRENT_IS_PASSWORD` fail-closed probe, strict BSTR cleanup on negative HRESULT, and extracted `read_text_pattern_document_bounded` with a fake-COM-vtable regression test (`text_pattern_uses_sdk_slots_7_and_12_and_enforces_caps`).
 - Audited all remaining COM vtable slots in `plugins/windows-gui-input/src/uia.rs` against SDK `10.0.26100.0`; replaced raw offscreen/password slot literals (`38`/`35`) with shared `smh_windows_uia_patterns` constants.
 
@@ -452,7 +452,7 @@ Measured directly via stdio JSON-RPC on `windows-stage` (native/worker only; no 
 - Built both `debug` and `staging-opt` profiles (`--locked --offline`) for `smh-plugin-windows-gui-read`; registered `find_element`, `capture_element`, `wait_for_ui_state` in `plugins/windows-gui-read/plugin.json` and `scripts/start-stage-gui-input-session.ps1`.
 - **Combined Local Reload for STEP-50B + STEP-50C** (existing `owner_bound` staging session was NOT restarted):
   1. In the foreground staging terminal on `windows-stage`, press `Ctrl+C` (or run the local Stop switch) to end the current `owner_bound` staging session cleanly.
-  2. Re-run `.\scripts\start-stage-gui-input-session.ps1 -BuildProfile staging-opt` (this regenerates the staged plugin manifests exposing both STEP-50B's 4 `windows_gui_input` ops â€” `uia_expand_collapse`, `uia_scroll`, `uia_scroll_into_view`, `uia_set_range_value` â€” and STEP-50C's 3 `windows_gui_read` ops â€” `find_element`, `capture_element`, `wait_for_ui_state` â€” and starts a fresh `owner_bound` staging client).
+  2. Re-run `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt` (this regenerates the staged plugin manifests exposing both STEP-50B's 4 `windows_gui_input` ops â€” `uia_expand_collapse`, `uia_scroll`, `uia_scroll_into_view`, `uia_set_range_value` â€” and STEP-50C's 3 `windows_gui_read` ops â€” `find_element`, `capture_element`, `wait_for_ui_state` â€” and starts a fresh `owner_bound` staging client).
   3. No hub restart or ACL/config change is required unless plugin ACLs are explicitly customized beyond the staged manifests.
 - **Queued (unchanged)**: OCR (STEP-51), WGC/DXGI (STEP-52), resize/image delivery improvements, remaining legacy/virtualized controls, and final GUI acceptance.
 ---
@@ -508,3 +508,74 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 - **Manifest & launcher**: Registered `list_ocr_languages` and `ocr_read` in `plugins/windows-gui-read/plugin.json` and `scripts/start-stage-gui-input-session.ps1`.
 - **Reload**: Live staging hub/client was **not** restarted. To activate `list_ocr_languages` and `ocr_read` on `windows-stage`, Sina can stop and relaunch the local staging session via `scripts/start-stage-gui-input-session.ps1` (using `staging-opt` profile).
 - **Queued next**: STEP-52 WGC/DXGI capture path, image resize/delivery ergonomics, legacy/virtualized controls, and final GUI acceptance.
+
+## STEP-52A: GPU-Backed Visual Capture Evaluation & Opt-In Backends
+
+### 1. Research & Own-vs-Reuse Decision
+| Source / Crate | URL | License | Decision | Rationale |
+| :--- | :--- | :--- | :--- | :--- |
+| Microsoft WGC (`Direct3D11CaptureFramePool`, `Create`, `Recreate`) | https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool?view=winrt-28000 | Microsoft Docs | Target API | Windows 10 1803+ (10.0.17134.0); `CreateFreeThreaded` avoids `DispatcherQueue`; supports window (`CreateForWindow`) and monitor (`CreateForMonitor`) capture with D3D11 staging readback. |
+| Microsoft DXGI Desktop Duplication (`IDXGIOutputDuplication`, `GetFrameDirtyRects`) | https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nn-dxgi1_2-idxgioutputduplication | Microsoft Docs | Target API (display-only) | `DuplicateOutput` yields `DXGI_FORMAT_B8G8R8A8_UNORM` (HDR `R16G16B16A16_FLOAT` detected & rejected cleanly); move rects applied before dirty rects; display-only (never used for window targets to prevent exposing occluders). |
+| Microsoft GDI `CreateDIBSection` + `GdiFlush` | https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createdibsection | Microsoft Docs | Implemented (`gdi_dib_section`) | Direct DIB memory readback after `GdiFlush()` eliminates the separate `GetDIBits` copy while keeping zero GPU cold-start overhead. |
+| `microsoft/windows-rs` (`windows` v0.61.3) | https://microsoft.github.io/windows-docs-rs/doc/windows/Graphics/DirectX/Direct3D11/index.html | MIT OR Apache-2.0 | **Reused** (opt-in feature `gpu-capture`) | Official Microsoft Win32/WinRT bindings for WGC + DXGI + D3D11 without bespoke COM FFI; adds only 11 official `windows-*` crates locked in `Cargo.lock`; preserves `--locked --offline` builds and gives full control over one-shot deadlines, teardown, HDR/row-pitch checks, and capture-indicator policy. |
+| `NiiightmareXD/windows-capture` (v2.0.1) | https://github.com/NiiightmareXD/windows-capture | MIT | Rejected | Streaming callback-loop architecture + video/audio encoder dependencies are mismatched for strict bounded one-shot per-RPC plugin capture. |
+| `RobbyV2/dxgi-capture-rs` | https://github.com/RobbyV2/dxgi-capture-rs | MIT | Rejected | DXGI-only (no WGC window capture) and edition 2024 constraint. |
+| `nashaofu/xcap` | https://github.com/nashaofu/xcap | Apache-2.0 | Rejected | Cross-platform wrapper pulling heavy `image`/OS deps without fine-grained one-shot deadline, HDR, dirty/move rect, or capture-indicator control. |
+| `microsoft/winappCli` | https://github.com/microsoft/winappcli | MIT | Rejected | Standalone developer CLI, not an embeddable Rust library. |
+
+### 2. Implementation & Safety Invariants (`plugins/windows-gui-read`)
+- **Opt-in Cargo feature**: `gpu-capture` (default-enabled; `--no-default-features` compiles cleanly with zero warnings and reports WGC/DXGI unavailable).
+- **New op**: `list_capture_backends` (added to `plugin.json` and `scripts/start-stage-gui-input-session.ps1`) reporting host GPU adapter, backend availability, mechanisms, and enforced safety flags (`capture_indicator_bypass_disabled: true`, `window_desktop_fallback_disabled: true`, `continuous_background_capture: false`).
+- **Opt-in capture parameters** on `capture_screen`, `capture_element`, and `ocr_read` (`window`/`element`):
+  - `capture_backend`: `"gdi"` (default), `"gdi_dib_section"`, `"wgc"`, `"dxgi"`.
+  - `allow_fallback`: `false` by default; when `true`, falls back strictly to `gdi` on the **same target scope** only (window targets NEVER fall back to desktop or unrelated windows).
+  - `capture_timeout_ms`: `100..=5000` (default `1500`).
+- **Strict invariants**:
+  - `dxgi` is **display-only** (`dxgi_display_only` rejects `window`, `element`, and `desktop` even when `allow_fallback: true`).
+  - `wgc` never bypasses the Windows capture indicator (`IsBorderRequired` is never disabled) and never bypasses DRM/protected content or operator consent.
+  - Strict one-shot bounded capture with deterministic teardown (`frame.Close()`, `session.Close()`, `pool.Close()`, `ReleaseFrame()`); WinRT MTA is initialized once per process via `OnceLock` (avoiding premature `RoUninitialize()` races with `CreateFreeThreaded` background worker teardown).
+  - Row-pitch (`RowPitch`) padding is handled explicitly during BGRA->RGB conversion; HDR (`DXGI_FORMAT_R16G16B16A16_FLOAT`) surfaces fail closed cleanly rather than misinterpreting pixel bytes.
+  - Zero core/hub/ACL/session changes.
+
+### 3. Benchmark Results (`windows-stage`, `staging-opt`, AMD Radeon RX 6800 XT, Windows 11 Build 28000)
+
+#### A. Cold Per-RPC Subprocess Spawns (`N = 7`, JPEG q=80)
+| Target | Backend | Wall p50 / p95 (ms) | Plugin p50 / p95 (ms) | Init / Acq / RB / Enc p50 (ms) | Peak Mem p50 (MB) | Payload (bytes / chunks) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `DISPLAY2` (4K `3840x2160`, 120 DPI 1.25x, `x=0`) | `gdi` | 193.9 / 257.1 | 156 / 159 | 0 / 91 / 0 / 62 | 120.1 | 656,056 / 21 | Default |
+| `DISPLAY2` (4K) | `gdi_dib_section` | **181.4 / 187.3** | **138 / 144** | 0 / 58 / 14 / 61 | **117.7** | 656,087 / 21 | Fastest cold 4K (-11.5% plugin) |
+| `DISPLAY2` (4K) | `dxgi` | 202.2 / **202.7** | 164 / 166 | 50 / 16 / 23 / 61 | 117.3 | 656,087 / 21 | `dirty=1, move=0`, tightest tail |
+| `DISPLAY2` (4K) | `wgc` | 293.0 / 295.7 | 257 / 260 | 151 / 14 / 22 / 62 | 127.0 | 656,178 / 21 | 151ms cold WGC init dominates |
+| `DISPLAY2` Crop (`800x600`, direct region) | `gdi` | 61.7 / 62.5 | 13 / 16 | 0 / 9 / 0 / 3 | 15.1 | 24,003 / 1 | `direct_region_capture=true` |
+| `DISPLAY2` Crop (`800x600`, direct region) | `gdi_dib_section` | 61.8 / 62.5 | **11 / 15** | 0 / 5 / 0 / 3 | 15.6 | 24,003 / 1 | `direct_region_capture=true` |
+| `DISPLAY1` (1080p, neg origin `x=-1920`, 96 DPI 1.0x) | `gdi` | 93.2 / 108.3 | 41 / 43 | 0 / 25 / 0 / 15 | 36.8 | 114,187 / 4 | Negative-origin verified |
+| `DISPLAY1` (1080p, `x=-1920`) | `gdi_dib_section` | **62.3 / 92.1** | **36 / 42** | 0 / 15 / 3 / 15 | **34.3** | 114,237 / 4 | Fastest cold 1080p |
+| `DISPLAY1` (1080p, `x=-1920`) | `dxgi` | 124.7 / 138.1 | 99 / 101 | 49 / 16 / 6 / 14 | 44.2 | 114,151 / 4 | `dirty=1, move=0` |
+| ChatGPT Window (`hwnd=264802`, `1920x1080`, 120 DPI) | `gdi` | 77.6 / 78.0 | 40 / 41 | 0 / 23 / 0 / 16 | 24.8 | 171,820 / 6 | `gdi_print_window` |
+| ChatGPT Window (`hwnd=264802`, `1920x1080`) | `gdi_dib_section` | **62.6 / 76.5** | **34 / 37** | 0 / 13 / 3 / 15 | **23.2** | 161,924 / 5 | Fastest cold window (-15% plugin) |
+| ChatGPT Window (`hwnd=264802`, `1920x1080`) | `wgc` | 217.4 / 233.9 | 183 / 201 | 147 / 8 / 6 / 16 | 61.0 | 166,860 / 6 | 14ms acq+rb, 147ms cold init |
+
+#### B. Repeated In-Process Explicit One-Shot Requests (`N = 9`, JPEG q=80)
+| Target | Backend | Init / Acq / RB / Enc p50 (ms) | Total p50 / p95 (ms) | Payload (bytes / chunks) |
+| :--- | :--- | :---: | :---: | :---: |
+| `DISPLAY2` (4K, `x=0`, 1.25x) | `gdi` | 0 / 81 / 0 / 62.2 | 143.8 / 166.1 | 649,771 / 20 |
+| `DISPLAY2` (4K) | `gdi_dib_section` | 0 / 49 / 14 / 61.7 | **127.2 / 157.1** | 648,054 / 20 |
+| `DISPLAY2` (4K) | `dxgi` | 36 / 16 / 24 / 65.6 | 164.0 / 165.5 | 654,314 / 20 |
+| `DISPLAY2` (4K) | `wgc` | 118 / 14 / 22 / 63.0 | 219.9 / 261.5 | 654,382 / 20 |
+| `DISPLAY1` (1080p, `x=-1920`, 1.0x) | `gdi` | 0 / 23 / 0 / 14.9 | 38.7 / 54.1 | 113,436 / 4 |
+| `DISPLAY1` (1080p, `x=-1920`) | `gdi_dib_section` | 0 / 14 / 3 / 14.8 | **33.0 / 35.7** | 113,510 / 4 |
+| `DISPLAY1` (1080p, `x=-1920`) | `dxgi` | 36 / 16 / 6 / 14.9 | 84.6 / 84.9 | 113,547 / 4 |
+| `DISPLAY1` (1080p, `x=-1920`) | `wgc` | 117 / 8 / 6 / 15.4 | 149.9 / 154.8 | 113,457 / 4 |
+| ChatGPT Window (`hwnd=264802`, `1920x1080`) | `gdi` | 0 / 22 / 0 / 15.9 | 38.6 / 41.3 | 173,787 / 6 |
+| ChatGPT Window (`hwnd=264802`) | `gdi_dib_section` | 0 / 13 / 3 / 15.8 | **33.1 / 36.3** | 173,837 / 6 |
+| ChatGPT Window (`hwnd=264802`) | `wgc` | 113 / 6 / 6 / 16.4 | 144.5 / 153.0 | 178,794 / 6 |
+
+#### C. Controlled Fixture Safety Verification (`SMH-STEP52A-Target` Blue + `SMH-STEP52A-Occluder` Red)
+- **Occluded window**: `gdi`, `gdi_dib_section`, and `wgc` all returned `center_rgb=(0,0,255)` (`no_occluder=True`, zero red occluder bleed).
+- **DXGI on window target** (even with `allow_fallback=true`): failed closed (`dxgi_display_only`).
+- **Minimized window** (even with `allow_fallback=true`): `gdi`, `gdi_dib_section`, and `wgc` all failed closed (`window hwnd ... is minimized and cannot be captured`), zero desktop fallback.
+
+### 4. Evidence-Based Default Decision & Next Steps
+- **Keep `gdi` as default** for per-RPC plugin spawns: GPU cold initialization (`~50ms` DXGI, `~147â€“151ms` WGC) dominates one-shot per-RPC process invocations, so defaulting to WGC/DXGI would regress cold latency by 1.3xâ€“3.5x. `gdi_dib_section` is available opt-in for an immediate ~11â€“15% CPU-side speedup with zero GPU init overhead; `wgc` is available opt-in for GPU/DirectComposition windows where `PrintWindow` may render black; `dxgi` is available opt-in for display captures with dirty/move rect telemetry.
+- **Batched local reload (not yet performed)**: No live restart was performed. On the next operator reload (`Ctrl+C` -> `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt`), both STEP-51 (`list_ocr_languages`, `ocr_read`) and STEP-52A (`list_capture_backends`, opt-in `capture_backend` on capture/OCR ops) will activate together.
+- **Queued**: STEP-52B (SIMD resize, repeated explicit delta/dirty rects, private image delivery/aggregate retrieval, real Gemini transport measurements), final GUI acceptance, and legacy/virtualized controls.

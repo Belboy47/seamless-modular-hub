@@ -10,6 +10,7 @@
 //! belong to a separate, separately consented future capability (`windows_gui_input`).
 
 mod codec;
+mod gpu_capture;
 mod mock;
 mod ocr;
 mod step50c;
@@ -73,6 +74,7 @@ fn handle_op(
         "wait_for_ui_state" => step50c::handle_wait_for_ui_state(backend, args),
         "list_ocr_languages" => ocr::handle_list_ocr_languages(),
         "ocr_read" => ocr::handle_ocr_read(backend, args, staging_dir),
+        "list_capture_backends" => gpu_capture::handle_list_capture_backends(),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -239,10 +241,10 @@ pub(crate) fn handle_capture(
         },
     };
 
+    let backend_req = gpu_capture::parse_capture_backend_request(args)?;
     let t_total = std::time::Instant::now();
     let t_capture = std::time::Instant::now();
-    let mut direct_region_capture = false;
-    let frame = match target_type {
+    let (frame, direct_region_capture, backend_meta) = match target_type {
         "display" => {
             let Some(display_id) = args
                 .get("display_id")
@@ -251,34 +253,37 @@ pub(crate) fn handle_capture(
             else {
                 return Err("target_type 'display' requires non-empty display_id".into());
             };
-            if let Some(ref crop) = crop_rect_px {
-                if let Some(region_frame) = backend.capture_display_region(display_id, crop)? {
-                    direct_region_capture = true;
-                    region_frame
-                } else {
-                    backend.capture_display(display_id)?
-                }
-            } else {
-                backend.capture_display(display_id)?
-            }
+            gpu_capture::capture_display_with_backend(
+                backend,
+                display_id,
+                crop_rect_px.as_ref(),
+                backend_req,
+            )?
         }
-        "desktop" => {
-            if let Some(ref crop) = crop_rect_px {
-                if let Some(region_frame) = backend.capture_desktop_region(crop)? {
-                    direct_region_capture = true;
-                    region_frame
-                } else {
-                    backend.capture_desktop()?
-                }
-            } else {
-                backend.capture_desktop()?
-            }
-        }
+        "desktop" => gpu_capture::capture_desktop_with_backend(
+            backend,
+            crop_rect_px.as_ref(),
+            backend_req,
+        )?,
         "window" => {
             let Some(hwnd) = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h > 0) else {
                 return Err("target_type 'window' requires positive integer hwnd".into());
             };
-            backend.capture_window(hwnd)?
+            if let Some(expected_pid) = args.get("expected_pid").and_then(Value::as_u64) {
+                let windows = backend.list_windows()?;
+                let win = windows
+                    .into_iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .ok_or_else(|| format!("target window hwnd {hwnd} not found"))?;
+                if win.pid as u64 != expected_pid {
+                    return Err(format!(
+                        "target window hwnd {hwnd} pid mismatch: expected {expected_pid}, actual {}",
+                        win.pid
+                    ));
+                }
+            }
+            let (f, m) = gpu_capture::capture_window_with_backend(backend, hwnd, backend_req)?;
+            (f, false, m)
         }
         other => {
             return Err(format!(
@@ -348,10 +353,16 @@ pub(crate) fn handle_capture(
     fs::write(stage_dir.join(&filename), &encoded)
         .map_err(|e| format!("failed to write staged capture: {e}"))?;
     let stage_write_ms = t_stage_write.elapsed().as_millis() as u64;
-    let capture_method = if target_type == "window" {
-        "gdi_print_window"
-    } else {
-        "gdi_bitblt"
+    let capture_method = match (backend_meta.actual_backend, target_type) {
+        ("gdi", "window") => "gdi_print_window",
+        ("gdi", _) => "gdi_bitblt",
+        ("gdi_dib_section", "window") => "gdi_dib_section_print_window",
+        ("gdi_dib_section", _) => "gdi_dib_section_bitblt",
+        ("wgc" | "wgc_mock", "window") => "wgc_create_for_window",
+        ("wgc" | "wgc_mock", _) => "wgc_create_for_monitor",
+        ("dxgi" | "dxgi_mock", _) => "dxgi_desktop_duplication",
+        (_, "window") => "gdi_print_window",
+        _ => "gdi_bitblt",
     };
 
     Ok(json!({
@@ -383,6 +394,7 @@ pub(crate) fn handle_capture(
         "artifact_chunk_bytes": ARTIFACT_CHUNK_RAW_BYTES,
         "estimated_artifact_chunks": estimated_artifact_chunks,
         "capture_method": capture_method,
+        "capture_backend": backend_meta,
         "direct_region_capture": direct_region_capture,
         "timings_ms": {
             "capture_ms": capture_ms,
