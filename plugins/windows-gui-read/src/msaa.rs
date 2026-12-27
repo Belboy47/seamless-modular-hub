@@ -158,6 +158,26 @@ const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
 const STATE_SYSTEM_SELECTABLE: u32 = 0x0020_0000;
 const STATE_SYSTEM_PROTECTED: u32 = 0x2000_0000;
 
+pub(crate) const SUPPORTED_MSAA_ROLES: &[&str] = &[
+    "Window",
+    "Pane",
+    "MenuItem",
+    "List",
+    "ListItem",
+    "TabItem",
+    "Text",
+    "Edit",
+    "Button",
+    "CheckBox",
+    "RadioButton",
+];
+
+pub(crate) fn is_supported_msaa_role(role: &str) -> bool {
+    SUPPORTED_MSAA_ROLES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(role))
+}
+
 pub(crate) fn map_msaa_role(role_id: u32) -> Option<&'static str> {
     match role_id {
         ROLE_SYSTEM_WINDOW => Some("Window"),
@@ -753,10 +773,15 @@ mod win_impl {
 
         let mut matches: Vec<MsaaNode> = Vec::new();
         if let Err(reason) = inspect_one(&root, CHILDID_SELF, selector, &mut budget, &mut matches) {
+            let partial_matches = if reason == "redacted_protected" {
+                Vec::new()
+            } else {
+                matches
+            };
             return MsaaQueryResult {
                 outcome: MsaaOutcome::Incomplete {
                     reason,
-                    partial_matches: matches,
+                    partial_matches,
                 },
                 usage: make_usage(&budget),
             };
@@ -849,10 +874,15 @@ mod win_impl {
                     Err("malformed_child_variant".into())
                 };
                 if let Err(reason) = step_res {
+                    let partial_matches = if reason == "redacted_protected" {
+                        Vec::new()
+                    } else {
+                        matches
+                    };
                     return MsaaQueryResult {
                         outcome: MsaaOutcome::Incomplete {
                             reason,
-                            partial_matches: matches,
+                            partial_matches,
                         },
                         usage: make_usage(&budget),
                     };
@@ -915,6 +945,24 @@ pub fn query_msaa_control(
     selector: &MsaaSelector,
     limits: &MsaaLimits,
 ) -> MsaaQueryResult {
+    if let Some(ref role) = selector.role {
+        if !is_supported_msaa_role(role) {
+            return MsaaQueryResult {
+                outcome: MsaaOutcome::Unsupported {
+                    reason: format!("unsupported_msaa_role({role})"),
+                },
+                usage: MsaaUsage {
+                    target_hwnd: control_hwnd,
+                    target_pid: expected_pid,
+                    inspected_nodes: 0,
+                    metered_calls: 0,
+                    name_bytes_read: 0,
+                    redacted_password_nodes: 0,
+                    elapsed_ms: 0,
+                },
+            };
+        }
+    }
     #[cfg(windows)]
     {
         win_impl::query_msaa_native(parent_hwnd, control_hwnd, expected_pid, selector, limits)
@@ -952,6 +1000,34 @@ mod tests {
         );
         assert_eq!(LegacyMode::parse("msaa_only").unwrap(), LegacyMode::MsaaOnly);
         assert!(LegacyMode::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn step55a_unsupported_role_returns_unsupported_and_never_not_found() {
+        assert!(is_supported_msaa_role("Button"));
+        assert!(is_supported_msaa_role("listitem"));
+        assert!(!is_supported_msaa_role("ComboBox"));
+        assert!(!is_supported_msaa_role("TreeItem"));
+
+        let res = query_msaa_control(
+            1,
+            1,
+            1,
+            &MsaaSelector {
+                role: Some("ComboBox".into()),
+                name: Some("Items".into()),
+                name_contains: None,
+                expected_bounds_px: None,
+                include_offscreen: false,
+            },
+            &MsaaLimits::default(),
+        );
+        assert!(matches!(
+            res.outcome,
+            MsaaOutcome::Unsupported { ref reason } if reason == "unsupported_msaa_role(ComboBox)"
+        ));
+        assert_eq!(res.usage.metered_calls, 0);
+        assert_eq!(res.usage.inspected_nodes, 0);
     }
 
     #[test]

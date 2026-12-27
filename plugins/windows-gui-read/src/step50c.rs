@@ -319,13 +319,25 @@ pub(crate) fn handle_find_element(
             crate::msaa::LegacyMode::parse(raw)?
         }
     };
-    let control_hwnd = match args.get("control_hwnd") {
-        None | Some(Value::Null) => hwnd,
-        Some(v) => v
-            .as_u64()
-            .filter(|&h| h > 0)
-            .ok_or("control_hwnd must be a positive integer")?,
+    let explicit_control_hwnd = match args.get("control_hwnd") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&h| h > 0)
+                .ok_or("control_hwnd must be a positive integer")?,
+        ),
     };
+    if legacy_mode == crate::msaa::LegacyMode::Off {
+        if let Some(ch) = explicit_control_hwnd {
+            if ch != hwnd {
+                return Err(
+                    "control_hwnd is only supported when legacy_mode is 'msaa_fallback' or 'msaa_only'"
+                        .into(),
+                );
+            }
+        }
+    }
+    let control_hwnd = explicit_control_hwnd.unwrap_or(hwnd);
     let legacy_max_nodes = match args.get("legacy_max_nodes") {
         None | Some(Value::Null) => crate::msaa::DEFAULT_MSAA_MAX_NODES,
         Some(v) => {
@@ -678,6 +690,12 @@ pub(crate) fn handle_find_element(
         "elapsed_ms": inspection.stats.elapsed_ms,
     });
     if let Some(obj) = out.as_object_mut() {
+        if status == "not_found" && inspection.stats.total_descendants == 0 {
+            obj.insert(
+                "sparse_tree_warning".into(),
+                json!("zero_descendants_observed_view_may_be_unmaterialized"),
+            );
+        }
         if legacy_mode != crate::msaa::LegacyMode::Off {
             obj.insert("provider_used".into(), json!("uia"));
             obj.insert("legacy_mode".into(), json!(legacy_mode.as_str()));
@@ -2465,5 +2483,37 @@ mod tests {
         assert_eq!(trunc["provider_used"], "uia");
         assert_eq!(trunc["legacy_fallback_attempted"], false);
         assert_eq!(trunc["legacy_fallback_skipped_reason"], "uia_incomplete_fail_closed");
+
+        // 6. STEP-55A: control_hwnd rejected when legacy_mode is off (no silent ignore)
+        let err_ch = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "control_hwnd": 0x50C2,
+                "expected_pid": 4242,
+                "selector": { "role": "Button", "name": "Submit" }
+            }),
+            None,
+        )
+        .expect_err("distinct control_hwnd must be rejected when legacy_mode is off");
+        assert!(err_ch.contains("control_hwnd is only supported"));
+
+        // 7. STEP-55A: msaa_only with unsupported role returns 'unsupported', never 'not_found'
+        let unsup_role = handle_op(
+            &backend,
+            "find_element",
+            &json!({
+                "hwnd": 0x50C1,
+                "expected_pid": 4242,
+                "selector": { "role": "ComboBox", "name": "Country" },
+                "legacy_mode": "msaa_only"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(unsup_role["status"], "unsupported");
+        assert_eq!(unsup_role["found"], false);
+        assert_eq!(unsup_role["unsupported_reason"], "unsupported_msaa_role(ComboBox)");
     }
 }

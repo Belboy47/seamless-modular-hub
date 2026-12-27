@@ -731,3 +731,19 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 - Native repeated latency (`bench_step54a_native_msaa_latency`, N=31, `staging-opt`):
   - Hidden `LISTBOX` selected row: **`p50 = 0.833 ms`**, **`p95 = 1.234 ms`**.
   - Hidden `BUTTON`: **`p50 = 0.167 ms`**, **`p95 = 0.190 ms`**.
+
+---
+
+## STEP-55A: Final Windows GUI Correctness Audit & Bounded Regressions (`plugins/windows-gui-read`)
+
+### 1. Concrete Bugs Found & Fixed
+1. **Unsupported MSAA role conflated with absence (`src/msaa.rs`)**: `map_msaa_role` supports 11 standard roles (`Window`, `Pane`, `MenuItem`, `List`, `ListItem`, `TabItem`, `Text`, `Edit`, `Button`, `CheckBox`, `RadioButton`). Previously, querying an unmapped role (e.g. `ComboBox`, `TreeItem`) scanned and returned `NotFound`. Fixed with `is_supported_msaa_role` pre-check returning `MsaaOutcome::Unsupported { reason: "unsupported_msaa_role(<role>)" }` with 0 COM calls.
+2. **Silent ignored `control_hwnd` when `legacy_mode == "off"` (`src/step50c.rs`)**: Passing a distinct `control_hwnd` with default UIA-only `legacy_mode: "off"` was previously silently ignored. Fixed to return an explicit validation error (`control_hwnd is only supported when legacy_mode is 'msaa_fallback' or 'msaa_only'`).
+3. **`redacted_protected` partial match leakage (`src/msaa.rs`)**: If an earlier child matched before a `STATE_SYSTEM_PROTECTED` sibling, `Incomplete("redacted_protected")` retained `partial_matches` in `candidates`. Fixed to clear `partial_matches` on `redacted_protected` so redacted containers emit zero candidate labels.
+4. **Honest Chromium/Electron sparse-tree diagnostic (`src/step50c.rs`)**: `find_element` now emits `sparse_tree_warning: "zero_descendants_observed_view_may_be_unmaterialized"` when `status == "not_found"` and `total_descendants == 0` (zero automatic retries, zero background watchers; caller decides whether to perform a fresh re-read or opt into `msaa_fallback`).
+
+### 2. Verified Invariants & Virtualization Boundary
+- **MSAA `VARIANT` ownership**: `RawVariant` (`24` bytes on x64, `16` bytes on x86) clears owned `IDispatch`/`BSTR` via `VariantClear` on `Drop` (including partial `S_FALSE` / early return); `QueryInterface` into `ComObj` owns its own `IAccessible` ref released once on `Drop` (zero double-release or leak).
+- **Protected-before-name & non-actionable refs**: `get_accState` (`STATE_SYSTEM_PROTECTED`) runs before `get_accRole`/`get_accName`; `get_accValue` is never called; MSAA hits never mint actionable UIA snapshot refs (`ref_unsupported_reason: "msaa_child_id_not_actionable"`).
+- **Virtualized controls**: Confirmed against `business-uia-legacy-lab` that native `SysListView32` (`LVS_OWNERDATA`) returns `Unsupported` for `ItemContainer::FindItemByProperty` and positive `ItemContainer`/`Realize`/`ScrollIntoView` evidence is mock-only. `windows_gui_read` claims zero native virtualized-item support and performs zero implicit `Realize` or scroll.
+- **Capture/codec untouched**: Zero changes to `codec.rs`, `gpu_capture.rs`, or capture paths (reserved for Antigravity's mixed-DPI investigation).
