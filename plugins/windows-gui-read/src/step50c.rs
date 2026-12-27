@@ -640,7 +640,7 @@ pub(crate) fn handle_capture_element(
             "height": crop_rect.height,
         }),
     );
-    for passthrough in ["format", "jpeg_quality", "jpeg_subsampling", "max_bytes", "capture_backend", "allow_fallback", "capture_timeout_ms"] {
+    for passthrough in ["format", "jpeg_quality", "jpeg_subsampling", "max_bytes", "capture_backend", "allow_fallback", "capture_timeout_ms", "resize_filter"] {
         if let Some(v) = args.get(passthrough) {
             cap_args.insert(passthrough.into(), v.clone());
         }

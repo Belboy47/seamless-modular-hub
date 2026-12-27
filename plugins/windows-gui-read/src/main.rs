@@ -241,6 +241,11 @@ pub(crate) fn handle_capture(
         },
     };
 
+    let resize_filter = match args.get("resize_filter") {
+        None | Some(Value::Null) => codec::ResizeFilter::Bilinear,
+        Some(Value::String(s)) => codec::ResizeFilter::parse(s)?,
+        _ => return Err("resize_filter must be a string ('nearest', 'box', 'bilinear', 'catmull_rom', or 'lanczos3')".into()),
+    };
     let backend_req = gpu_capture::parse_capture_backend_request(args)?;
     let t_total = std::time::Instant::now();
     let t_capture = std::time::Instant::now();
@@ -328,7 +333,7 @@ pub(crate) fn handle_capture(
     let pre_scale_width_px = cropped_img.width;
     let pre_scale_height_px = cropped_img.height;
     let t_downscale = std::time::Instant::now();
-    let scaled = cropped_img.downscale_if_needed(max_width, max_height);
+    let scaled = cropped_img.downscale_if_needed_with_filter(max_width, max_height, resize_filter)?;
     let downscale_ms = t_downscale.elapsed().as_millis() as u64;
     let scale_x = pre_scale_width_px as f64 / scaled.width as f64;
     let scale_y = pre_scale_height_px as f64 / scaled.height as f64;
@@ -390,6 +395,7 @@ pub(crate) fn handle_capture(
         "scale_factor": frame.scale_factor,
         "format": if ext == "png" { "png" } else { "jpeg" },
         "jpeg_subsampling": if ext == "png" { Value::Null } else { json!(jpeg_subsampling.as_str()) },
+        "resize_filter": resize_filter.as_str(),
         "encoded_bytes": encoded.len(),
         "artifact_chunk_bytes": ARTIFACT_CHUNK_RAW_BYTES,
         "estimated_artifact_chunks": estimated_artifact_chunks,

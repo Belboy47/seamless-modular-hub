@@ -1481,9 +1481,14 @@ pub(crate) fn handle_ocr_read_with_backend(
     let effective_max_dim = caller_max_dim
         .min(engine_max_dim.max(64))
         .min(HARD_OCR_DIMENSION_PX);
+    let resize_filter = match args.get("resize_filter") {
+        None | Some(Value::Null) => crate::codec::ResizeFilter::Bilinear,
+        Some(Value::String(s)) => crate::codec::ResizeFilter::parse(s)?,
+        _ => return Err("resize_filter must be a string ('nearest', 'box', 'bilinear', 'catmull_rom', or 'lanczos3')".into()),
+    };
     let t_downscale = Instant::now();
     if img.width > effective_max_dim || img.height > effective_max_dim {
-        img = img.downscale_if_needed(Some(effective_max_dim), Some(effective_max_dim));
+        img = img.downscale_if_needed_with_filter(Some(effective_max_dim), Some(effective_max_dim), resize_filter)?;
         base_scale_x *= source_w as f64 / img.width as f64;
         base_scale_y *= source_h as f64 / img.height as f64;
     }
@@ -1592,6 +1597,7 @@ pub(crate) fn handle_ocr_read_with_backend(
         "total_chars": total_chars,
         "complete": !truncated,
         "truncated": truncated,
+        "resize_filter": resize_filter.as_str(),
         "timings_ms": {
             "capture_or_decode_ms": capture_or_decode_ms,
             "downscale_ms": downscale_ms,
