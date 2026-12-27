@@ -4,7 +4,7 @@
 use crate::codec::RawRgbImage;
 use crate::uia::{
     evaluate_control_value_match, filter_and_bound_nodes, is_password_like_control,
-    ControlValuePatternStatus, ControlValueVerification, InspectWindowOptions, RawUiNode,
+    ControlPatternStates, ControlStateInspection, ControlValuePatternStatus, ControlValueVerification, InspectControlStateRequest, InspectWindowOptions, RawUiNode, SelectionItemPatternState, TogglePatternState,
     UiaResolutionDiagnostics, VerifiedControlElement, VerifyControlValueRequest,
     WindowTextInspection, MAX_VERIFY_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW,
 };
@@ -329,6 +329,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Text".into(),
@@ -339,6 +341,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -349,6 +353,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: true,
                 is_offscreen: false,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Button".into(),
@@ -359,6 +365,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -369,6 +377,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: true,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -379,6 +389,8 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: false,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
             },
             RawUiNode {
                 role: "Text".into(),
@@ -389,6 +401,44 @@ impl GuiBackend for MockGuiBackend {
                 focused: false,
                 is_offscreen: true,
                 is_password: false,
+                toggle_state: None,
+                is_selected: None,
+            },
+            RawUiNode {
+                role: "CheckBox".to_string(),
+                name: "Enable Sync".to_string(),
+                value: None,
+                bounds_px: RectPx { x: 120, y: 310, width: 180, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: Some("indeterminate".to_string()),
+                is_selected: None,
+            },
+            RawUiNode {
+                role: "RadioButton".to_string(),
+                name: "Option A".to_string(),
+                value: None,
+                bounds_px: RectPx { x: 120, y: 344, width: 140, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: None,
+                is_selected: Some(false),
+            },
+            RawUiNode {
+                role: "RadioButton".to_string(),
+                name: "Option B".to_string(),
+                value: None,
+                bounds_px: RectPx { x: 270, y: 344, width: 140, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: None,
+                is_selected: Some(true),
             },
         ];
         let total_descendants = raw_nodes.len();
@@ -620,6 +670,195 @@ impl GuiBackend for MockGuiBackend {
             elapsed_ms: 1,
         })
     }
+
+    fn inspect_control_state(
+        &self,
+        hwnd: u64,
+        req: &InspectControlStateRequest,
+    ) -> Result<ControlStateInspection, String> {
+        let windows = self.list_windows()?;
+        let window = windows
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+            .ok_or_else(|| format!("window hwnd {hwnd} not found"))?;
+        if window.pid != req.expected_pid {
+            return Err(format!(
+                "window hwnd {hwnd} pid mismatch: expected {}, actual {}",
+                req.expected_pid, window.pid
+            ));
+        }
+
+        struct MockStateCtrl {
+            role: &'static str,
+            name: &'static str,
+            automation_id: &'static str,
+            bounds_px: RectPx,
+            enabled: bool,
+            focused: bool,
+            is_offscreen: bool,
+            is_password: bool,
+            toggle_state: Option<&'static str>,
+            is_selected: Option<bool>,
+        }
+        let controls = vec![
+            MockStateCtrl {
+                role: "CheckBox",
+                name: "Enable Sync",
+                automation_id: "sync_chk",
+                bounds_px: RectPx { x: 120, y: 310, width: 180, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: Some("indeterminate"),
+                is_selected: None,
+            },
+            MockStateCtrl {
+                role: "RadioButton",
+                name: "Option A",
+                automation_id: "opt_a",
+                bounds_px: RectPx { x: 120, y: 344, width: 140, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: None,
+                is_selected: Some(false),
+            },
+            MockStateCtrl {
+                role: "RadioButton",
+                name: "Option B",
+                automation_id: "opt_b",
+                bounds_px: RectPx { x: 270, y: 344, width: 140, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: None,
+                is_selected: Some(true),
+            },
+            MockStateCtrl {
+                role: "Edit",
+                name: "Ask ChatGPT",
+                automation_id: "composer",
+                bounds_px: RectPx { x: 120, y: 200, width: 500, height: 40 },
+                enabled: true,
+                focused: true,
+                is_offscreen: false,
+                is_password: false,
+                toggle_state: None,
+                is_selected: None,
+            },
+            MockStateCtrl {
+                role: "CheckBox",
+                name: "Hidden Option",
+                automation_id: "hidden_chk",
+                bounds_px: RectPx { x: 120, y: 400, width: 140, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: true,
+                is_password: false,
+                toggle_state: Some("off"),
+                is_selected: None,
+            },
+            MockStateCtrl {
+                role: "Edit",
+                name: "Secret Password",
+                automation_id: "pw_box",
+                bounds_px: RectPx { x: 120, y: 260, width: 240, height: 28 },
+                enabled: true,
+                focused: false,
+                is_offscreen: false,
+                is_password: true,
+                toggle_state: None,
+                is_selected: None,
+            },
+        ];
+
+        let mut diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            total_descendants: controls.len(),
+            ..Default::default()
+        };
+        let mut matches: Vec<&MockStateCtrl> = Vec::new();
+        for c in &controls {
+            if c.role != req.selector.role {
+                continue;
+            }
+            diag.role_matches += 1;
+            if c.is_offscreen {
+                diag.offscreen_or_hr_skipped += 1;
+                continue;
+            }
+            if is_password_like_control(c.role, c.name, c.is_password) {
+                diag.password_or_hr_skipped += 1;
+                continue;
+            }
+            if let Some(ref exp_name) = req.selector.name {
+                if c.name != exp_name {
+                    continue;
+                }
+                diag.name_matches += 1;
+            }
+            if let Some(ref exp_id) = req.selector.automation_id {
+                if c.automation_id != exp_id {
+                    continue;
+                }
+                diag.automation_id_matches += 1;
+            }
+            if let Some(ref exp_b) = req.selector.expected_bounds_px {
+                if &c.bounds_px != exp_b {
+                    continue;
+                }
+                diag.bounds_matches += 1;
+            }
+            matches.push(c);
+        }
+        diag.final_matches = matches.len();
+        if matches.is_empty() {
+            return Err(format!(
+                "inspect_control_state found no matching visible non-password control in hwnd {hwnd} ({})",
+                diag.compact_summary()
+            ));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "inspect_control_state matched {} controls in hwnd {hwnd}; refine selector ({})",
+                matches.len(),
+                diag.compact_summary()
+            ));
+        }
+        let m = matches[0];
+        let patterns = ControlPatternStates {
+            toggle: TogglePatternState {
+                supported: m.toggle_state.is_some(),
+                state: m.toggle_state.map(|s| s.to_string()),
+                pattern_hr: Some("0x00000000".to_string()),
+                state_hr: m.toggle_state.map(|_| "0x00000000".to_string()),
+            },
+            selection_item: SelectionItemPatternState {
+                supported: m.is_selected.is_some(),
+                is_selected: m.is_selected,
+                pattern_hr: Some("0x00000000".to_string()),
+                state_hr: m.is_selected.map(|_| "0x00000000".to_string()),
+            },
+        };
+        Ok(ControlStateInspection {
+            window,
+            element: VerifiedControlElement {
+                role: m.role.to_string(),
+                name: m.name.to_string(),
+                automation_id: m.automation_id.to_string(),
+                bounds_px: m.bounds_px.clone(),
+                enabled: m.enabled,
+                focused: m.focused,
+            },
+            patterns,
+            diagnostics: diag,
+            elapsed_ms: 1,
+        })
+    }
 }
 
 /// Deterministic >1,000-char multiline Unicode draft used by mock tests.
@@ -627,4 +866,5 @@ pub fn mock_long_unicode_draft() -> String {
     let unit = "Line ? Caf? na?ve ??? ??
 ";
     unit.repeat(160) // ~5,440 UTF-8 bytes, > 4,000 chars
+
 }

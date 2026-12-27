@@ -18,7 +18,9 @@
     "get_clipboard_text",
     "input_batch",
     "uia_set_value",
-    "uia_invoke"
+    "uia_invoke",
+    "uia_toggle",
+    "uia_select"
   ],
   "command": ["../../target/debug/smh-plugin-windows-gui-input"]
 }

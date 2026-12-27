@@ -16,6 +16,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 3_000;
 pub const MIN_TIMEOUT_MS: u64 = 100;
 pub const HARD_TIMEOUT_MS: u64 = 5_000;
 
+pub const MAX_OPTIONAL_STATE_PROBES: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct InspectWindowOptions {
     pub expected_pid: Option<u32>,
@@ -24,6 +26,7 @@ pub struct InspectWindowOptions {
     pub max_total_chars: usize,
     pub timeout_ms: u64,
     pub include_offscreen: bool,
+    pub include_control_states: bool,
 }
 
 impl Default for InspectWindowOptions {
@@ -35,6 +38,7 @@ impl Default for InspectWindowOptions {
             max_total_chars: DEFAULT_MAX_TOTAL_CHARS,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             include_offscreen: false,
+            include_control_states: false,
         }
     }
 }
@@ -49,6 +53,10 @@ pub struct UiTextNode {
     pub bounds_px: RectPx,
     pub enabled: bool,
     pub focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +88,8 @@ pub struct RawUiNode {
     pub focused: bool,
     pub is_offscreen: bool,
     pub is_password: bool,
+    pub toggle_state: Option<String>,
+    pub is_selected: Option<bool>,
 }
 
 pub fn truncate_chars(input: &str, max_chars: usize) -> (String, bool) {
@@ -174,6 +184,13 @@ pub fn format_nodes_compact(nodes: &[UiTextNode]) -> String {
                 out.push_str(&escaped);
             }
         }
+        if let Some(ref ts) = n.toggle_state {
+            out.push_str(" toggle=");
+            out.push_str(ts);
+        }
+        if let Some(sel) = n.is_selected {
+            out.push_str(if sel { " selected=true" } else { " selected=false" });
+        }
     }
     out
 }
@@ -256,6 +273,8 @@ pub fn filter_and_bound_nodes(
             bounds_px: raw.bounds_px,
             enabled: raw.enabled,
             focused: raw.focused,
+            toggle_state: if opts.include_control_states { raw.toggle_state } else { None },
+            is_selected: if opts.include_control_states { raw.is_selected } else { None },
         });
 
         if total_text_chars >= opts.max_total_chars {
@@ -525,6 +544,7 @@ pub fn inspect_window_uia(
     }
 
     let mut raw_nodes = Vec::with_capacity((count as usize).min(opts.max_nodes * 2));
+    let mut state_probes: usize = 0;
     let mut timed_out = false;
 
     for i in 0..count {
@@ -585,6 +605,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
+                toggle_state: None, is_selected: None,
             });
             continue;
         }
@@ -601,6 +622,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
+                toggle_state: None, is_selected: None,
             });
             continue;
         }
@@ -642,11 +664,52 @@ pub fn inspect_window_uia(
             let _ = f(elem.as_ptr(), &mut has_focus);
         }
 
+        let (toggle_state, is_selected) = if opts.include_control_states
+            && state_probes < MAX_OPTIONAL_STATE_PROBES
+            && smh_windows_uia_patterns::is_stateful_control_role(&role)
+        {
+            state_probes += 1;
+            let ts = unsafe {
+                let (_hr, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN,
+                );
+                if let Some(pat) = pat_opt {
+                    let res = smh_windows_uia_patterns::read_toggle_state(pat)
+                        .ok()
+                        .map(|s| s.as_str().to_string());
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                    res
+                } else {
+                    None
+                }
+            };
+            let sel = unsafe {
+                let (_hr, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN,
+                );
+                if let Some(pat) = pat_opt {
+                    let res = smh_windows_uia_patterns::read_is_selected(pat).ok();
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                    res
+                } else {
+                    None
+                }
+            };
+            (ts, sel)
+        } else {
+            (None, None)
+        };
+
         raw_nodes.push(RawUiNode {
             role, name, value,
             bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
             enabled: is_enabled != 0, focused: has_focus != 0,
             is_offscreen: offscreen_hidden, is_password: false,
+            toggle_state, is_selected,
         });
     }
 
@@ -746,7 +809,7 @@ pub struct UiaCandidateSummary {
     pub is_password: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct UiaResolutionDiagnostics {
     pub traversal_view: String,
     pub dpi_awareness: String,
@@ -914,6 +977,59 @@ pub struct ControlValueVerification {
 }
 
 
+
+#[derive(Debug, Clone)]
+pub struct InspectControlStateRequest {
+    pub expected_pid: u32,
+    pub selector: UiaControlSelector,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TogglePatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SelectionItemPatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ControlPatternStates {
+    pub toggle: TogglePatternState,
+    pub selection_item: SelectionItemPatternState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlStateInspection {
+    pub window: WindowInfo,
+    pub element: VerifiedControlElement,
+    pub patterns: ControlPatternStates,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[cfg(not(windows))]
+pub fn inspect_control_state_uia(
+    _window: WindowInfo,
+    _req: &InspectControlStateRequest,
+) -> Result<ControlStateInspection, String> {
+    Err("unsupported platform: windows_gui_read requires Windows".to_string())
+}
+
 #[cfg(not(windows))]
 pub fn verify_control_value_uia(
     _window: WindowInfo,
@@ -928,6 +1044,45 @@ pub fn verify_control_value_uia(
     window: WindowInfo,
     req: &VerifyControlValueRequest,
 ) -> Result<ControlValueVerification, String> {
+    match run_single_control_uia(window, &req.selector, req.timeout_ms, "verify_control_value", SingleControlMode::VerifyValue(req))? {
+        SingleControlOutput::VerifyValue(v) => Ok(v),
+        SingleControlOutput::InspectState(_) => unreachable!(),
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+pub fn inspect_control_state_uia(
+    window: WindowInfo,
+    req: &InspectControlStateRequest,
+) -> Result<ControlStateInspection, String> {
+    match run_single_control_uia(window, &req.selector, req.timeout_ms, "inspect_control_state", SingleControlMode::InspectState)? {
+        SingleControlOutput::InspectState(s) => Ok(s),
+        SingleControlOutput::VerifyValue(_) => unreachable!(),
+    }
+}
+
+#[cfg(windows)]
+enum SingleControlMode<'a> {
+    VerifyValue(&'a VerifyControlValueRequest),
+    InspectState,
+}
+
+#[cfg(windows)]
+enum SingleControlOutput {
+    VerifyValue(ControlValueVerification),
+    InspectState(ControlStateInspection),
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+fn run_single_control_uia(
+    window: WindowInfo,
+    selector: &UiaControlSelector,
+    timeout_ms: u64,
+    op_name: &str,
+    mode: SingleControlMode<'_>,
+) -> Result<SingleControlOutput, String> {
     use std::ffi::c_void;
     use std::ptr;
     use std::time::{Duration, Instant};
@@ -1064,7 +1219,7 @@ pub fn verify_control_value_uia(
     }
 
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(req.timeout_ms);
+    let deadline = start + Duration::from_millis(timeout_ms);
 
     let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
     let _com_guard = if hr_init >= 0 {
@@ -1157,8 +1312,8 @@ pub fn verify_control_value_uia(
     for i in 0..count {
         if i % 16 == 0 && Instant::now() >= deadline {
             return Err(format!(
-                "verify_control_value timed out after {} ms ({})",
-                req.timeout_ms, diag.compact_summary()
+                "{op_name} timed out after {} ms ({})",
+                timeout_ms, diag.compact_summary()
             ));
         }
         let mut elem_raw: *mut c_void = ptr::null_mut();
@@ -1177,7 +1332,7 @@ pub fn verify_control_value_uia(
             let _ = f(elem.as_ptr(), &mut ctrl_type);
         }
         let role = control_type_name(ctrl_type).to_string();
-        if !role.eq_ignore_ascii_case(req.selector.role.trim()) { continue; }
+        if !role.eq_ignore_ascii_case(selector.role.trim()) { continue; }
         diag.role_matches += 1;
 
         let mut is_offscreen: BOOL = 1;
@@ -1261,23 +1416,23 @@ pub fn verify_control_value_uia(
             continue;
         }
 
-        let name_ok = match req.selector.name.as_deref() {
+        let name_ok = match selector.name.as_deref() {
             Some(expected) if !expected.is_empty() => name == expected,
             _ => true,
         };
-        if name_ok && req.selector.name.as_deref().is_some_and(|s| !s.is_empty()) { diag.name_matches += 1; }
+        if name_ok && selector.name.as_deref().is_some_and(|s| !s.is_empty()) { diag.name_matches += 1; }
 
-        let id_ok = match req.selector.automation_id.as_deref() {
+        let id_ok = match selector.automation_id.as_deref() {
             Some(expected) if !expected.is_empty() => automation_id == expected,
             _ => true,
         };
-        if id_ok && req.selector.automation_id.as_deref().is_some_and(|s| !s.is_empty()) { diag.automation_id_matches += 1; }
+        if id_ok && selector.automation_id.as_deref().is_some_and(|s| !s.is_empty()) { diag.automation_id_matches += 1; }
 
-        let bounds_ok = match req.selector.expected_bounds_px.as_ref() {
+        let bounds_ok = match selector.expected_bounds_px.as_ref() {
             Some(exp) => bounds_px == *exp,
             None => true,
         };
-        if bounds_ok && req.selector.expected_bounds_px.is_some() { diag.bounds_matches += 1; }
+        if bounds_ok && selector.expected_bounds_px.is_some() { diag.bounds_matches += 1; }
 
         if name_ok && id_ok && bounds_ok {
             let mut is_enabled: BOOL = 1;
@@ -1305,18 +1460,71 @@ pub fn verify_control_value_uia(
     diag.final_matches = matches.len();
     if matches.is_empty() {
         return Err(format!(
-            "verify_control_value found no matching visible non-password control in hwnd {} ({})",
+            "{op_name} found no matching visible non-password control in hwnd {} ({})",
             window.hwnd, diag.compact_summary()
         ));
     }
     if matches.len() > 1 {
         return Err(format!(
-            "verify_control_value matched {} controls in hwnd {}; refine selector ({})",
+            "{op_name} matched {} controls in hwnd {}; refine selector ({})",
             matches.len(), window.hwnd, diag.compact_summary()
         ));
     }
 
     let matched = matches.pop().unwrap();
+    let req = match mode {
+        SingleControlMode::InspectState => {
+            let mut patterns = ControlPatternStates::default();
+            unsafe {
+                let (hr_tp, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN,
+                );
+                patterns.toggle.pattern_hr = Some(fmt_hr(hr_tp));
+                if let Some(pat) = pat_opt {
+                    patterns.toggle.supported = true;
+                    match smh_windows_uia_patterns::read_toggle_state(pat) {
+                        Ok(st) => {
+                            patterns.toggle.state = Some(st.as_str().to_string());
+                            patterns.toggle.state_hr = Some(fmt_hr(0));
+                        }
+                        Err(hr_st) => {
+                            patterns.toggle.state_hr = Some(fmt_hr(hr_st));
+                        }
+                    }
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+                let (hr_sp, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN,
+                );
+                patterns.selection_item.pattern_hr = Some(fmt_hr(hr_sp));
+                if let Some(pat) = pat_opt {
+                    patterns.selection_item.supported = true;
+                    match smh_windows_uia_patterns::read_is_selected(pat) {
+                        Ok(sel) => {
+                            patterns.selection_item.is_selected = Some(sel);
+                            patterns.selection_item.state_hr = Some(fmt_hr(0));
+                        }
+                        Err(hr_st) => {
+                            patterns.selection_item.state_hr = Some(fmt_hr(hr_st));
+                        }
+                    }
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+            }
+            return Ok(SingleControlOutput::InspectState(ControlStateInspection {
+                window,
+                element: matched.info,
+                patterns,
+                diagnostics: diag,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }));
+        }
+        SingleControlMode::VerifyValue(r) => r,
+    };
     let mut pattern_status = ControlValuePatternStatus::default();
 
     // 1. Primary read: IUIAutomationValuePattern::get_CurrentValue (vtbl[4]).
@@ -1405,7 +1613,7 @@ pub fn verify_control_value_uia(
             let cmp = evaluate_control_value_match(
                 &actual, false, req.expected_value.as_deref(), &req.expected_sha256,
             );
-            Ok(ControlValueVerification {
+            Ok(SingleControlOutput::VerifyValue(ControlValueVerification {
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: cmp.exact_match, normalized_lf_match: cmp.normalized_lf_match,
                 truncated: cmp.truncated, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
@@ -1415,14 +1623,14 @@ pub fn verify_control_value_uia(
                 expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: cmp.actual_sha256, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
-            })
+            }))
         }
         Some((source, BoundedUtf16Decode::Truncated { utf16_units })) => {
             pattern_status.error = Some(format!(
                 "control value exceeded {} byte UTF-8 cap before allocation ({} UTF-16 units)",
                 MAX_VERIFY_VALUE_UTF8_BYTES, utf16_units
             ));
-            Ok(ControlValueVerification {
+            Ok(SingleControlOutput::VerifyValue(ControlValueVerification {
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: true, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
@@ -1432,14 +1640,14 @@ pub fn verify_control_value_uia(
                 expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
-            })
+            }))
         }
         Some((source, BoundedUtf16Decode::InvalidUtf16 { utf16_units })) => {
             pattern_status.error = Some(format!(
                 "control value contains invalid UTF-16 (unpaired surrogate; {} UTF-16 units); failing closed without lossy replacement",
                 utf16_units
             ));
-            Ok(ControlValueVerification {
+            Ok(SingleControlOutput::VerifyValue(ControlValueVerification {
                 window, element: matched.info, value_source: source.to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
@@ -1449,11 +1657,11 @@ pub fn verify_control_value_uia(
                 expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
-            })
+            }))
         }
         None => {
             pattern_status.error = Some("control exposes neither readable ValuePattern nor TextPattern".to_string());
-            Ok(ControlValueVerification {
+            Ok(SingleControlOutput::VerifyValue(ControlValueVerification {
                 window, element: matched.info, value_source: "none".to_string(),
                 exact_match: false, normalized_lf_match: req.expected_value.as_ref().map(|_| false),
                 truncated: false, max_utf8_bytes: MAX_VERIFY_VALUE_UTF8_BYTES,
@@ -1463,7 +1671,7 @@ pub fn verify_control_value_uia(
                 expected_utf8_bytes: req.expected_utf8_bytes,
                 actual_sha256: None, expected_sha256: req.expected_sha256.clone(),
                 pattern_status, diagnostics: diag, elapsed_ms,
-            })
+            }))
         }
     }
 }
@@ -1494,7 +1702,7 @@ mod tests {
                 enabled: true,
                 focused: false,
                 is_offscreen: false,
-                is_password: is_password_probe_redacted(-2147467259, 0),
+                is_password: is_password_probe_redacted(-2147467259, 0), toggle_state: None, is_selected: None,
             },
             RawUiNode {
                 role: "Button".into(),
@@ -1504,7 +1712,7 @@ mod tests {
                 enabled: true,
                 focused: false,
                 is_offscreen: false,
-                is_password: is_password_probe_redacted(0, 0),
+                is_password: is_password_probe_redacted(0, 0), toggle_state: None, is_selected: None,
             },
         ];
         let (nodes, stats) = filter_and_bound_nodes(raw, &InspectWindowOptions::default(), 2, false, 1);

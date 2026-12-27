@@ -169,6 +169,8 @@ fn handle_op(
         "input_batch" => handle_input_batch(backend, session_loader, args),
         "uia_set_value" => handle_uia_set_value(backend, session_loader, args),
         "uia_invoke" => handle_uia_invoke(backend, session_loader, args),
+        "uia_toggle" => handle_uia_toggle(backend, session_loader, args),
+        "uia_select" => handle_uia_select(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -1376,6 +1378,188 @@ fn handle_uia_invoke(
         "foreground_changed": outcome.foreground_changed,
         "element": outcome.element,
         "invoked": true,
+        "diagnostics": outcome.diagnostics,
+        "elapsed_ms": outcome.elapsed_ms
+    }))
+}
+
+fn handle_uia_toggle(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_toggle requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let selector = parse_uia_selector(args)?;
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) =
+            evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight")
+        {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_toggle",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "toggled": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_toggle(
+        &target,
+        &selector,
+        timeout_ms,
+        &preflight,
+        &pre_mutate_recheck,
+    )? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_toggle",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "toggled": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "uia_toggle",
+        "scope": session.scope.as_str(),
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "denied": false,
+        "mutated": true,
+        "toggled": true,
+        "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "toggle_state_before": outcome.toggle_state_before,
+        "toggle_state_after": outcome.toggle_state_after,
+        "state_changed": outcome.state_changed,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics,
+        "elapsed_ms": outcome.elapsed_ms
+    }))
+}
+
+fn handle_uia_select(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_select requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let selector = parse_uia_selector(args)?;
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) =
+            evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight")
+        {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_select",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "selected": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_select(
+        &target,
+        &selector,
+        timeout_ms,
+        &preflight,
+        &pre_mutate_recheck,
+    )? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(),
+                "op": "uia_select",
+                "scope": session.scope.as_str(),
+                "hwnd": target.hwnd,
+                "pid": target.expected_pid,
+                "denied": true,
+                "mutated": false,
+                "selected": false,
+                "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "op": "uia_select",
+        "scope": session.scope.as_str(),
+        "hwnd": verified.hwnd,
+        "pid": verified.pid,
+        "denied": false,
+        "mutated": true,
+        "selected": true,
+        "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "is_selected_before": outcome.is_selected_before,
+        "is_selected_after": outcome.is_selected_after,
+        "state_changed": outcome.state_changed,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
         "diagnostics": outcome.diagnostics,
         "elapsed_ms": outcome.elapsed_ms
     }))
@@ -3674,4 +3858,188 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn uia_toggle_and_select_enforce_patterns_tristate_preflight_and_safety() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = consented_desktop_session;
+
+        // Target 1002 is NOT foreground initially (foreground is 1001).
+        // 1. Tri-state toggle executes strictly one Toggle() per call: off -> on -> indeterminate -> off
+        for (before, after) in [("off", "on"), ("on", "indeterminate"), ("indeterminate", "off")] {
+            let res = handle_op(
+                &mut backend,
+                &desk_sess,
+                "uia_toggle",
+                &json!({
+                    "target": { "hwnd": 1002, "expected_pid": 4343 },
+                    "selector": { "role": "CheckBox", "name": "Enable Sync", "automation_id": "sync_chk" }
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["op"], "uia_toggle");
+            assert_eq!(res["denied"], false);
+            assert_eq!(res["mutated"], true);
+            assert_eq!(res["toggled"], true);
+            assert_eq!(res["was_foreground"], false);
+            assert_eq!(res["foreground_changed"], false);
+            assert_eq!(res["toggle_state_before"], before);
+            assert_eq!(res["toggle_state_after"], after);
+            assert_eq!(res["state_changed"], true);
+            assert_eq!(res["independent_verification_required"], true);
+        }
+
+        // 2. SelectionItem Select() selects Option A (clearing Option B) and is idempotent on repeat
+        let sel_a = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sel_a["op"], "uia_select");
+        assert_eq!(sel_a["denied"], false);
+        assert_eq!(sel_a["mutated"], true);
+        assert_eq!(sel_a["selected"], true);
+        assert_eq!(sel_a["is_selected_before"], false);
+        assert_eq!(sel_a["is_selected_after"], true);
+        assert_eq!(sel_a["state_changed"], true);
+        assert_eq!(sel_a["independent_verification_required"], true);
+
+        let sel_a_again = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sel_a_again["is_selected_before"], true);
+        assert_eq!(sel_a_again["is_selected_after"], true);
+        assert_eq!(sel_a_again["state_changed"], false);
+
+        // Option B was cleared by Option A selection, so selecting B transitions false -> true
+        let sel_b = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "RadioButton", "name": "Option B", "automation_id": "opt_b" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sel_b["is_selected_before"], false);
+        assert_eq!(sel_b["is_selected_after"], true);
+        assert_eq!(sel_b["state_changed"], true);
+
+        // 3. Unsupported pattern fails closed (no click/selection fallback)
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" }
+            }),
+        )
+        .is_err());
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "CheckBox", "name": "Enable Sync", "automation_id": "sync_chk" }
+            }),
+        )
+        .is_err());
+
+        // 4. Ambiguous selector fails closed
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "RadioButton" }
+            }),
+        )
+        .is_err());
+
+        // 5. Stale PID fails closed
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 9999 },
+                "selector": { "role": "CheckBox", "name": "Enable Sync", "automation_id": "sync_chk" }
+            }),
+        )
+        .is_err());
+
+        // 6. Offscreen and disabled controls fail closed
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "CheckBox", "name": "Hidden Toggle", "automation_id": "hidden_chk" }
+            }),
+        )
+        .is_err());
+        assert!(handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "CheckBox", "name": "Disabled Toggle", "automation_id": "disabled_chk" }
+            }),
+        )
+        .is_err());
+
+        // 7. Preflight denial (require_target_foreground and min_session_idle_ms) prevents mutation
+        let events_before = backend.events.len();
+        let denied_fg = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_toggle",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "CheckBox", "name": "Enable Sync", "automation_id": "sync_chk" },
+                "preflight": { "require_target_foreground": true }
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_fg["denied"], true);
+        assert_eq!(denied_fg["mutated"], false);
+        assert_eq!(denied_fg["toggled"], false);
+        assert_eq!(denied_fg["denial"]["reason"], "target_not_foreground");
+
+        backend.session_idle_ms = Some(100);
+        let denied_idle = handle_op(
+            &mut backend,
+            &desk_sess,
+            "uia_select",
+            &json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" },
+                "preflight": { "min_session_idle_ms": 2000 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied_idle["denied"], true);
+        assert_eq!(denied_idle["mutated"], false);
+        assert_eq!(denied_idle["selected"], false);
+        assert_eq!(denied_idle["denial"]["reason"], "session_idle_below_minimum");
+        assert_eq!(backend.events.len(), events_before);
+    }
+
 }

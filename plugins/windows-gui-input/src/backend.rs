@@ -1,7 +1,7 @@
 //! Input backend abstraction and guaranteed hold-release tracker.
 
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSetValueOutcome};
+use crate::uia::{UiaControlSelector, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueOutcome, UiaToggleOutcome};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -274,4 +274,20 @@ pub trait InputBackend {
         preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaInvokeOutcome)>, String>;
+    fn uia_toggle(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaToggleOutcome)>, String>;
+    fn uia_select(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSelectOutcome)>, String>;
 }

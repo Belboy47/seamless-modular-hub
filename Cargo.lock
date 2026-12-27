@@ -650,6 +650,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "smh-windows-uia-patterns",
 ]
 
 [[package]]
@@ -661,6 +662,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smh-windows-uia-patterns",
 ]
 
 [[package]]
@@ -683,6 +685,10 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots 0.26.11",
 ]
+
+[[package]]
+name = "smh-windows-uia-patterns"
+version = "0.1.0"
 
 [[package]]
 name = "socket2"

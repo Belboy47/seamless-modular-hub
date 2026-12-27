@@ -64,6 +64,7 @@ pub struct UiaCandidateSummary {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Default)]
 pub struct UiaResolutionDiagnostics {
     pub traversal_view: String,
     pub dpi_awareness: String,
@@ -142,6 +143,37 @@ pub struct UiaSetValueOutcome {
     pub readback_utf8_bytes: usize,
     pub verified_value_matches: bool,
     pub immediate_readback_matches: bool,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaToggleOutcome {
+    pub element: UiaElementInfo,
+    pub toggle_state_before: String,
+    pub toggle_state_after: String,
+    pub state_changed: bool,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaSelectOutcome {
+    pub element: UiaElementInfo,
+    pub is_selected_before: bool,
+    pub is_selected_after: bool,
+    pub state_changed: bool,
     pub readback_scope: &'static str,
     pub independent_verification_required: bool,
     pub foreground_before_hwnd: u64,
@@ -769,7 +801,128 @@ mod win_uia {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+
+    fn to_local_guid(g: &smh_windows_uia_patterns::ComGuid) -> GUID {
+        GUID { data1: g.data1, data2: g.data2, data3: g.data3, data4: g.data4 }
+    }
+
+    pub fn uia_toggle_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaToggleOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element(
+            hwnd, selector, smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID, &iid, deadline,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_toggle on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support TogglePattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationTogglePattern".to_string())?;
+        let before = unsafe { smh_windows_uia_patterns::read_toggle_state(pat.as_ptr()) }
+            .map_err(|hr| format!("pre-toggle get_CurrentToggleState failed (HRESULT 0x{:08x})", hr as u32))?;
+        pre_mutate_recheck()?;
+        unsafe { smh_windows_uia_patterns::invoke_toggle(pat.as_ptr()) }
+            .map_err(|hr| format!("IUIAutomationTogglePattern::Toggle failed (HRESULT 0x{:08x})", hr as u32))?;
+        let after = unsafe { smh_windows_uia_patterns::read_toggle_state(pat.as_ptr()) }
+            .map_err(|hr| format!("post-toggle get_CurrentToggleState failed (HRESULT 0x{:08x})", hr as u32))?;
+        Ok(UiaToggleOutcome {
+            element: info,
+            toggle_state_before: before.as_str().to_string(),
+            toggle_state_after: after.as_str().to_string(),
+            state_changed: before != after,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn uia_select_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaSelectOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element(
+            hwnd, selector, smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID, &iid, deadline,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_select on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support SelectionItemPattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationSelectionItemPattern".to_string())?;
+        let before = unsafe { smh_windows_uia_patterns::read_is_selected(pat.as_ptr()) }
+            .map_err(|hr| format!("pre-select get_CurrentIsSelected failed (HRESULT 0x{:08x})", hr as u32))?;
+        pre_mutate_recheck()?;
+        unsafe { smh_windows_uia_patterns::invoke_select(pat.as_ptr()) }
+            .map_err(|hr| format!("IUIAutomationSelectionItemPattern::Select failed (HRESULT 0x{:08x})", hr as u32))?;
+        let after = unsafe { smh_windows_uia_patterns::read_is_selected(pat.as_ptr()) }
+            .map_err(|hr| format!("post-select get_CurrentIsSelected failed (HRESULT 0x{:08x})", hr as u32))?;
+        Ok(UiaSelectOutcome {
+            element: info,
+            is_selected_before: before,
+            is_selected_after: after,
+            state_changed: before != after,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 #[cfg(windows)]
-pub use win_uia::{uia_invoke_native, uia_set_value_native};
+pub use win_uia::{uia_invoke_native, uia_select_native, uia_set_value_native, uia_toggle_native};
+

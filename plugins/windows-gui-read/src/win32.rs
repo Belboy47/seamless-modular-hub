@@ -3,7 +3,7 @@
 //! errors on non-Windows hosts. Mutating input operations are intentionally absent.
 
 use crate::codec::RawRgbImage;
-use crate::uia::{ControlValueVerification, InspectWindowOptions, VerifyControlValueRequest, WindowTextInspection};
+use crate::uia::{ControlStateInspection, ControlValueVerification, InspectControlStateRequest, InspectWindowOptions, VerifyControlValueRequest, WindowTextInspection};
 use serde::{Deserialize, Serialize};
 
 /// Maximum single-axis capture dimension in physical pixels (covers up to 8K).
@@ -118,6 +118,11 @@ pub trait GuiBackend {
         hwnd: u64,
         req: &VerifyControlValueRequest,
     ) -> Result<ControlValueVerification, String>;
+    fn inspect_control_state(
+        &self,
+        hwnd: u64,
+        req: &InspectControlStateRequest,
+    ) -> Result<ControlStateInspection, String>;
 }
 
 pub struct RealWindowsBackend;
@@ -161,6 +166,14 @@ impl GuiBackend for RealWindowsBackend {
         _hwnd: u64,
         _req: &VerifyControlValueRequest,
     ) -> Result<ControlValueVerification, String> {
+        Err("unsupported platform: windows_gui_read requires Windows".to_string())
+    }
+
+    fn inspect_control_state(
+        &self,
+        _hwnd: u64,
+        _req: &InspectControlStateRequest,
+    ) -> Result<ControlStateInspection, String> {
         Err("unsupported platform: windows_gui_read requires Windows".to_string())
     }
 }
@@ -809,6 +822,21 @@ mod win_impl {
             hwnd_val: u64,
             req: &VerifyControlValueRequest,
         ) -> Result<ControlValueVerification, String> {
+            let window = resolve_verified_window_info(hwnd_val, req.expected_pid)?;
+            crate::uia::verify_control_value_uia(window, req)
+        }
+
+        fn inspect_control_state(
+            &self,
+            hwnd_val: u64,
+            req: &InspectControlStateRequest,
+        ) -> Result<ControlStateInspection, String> {
+            let window = resolve_verified_window_info(hwnd_val, req.expected_pid)?;
+            crate::uia::inspect_control_state_uia(window, req)
+        }
+    }
+
+    fn resolve_verified_window_info(hwnd_val: u64, expected_pid: u32) -> Result<WindowInfo, String> {
             set_per_monitor_dpi_aware();
             let hwnd = hwnd_val as usize as HWND;
             if unsafe { IsWindow(hwnd) == 0 } {
@@ -822,10 +850,9 @@ mod win_impl {
             }
             let mut pid: DWORD = 0;
             unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-            if pid != req.expected_pid {
+            if pid != expected_pid {
                 return Err(format!(
-                    "window hwnd {hwnd_val} pid mismatch: expected {}, actual {pid}",
-                    req.expected_pid
+                    "window hwnd {hwnd_val} pid mismatch: expected {expected_pid}, actual {pid}"
                 ));
             }
             let mut rect = RECT::default();
@@ -870,7 +897,6 @@ mod win_impl {
                 is_minimized: false,
                 is_visible: true,
             };
-            crate::uia::verify_control_value_uia(window, req)
-        }
+            Ok(window)
     }
 }

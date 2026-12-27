@@ -65,6 +65,7 @@ fn handle_op(
         "capture_screen" => handle_capture(backend, args, staging_dir),
         "inspect_window_text" => handle_inspect_window_text(backend, args),
         "verify_control_value" => handle_verify_control_value(backend, args),
+        "inspect_control_state" => handle_inspect_control_state(backend, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -487,6 +488,12 @@ fn handle_inspect_window_text(
         },
     };
 
+    let include_control_states = match args.get("include_control_states") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("include_control_states must be a boolean".into()),
+    };
+
     let opts = uia::InspectWindowOptions {
         expected_pid,
         max_nodes,
@@ -494,6 +501,7 @@ fn handle_inspect_window_text(
         max_total_chars,
         timeout_ms,
         include_offscreen,
+        include_control_states,
     };
 
     let result = backend.inspect_window_text(hwnd, &opts)?;
@@ -662,6 +670,122 @@ fn handle_verify_control_value(
         "actual_sha256": res.actual_sha256,
         "expected_sha256": res.expected_sha256,
         "pattern_status": res.pattern_status,
+        "diagnostics": res.diagnostics,
+        "elapsed_ms": res.elapsed_ms,
+    }))
+}
+
+fn handle_inspect_control_state(
+    backend: &dyn GuiBackend,
+    args: &Value,
+) -> Result<Value, String> {
+    let target_obj = args.get("target").and_then(Value::as_object);
+    let hwnd = args
+        .get("hwnd")
+        .or_else(|| target_obj.and_then(|t| t.get("hwnd")))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            "inspect_control_state requires positive integer hwnd (top-level or under target.hwnd)"
+                .to_string()
+        })?;
+    let expected_pid = args
+        .get("expected_pid")
+        .or_else(|| target_obj.and_then(|t| t.get("expected_pid")))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0 && v <= u32::MAX as u64)
+        .map(|v| v as u32)
+        .ok_or_else(|| {
+            "inspect_control_state requires positive 32-bit integer expected_pid (top-level or under target.expected_pid)"
+                .to_string()
+        })?;
+
+    let scope_env = env::var("SMH_GUI_INPUT_SCOPE").ok();
+    let allowed_hwnd_env = env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok();
+    let allowed_pid_env = env::var("SMH_GUI_INPUT_ALLOWED_PID").ok();
+    let scope_pid = enforce_window_scope_with_env(
+        hwnd,
+        scope_env.as_deref(),
+        allowed_hwnd_env.as_deref(),
+        allowed_pid_env.as_deref(),
+    )?;
+    if let Some(sp) = scope_pid {
+        if sp != expected_pid {
+            return Err(format!(
+                "expected_pid {expected_pid} is outside single_window scope (allowed pid {sp})"
+            ));
+        }
+    }
+
+    let sel_obj = args
+        .get("selector")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "inspect_control_state requires a selector object".to_string())?;
+    let role = sel_obj
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = match sel_obj.get("name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or("selector.name must be a string")?.to_string()),
+    };
+    let automation_id = match sel_obj.get("automation_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or("selector.automation_id must be a string")?
+                .to_string(),
+        ),
+    };
+    let expected_bounds_px = match sel_obj.get("expected_bounds_px") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let b = v
+                .as_object()
+                .ok_or("selector.expected_bounds_px must be an object")?;
+            let x = b.get("x").and_then(Value::as_i64).ok_or("expected_bounds_px.x must be integer")? as i32;
+            let y = b.get("y").and_then(Value::as_i64).ok_or("expected_bounds_px.y must be integer")? as i32;
+            let width = b.get("width").and_then(Value::as_u64).ok_or("expected_bounds_px.width must be integer")? as u32;
+            let height = b.get("height").and_then(Value::as_u64).ok_or("expected_bounds_px.height must be integer")? as u32;
+            Some(win32::RectPx { x, y, width, height })
+        }
+    };
+    let selector = uia::UiaControlSelector {
+        role,
+        name,
+        automation_id,
+        expected_bounds_px,
+    };
+    selector.validate()?;
+
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => uia::DEFAULT_TIMEOUT_MS,
+        Some(v) => {
+            let ms = v.as_u64().ok_or("timeout_ms must be integer")?;
+            if !(uia::MIN_TIMEOUT_MS..=uia::HARD_TIMEOUT_MS).contains(&ms) {
+                return Err(format!(
+                    "timeout_ms must be within {}..={}",
+                    uia::MIN_TIMEOUT_MS,
+                    uia::HARD_TIMEOUT_MS
+                ));
+            }
+            ms
+        }
+    };
+
+    let req = uia::InspectControlStateRequest {
+        expected_pid,
+        selector,
+        timeout_ms,
+    };
+    let res = backend.inspect_control_state(hwnd, &req)?;
+    Ok(json!({
+        "backend": backend.backend_kind(),
+        "coordinate_space": "physical_pixels",
+        "window": res.window,
+        "element": res.element,
+        "patterns": res.patterns,
         "diagnostics": res.diagnostics,
         "elapsed_ms": res.elapsed_ms,
     }))
@@ -1027,6 +1151,13 @@ mod tests {
             ) -> Result<crate::uia::ControlValueVerification, String> {
                 Err("unused".into())
             }
+            fn inspect_control_state(
+                &self,
+                _hwnd: u64,
+                _req: &crate::uia::InspectControlStateRequest,
+            ) -> Result<crate::uia::ControlStateInspection, String> {
+                Err("unused".into())
+            }
         }
 
         let neg_stage = temp_stage_dir("neg_desktop");
@@ -1059,7 +1190,7 @@ mod tests {
         assert_eq!(res["window"]["hwnd"], 1001);
         assert_eq!(res["window"]["pid"], 4242);
         assert_eq!(res["stats"]["redacted_password_nodes"], 2);
-        assert_eq!(res["stats"]["returned_nodes"], 4);
+        assert_eq!(res["stats"]["returned_nodes"], 7);
         assert_eq!(res["stats"]["truncated"], false);
         let serialized = res.to_string();
         assert!(!serialized.contains("top-secret-password-123"));
@@ -1114,7 +1245,7 @@ mod tests {
         assert_eq!(compact["format"], "compact");
         assert_eq!(compact["window"]["hwnd"], 1001);
         assert_eq!(compact["stats"]["redacted_password_nodes"], 2);
-        assert_eq!(compact["stats"]["returned_nodes"], 4);
+        assert_eq!(compact["stats"]["returned_nodes"], 7);
         assert!(compact.get("nodes").is_none());
         let text = compact["nodes_text"].as_str().unwrap();
         assert!(text.contains("Document [110,130,280,140] \"Synthetic Conversation\""));
@@ -1489,5 +1620,97 @@ mod tests {
         )
         .unwrap_err();
         assert!(png_err.contains("only supported when format is 'jpeg'"));
+    }
+
+    #[test]
+    fn inspect_control_state_and_optional_tree_states() {
+        let backend = mock::MockGuiBackend;
+        
+        // Default inspect_window_text omits toggle_state / is_selected (no full-tree overhead by default).
+        let tree_default = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "expected_pid": 4242, "format": "compact" }),
+            None,
+        )
+        .unwrap();
+        let txt_def = tree_default["nodes_text"].as_str().unwrap();
+        assert!(!txt_def.contains("toggle="), "default should omit toggle state: {txt_def}");
+        assert!(!txt_def.contains("selected="), "default should omit selection state: {txt_def}");
+
+        // Opt-in include_control_states: true exposes bounded toggle/selection states.
+        let tree_states = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "expected_pid": 4242, "format": "compact", "include_control_states": true }),
+            None,
+        )
+        .unwrap();
+        let txt_st = tree_states["nodes_text"].as_str().unwrap();
+        assert!(txt_st.contains("toggle=indeterminate"), "txt={txt_st}");
+        assert!(txt_st.contains("selected=false"), "txt={txt_st}");
+        assert!(txt_st.contains("selected=true"), "txt={txt_st}");
+
+        // Exact inspect_control_state on tri-state CheckBox.
+        let chk = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "selector": { "role": "CheckBox", "name": "Enable Sync" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(chk["patterns"]["toggle"]["supported"], true);
+        assert_eq!(chk["patterns"]["toggle"]["state"], "indeterminate");
+        assert_eq!(chk["patterns"]["selection_item"]["supported"], false);
+
+        // Exact inspect_control_state on SelectionItem RadioButton.
+        let rad = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "selector": { "role": "RadioButton", "name": "Option B" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rad["patterns"]["selection_item"]["supported"], true);
+        assert_eq!(rad["patterns"]["selection_item"]["is_selected"], true);
+        assert_eq!(rad["patterns"]["toggle"]["supported"], false);
+
+        // Unsupported control (Edit) reports both patterns unsupported cleanly.
+        let ed = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "selector": { "role": "Edit", "name": "Ask ChatGPT" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ed["patterns"]["toggle"]["supported"], false);
+        assert_eq!(ed["patterns"]["selection_item"]["supported"], false);
+
+        // Ambiguous RadioButton, offscreen CheckBox, password Edit, and PID mismatch fail closed.
+        assert!(handle_op(&backend, "inspect_control_state", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "selector": { "role": "RadioButton" }
+        }), None).is_err());
+        assert!(handle_op(&backend, "inspect_control_state", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "selector": { "role": "CheckBox", "name": "Hidden Option" }
+        }), None).is_err());
+        assert!(handle_op(&backend, "inspect_control_state", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "selector": { "role": "Edit", "name": "Secret Password" }
+        }), None).is_err());
+        assert!(handle_op(&backend, "inspect_control_state", &json!({
+            "target": { "hwnd": 1001, "expected_pid": 9999 },
+            "selector": { "role": "CheckBox", "name": "Enable Sync" }
+        }), None).is_err());
     }
 }

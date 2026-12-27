@@ -7,7 +7,7 @@ use crate::backend::{
     SessionActivityStatus, UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{is_password_like_control, truncate_diag_label, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaResolutionDiagnostics, UiaSetValueOutcome, MAX_DIAGNOSTIC_CANDIDATES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
+use crate::uia::{is_password_like_control, truncate_diag_label, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeOutcome, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueOutcome, UiaToggleOutcome, MAX_DIAGNOSTIC_CANDIDATES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -39,6 +39,12 @@ pub struct MockUiaControl {
     pub supports_invoke: bool,
     pub value: String,
     pub simulate_readback_mismatch: bool,
+    pub supports_toggle: bool,
+    pub toggle_state: String,
+    pub tri_state_toggle: bool,
+    pub supports_selection_item: bool,
+    pub is_selected: bool,
+    pub selection_group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,8 @@ pub enum MockEvent {
     ClipboardSet { utf8_bytes: usize, utf16_units: usize }, // intentionally omits raw text
     UiaSetValue { hwnd: u64, automation_id: String, utf8_bytes: usize },
     UiaInvoke { hwnd: u64, automation_id: String },
+    UiaToggle { hwnd: u64, automation_id: String },
+    UiaSelect { hwnd: u64, automation_id: String },
 }
 
 pub struct MockInputBackend {
@@ -236,6 +244,12 @@ impl MockInputBackend {
                     supports_invoke: false,
                     value: String::new(),
                     simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -251,6 +265,12 @@ impl MockInputBackend {
                     supports_invoke: false,
                     value: String::new(),
                     simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -266,6 +286,12 @@ impl MockInputBackend {
                     supports_invoke: false,
                     value: "locked".into(),
                     simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -281,6 +307,12 @@ impl MockInputBackend {
                     supports_invoke: true,
                     value: String::new(),
                     simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -296,6 +328,117 @@ impl MockInputBackend {
                     supports_invoke: true,
                     value: String::new(),
                     simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "CheckBox".into(),
+                    name: "Enable Sync".into(),
+                    automation_id: "sync_chk".into(),
+                    bounds_px: RectPx { x: 2020, y: 390, width: 180, height: 32 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                    supports_toggle: true,
+                    toggle_state: "off".into(),
+                    tri_state_toggle: true,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "CheckBox".into(),
+                    name: "Hidden Toggle".into(),
+                    automation_id: "hidden_chk".into(),
+                    bounds_px: RectPx { x: 2020, y: 430, width: 180, height: 32 },
+                    is_enabled: true,
+                    is_offscreen: true,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                    supports_toggle: true,
+                    toggle_state: "off".into(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "CheckBox".into(),
+                    name: "Disabled Toggle".into(),
+                    automation_id: "disabled_chk".into(),
+                    bounds_px: RectPx { x: 2020, y: 470, width: 180, height: 32 },
+                    is_enabled: false,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                    supports_toggle: true,
+                    toggle_state: "off".into(),
+                    tri_state_toggle: false,
+                    supports_selection_item: false,
+                    is_selected: false,
+                    selection_group: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "RadioButton".into(),
+                    name: "Option A".into(),
+                    automation_id: "opt_a".into(),
+                    bounds_px: RectPx { x: 2020, y: 510, width: 140, height: 32 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: true,
+                    is_selected: false,
+                    selection_group: Some("opts".into()),
+                },
+                MockUiaControl {
+                    hwnd: 1002,
+                    role: "RadioButton".into(),
+                    name: "Option B".into(),
+                    automation_id: "opt_b".into(),
+                    bounds_px: RectPx { x: 2170, y: 510, width: 140, height: 32 },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_password: false,
+                    supports_value: false,
+                    is_read_only: false,
+                    supports_invoke: false,
+                    value: String::new(),
+                    simulate_readback_mismatch: false,
+                    supports_toggle: false,
+                    toggle_state: String::new(),
+                    tri_state_toggle: false,
+                    supports_selection_item: true,
+                    is_selected: true,
+                    selection_group: Some("opts".into()),
                 },
             ],
         }
@@ -997,5 +1140,256 @@ impl InputBackend for MockInputBackend {
                 elapsed_ms: 1,
             },
         )))
+    }
+
+    fn uia_toggle(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaToggleOutcome)>, String> {
+        if self.locked_desktop {
+            return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
+        }
+        let win = self
+            .windows
+            .iter()
+            .find(|w| w.hwnd == target.hwnd)
+            .ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?
+            .clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated {
+            return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd));
+        }
+        if win.pid != target.expected_pid {
+            return Err(format!(
+                "target window hwnd {} pid mismatch: actual {}, expected {}",
+                target.hwnd, win.pid, target.expected_pid
+            ));
+        }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget {
+            hwnd: win.hwnd,
+            pid: win.pid,
+            class_name: win.class_name.clone(),
+            title: win.title.clone(),
+            bounds_px: win.bounds_px,
+        };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let mut diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            ..Default::default()
+        };
+        let mut matching_indices = Vec::new();
+        for (idx, c) in self.uia_controls.iter().enumerate() {
+            if c.hwnd != target.hwnd { continue; }
+            diag.total_descendants += 1;
+            if !c.role.eq_ignore_ascii_case(selector.role.trim()) { continue; }
+            diag.role_matches += 1;
+            if c.is_offscreen { diag.offscreen_or_hr_skipped += 1; continue; }
+            if c.is_password || is_password_like_control(&c.role, &c.name) {
+                diag.password_or_hr_skipped += 1;
+                continue;
+            }
+            if let Some(ref n) = selector.name {
+                if !n.is_empty() && c.name != *n { continue; }
+                if !n.is_empty() { diag.name_matches += 1; }
+            }
+            if let Some(ref id) = selector.automation_id {
+                if !id.is_empty() && c.automation_id != *id { continue; }
+                if !id.is_empty() { diag.automation_id_matches += 1; }
+            }
+            if let Some(ref b) = selector.expected_bounds_px {
+                if c.bounds_px != *b { continue; }
+                diag.bounds_matches += 1;
+            }
+            matching_indices.push(idx);
+        }
+        diag.final_matches = matching_indices.len();
+        if matching_indices.is_empty() {
+            return Err(format!("no matching visible non-password UIA control found in hwnd {} ({})", target.hwnd, diag.compact_summary()));
+        }
+        if matching_indices.len() > 1 {
+            return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
+        }
+        let idx = matching_indices[0];
+        {
+            let ctrl = &self.uia_controls[idx];
+            if is_password_like_control(&ctrl.role, &ctrl.name) {
+                return Err("refused uia_toggle on password-like control".to_string());
+            }
+            if !ctrl.is_enabled {
+                return Err("target UIA control is disabled".to_string());
+            }
+            if !ctrl.supports_toggle {
+                return Err("target UIA control does not support TogglePattern".to_string());
+            }
+        }
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.pre_mutate_activity_override.clone().unwrap_or_else(|| self.session_activity_status());
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let ctrl = &mut self.uia_controls[idx];
+        let before = ctrl.toggle_state.clone();
+        let after = if ctrl.tri_state_toggle {
+            match before.as_str() {
+                "off" => "on",
+                "on" => "indeterminate",
+                _ => "off",
+            }
+        } else if before == "on" { "off" } else { "on" }.to_string();
+        ctrl.toggle_state = after.clone();
+        let info = UiaElementInfo {
+            role: ctrl.role.clone(),
+            name: ctrl.name.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            bounds_px: ctrl.bounds_px,
+        };
+        self.events.push(MockEvent::UiaToggle { hwnd: target.hwnd, automation_id: info.automation_id.clone() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaToggleOutcome {
+            element: info,
+            state_changed: before != after,
+            toggle_state_before: before,
+            toggle_state_after: after,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: fg_before,
+            foreground_after_hwnd: fg_after,
+            foreground_changed: fg_before != fg_after,
+            diagnostics: diag,
+            elapsed_ms: 1,
+        })))
+    }
+
+    fn uia_select(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSelectOutcome)>, String> {
+        if self.locked_desktop {
+            return Err("interactive desktop is unavailable, locked, or on a secure desktop".to_string());
+        }
+        let win = self
+            .windows
+            .iter()
+            .find(|w| w.hwnd == target.hwnd)
+            .ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?
+            .clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated {
+            return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd));
+        }
+        if win.pid != target.expected_pid {
+            return Err(format!(
+                "target window hwnd {} pid mismatch: actual {}, expected {}",
+                target.hwnd, win.pid, target.expected_pid
+            ));
+        }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget {
+            hwnd: win.hwnd,
+            pid: win.pid,
+            class_name: win.class_name.clone(),
+            title: win.title.clone(),
+            bounds_px: win.bounds_px,
+        };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let mut diag = UiaResolutionDiagnostics {
+            traversal_view: UIA_TRAVERSAL_VIEW.to_string(),
+            dpi_awareness: UIA_DPI_AWARENESS.to_string(),
+            ..Default::default()
+        };
+        let mut matching_indices = Vec::new();
+        for (idx, c) in self.uia_controls.iter().enumerate() {
+            if c.hwnd != target.hwnd { continue; }
+            diag.total_descendants += 1;
+            if !c.role.eq_ignore_ascii_case(selector.role.trim()) { continue; }
+            diag.role_matches += 1;
+            if c.is_offscreen { diag.offscreen_or_hr_skipped += 1; continue; }
+            if c.is_password || is_password_like_control(&c.role, &c.name) {
+                diag.password_or_hr_skipped += 1;
+                continue;
+            }
+            if let Some(ref n) = selector.name {
+                if !n.is_empty() && c.name != *n { continue; }
+                if !n.is_empty() { diag.name_matches += 1; }
+            }
+            if let Some(ref id) = selector.automation_id {
+                if !id.is_empty() && c.automation_id != *id { continue; }
+                if !id.is_empty() { diag.automation_id_matches += 1; }
+            }
+            if let Some(ref b) = selector.expected_bounds_px {
+                if c.bounds_px != *b { continue; }
+                diag.bounds_matches += 1;
+            }
+            matching_indices.push(idx);
+        }
+        diag.final_matches = matching_indices.len();
+        if matching_indices.is_empty() {
+            return Err(format!("no matching visible non-password UIA control found in hwnd {} ({})", target.hwnd, diag.compact_summary()));
+        }
+        if matching_indices.len() > 1 {
+            return Err(format!("ambiguous UIA selector matched {} controls in hwnd {}", matching_indices.len(), target.hwnd));
+        }
+        let idx = matching_indices[0];
+        let group = {
+            let ctrl = &self.uia_controls[idx];
+            if is_password_like_control(&ctrl.role, &ctrl.name) {
+                return Err("refused uia_select on password-like control".to_string());
+            }
+            if !ctrl.is_enabled {
+                return Err("target UIA control is disabled".to_string());
+            }
+            if !ctrl.supports_selection_item {
+                return Err("target UIA control does not support SelectionItemPattern".to_string());
+            }
+            ctrl.selection_group.clone()
+        };
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.pre_mutate_activity_override.clone().unwrap_or_else(|| self.session_activity_status());
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let before = self.uia_controls[idx].is_selected;
+        if let Some(ref g) = group {
+            for c in &mut self.uia_controls {
+                if c.hwnd == target.hwnd && c.selection_group.as_deref() == Some(g.as_str()) {
+                    c.is_selected = false;
+                }
+            }
+        }
+        self.uia_controls[idx].is_selected = true;
+        let after = self.uia_controls[idx].is_selected;
+        let info = UiaElementInfo {
+            role: self.uia_controls[idx].role.clone(),
+            name: self.uia_controls[idx].name.clone(),
+            automation_id: self.uia_controls[idx].automation_id.clone(),
+            bounds_px: self.uia_controls[idx].bounds_px,
+        };
+        self.events.push(MockEvent::UiaSelect { hwnd: target.hwnd, automation_id: info.automation_id.clone() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaSelectOutcome {
+            element: info,
+            is_selected_before: before,
+            is_selected_after: after,
+            state_changed: before != after,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: fg_before,
+            foreground_after_hwnd: fg_after,
+            foreground_changed: fg_before != fg_after,
+            diagnostics: diag,
+            elapsed_ms: 1,
+        })))
     }
 }
