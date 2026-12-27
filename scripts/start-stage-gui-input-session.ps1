@@ -3,13 +3,20 @@
 .SYNOPSIS
     DEV-ONLY opt-in local launcher for SMH staging native GUI input sessions.
 .DESCRIPTION
-    Reuses persistent paired device identity across restarts, supports configurable
-    session durations up to the native 30-minute (1800s) ceiling, live local renewal
-    (-Renew) without restarting or re-pairing, instant local stop (-Stop), and fast
-    status checks (-Status). Production defaults remain unchanged and fail closed.
+    Reuses persistent paired device identity across restarts. By default, local
+    operator-started staging sessions use process-bound lifetime (owner_bound):
+    consent remains valid indefinitely while this interactive foreground launcher
+    terminal remains alive, and terminates immediately on Ctrl+C, terminal close
+    (via Win32 Job Object JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), explicit -Stop, or
+    owner process death/PID reuse. Optional -Timed mode retains legacy finite-TTL
+    leases (60-1800s) with -Renew for compatibility. Production defaults remain
+    unchanged and fail closed.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Start')]
 param(
+    [Parameter(ParameterSetName = 'Start')]
+    [switch]$Timed,
+
     [Parameter(ParameterSetName = 'Start')]
     [Parameter(ParameterSetName = 'Renew')]
     [ValidateRange(60, 1800)]
@@ -54,6 +61,7 @@ param(
 
     [string]$KeyDir = (Join-Path $env:LOCALAPPDATA '.smh\keys'),
     [string]$StopFile = (Join-Path $env:TEMP 'smh-gui-stop.flag'),
+    [string]$OwnerFile = (Join-Path $env:TEMP 'smh-gui-owner.json'),
     [string]$ExpiresFile = (Join-Path $env:TEMP 'smh-gui-expires.txt'),
 
     [Parameter(ParameterSetName = 'Renew', Mandatory = $true)]
@@ -78,16 +86,163 @@ function Get-DeviceKeyPath {
     return (Join-Path $Dir "$hex.key")
 }
 
+if (-not ('SmhOwnerLifetime' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class SmhOwnerLifetime {
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint SYNCHRONIZE = 0x00100000;
+    private const uint WAIT_TIMEOUT = 0x00000102;
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint infoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static ulong GetProcessCreationTime100ns(int pid) {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+        if (h == IntPtr.Zero) return 0;
+        try {
+            FILETIME c, e, k, u;
+            if (!GetProcessTimes(h, out c, out e, out k, out u)) return 0;
+            return (((ulong)c.dwHighDateTime) << 32) | c.dwLowDateTime;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    public static bool IsProcessAliveWithCreationTime(int pid, ulong expectedCreationTime) {
+        if (pid <= 0 || expectedCreationTime == 0) return false;
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, (uint)pid);
+        if (h == IntPtr.Zero) return false;
+        try {
+            if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) return false;
+            FILETIME c, e, k, u;
+            if (!GetProcessTimes(h, out c, out e, out k, out u)) return false;
+            ulong actual = (((ulong)c.dwHighDateTime) << 32) | c.dwLowDateTime;
+            return actual != 0 && actual == expectedCreationTime;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    public static IntPtr CreateKillOnCloseJob() {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        uint len = (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, len)) {
+            CloseHandle(job);
+            return IntPtr.Zero;
+        }
+        return job;
+    }
+
+    public static bool AssignProcessToJob(IntPtr job, IntPtr procHandle) {
+        if (job == IntPtr.Zero || procHandle == IntPtr.Zero) return false;
+        return AssignProcessToJobObject(job, procHandle);
+    }
+
+    public static void CloseJob(IntPtr job) {
+        if (job != IntPtr.Zero) {
+            CloseHandle(job);
+        }
+    }
+}
+"@
+}
+
+function Inspect-OwnerMarker {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $obj = (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop) | ConvertFrom-Json
+        if ($obj.version -ne 1 -or $obj.mode -ne 'owner_bound') {
+            return @{ state = 'malformed'; pid = 0 }
+        }
+        $opid = [int]$obj.owner_pid
+        $oct = [uint64]$obj.owner_creation_time_100ns
+        $alive = [SmhOwnerLifetime]::IsProcessAliveWithCreationTime($opid, $oct)
+        return @{ state = $(if ($alive) { 'active' } else { 'stale' }); pid = $opid }
+    } catch {
+        return @{ state = 'malformed'; pid = 0 }
+    }
+}
+
 if ($Stop) {
     $stopParent = Split-Path -Parent $StopFile
     if (-not [string]::IsNullOrWhiteSpace($stopParent) -and (Test-Path -LiteralPath $stopParent -PathType Container)) {
         New-Item -ItemType File -Path $StopFile -Force | Out-Null
     }
-    if (Test-Path -LiteralPath $ExpiresFile -PathType Leaf) {
-        Remove-Item -LiteralPath $ExpiresFile -Force -ErrorAction SilentlyContinue
+    foreach ($marker in @($OwnerFile, $ExpiresFile)) {
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        }
     }
-    Write-Host "STOPPED: emergency stop flag created ($StopFile) and active lease file removed." -ForegroundColor Red
-    Write-Host "Native input is halted immediately. Press Ctrl+C in the launcher terminal to exit smh-client (paired identity is preserved)." -ForegroundColor Yellow
+    Write-Host "STOPPED: emergency stop flag created ($StopFile) and active owner/lease markers removed." -ForegroundColor Red
+    Write-Host "Native input is halted immediately. Close the launcher terminal or press Ctrl+C to exit smh-client (paired identity is preserved)." -ForegroundColor Yellow
     exit 0
 }
 
@@ -99,13 +254,22 @@ if ($Renew) {
     if ($clientProcs.Count -eq 0) {
         throw "Cannot renew: smh-client is not running. Start a session first."
     }
+    $ownerInfo = Inspect-OwnerMarker -Path $OwnerFile
+    if ($null -ne $ownerInfo -and -not (Test-Path -LiteralPath $ExpiresFile -PathType Leaf)) {
+        if ($ownerInfo.state -eq 'active') {
+            Write-Host "NO RENEWAL NEEDED: session is owner-bound (owner PID=$($ownerInfo.pid)) and stays valid indefinitely while the launcher terminal remains open." -ForegroundColor Green
+            Write-Host "Use -Stop or close that launcher terminal / press Ctrl+C to end the session." -ForegroundColor Cyan
+            exit 0
+        }
+        throw "Cannot renew: owner-bound session marker is $($ownerInfo.state) (owner PID=$($ownerInfo.pid)). Start a fresh session."
+    }
     if (-not (Test-Path -LiteralPath $ExpiresFile -PathType Leaf)) {
-        throw "Cannot renew: no active session lease file found ($ExpiresFile). Start a session first."
+        throw "Cannot renew: no active timed session lease file found ($ExpiresFile). Start a session first."
     }
     $expUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
     $expiresAt = [int64]$expUtc.ToUnixTimeSeconds()
     [System.IO.File]::WriteAllText($ExpiresFile, "$expiresAt`n", $utf8NoBom)
-    Write-Host "RENEWED: native input lease extended by $TtlSeconds s (until UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))." -ForegroundColor Green
+    Write-Host "RENEWED (timed mode): native input lease extended by $TtlSeconds s (until UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))." -ForegroundColor Green
     exit 0
 }
 
@@ -114,25 +278,35 @@ if ($Status) {
     $keyPath = Get-DeviceKeyPath -Dir $KeyDir -Addr $HubAddress -Id $DeviceId
     $hasKey = Test-Path -LiteralPath $keyPath -PathType Leaf
     $stopEngaged = Test-Path -LiteralPath $StopFile
-    $leaseText = 'none'
-    if (Test-Path -LiteralPath $ExpiresFile -PathType Leaf) {
+    $ownerInfo = Inspect-OwnerMarker -Path $OwnerFile
+    $hasExpires = Test-Path -LiteralPath $ExpiresFile -PathType Leaf
+    $lifetimeText = 'none'
+    if ($null -ne $ownerInfo -and $hasExpires) {
+        $lifetimeText = 'CONFLICTING (both owner marker and timed lease exist; failing closed)'
+    } elseif ($null -ne $ownerInfo) {
+        $lifetimeText = switch ($ownerInfo.state) {
+            'active' { "owner_bound ACTIVE (owner PID=$($ownerInfo.pid), remaining_secs=unlimited while launcher terminal stays open)" }
+            'stale'  { "owner_bound STALE (owner PID=$($ownerInfo.pid) is dead or reused; failing closed)" }
+            default  { 'owner_bound MALFORMED (failing closed)' }
+        }
+    } elseif ($hasExpires) {
         $raw = (Get-Content -LiteralPath $ExpiresFile -Raw -ErrorAction SilentlyContinue).Trim()
         [int64]$expVal = 0
         if ([int64]::TryParse($raw, [ref]$expVal)) {
             $rem = $expVal - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             if ($rem -gt 0) {
-                $leaseText = "active (${rem}s remaining)"
+                $lifetimeText = "timed ACTIVE (${rem}s remaining)"
             } else {
-                $leaseText = 'expired'
+                $lifetimeText = 'timed EXPIRED'
             }
         } else {
-            $leaseText = 'malformed'
+            $lifetimeText = 'timed MALFORMED'
         }
     }
     $pids = if ($clientProcs.Count -gt 0) { ($clientProcs | ForEach-Object { $_.Id }) -join ',' } else { 'not running' }
     Write-Host "smh-client PID(s) : $pids"
     Write-Host "Persistent key    : $(if ($hasKey) { 'present (' + $keyPath + ')' } else { 'not created yet (first launch will print PAIR code once)' })"
-    Write-Host "Native lease      : $leaseText"
+    Write-Host "Native lifetime   : $lifetimeText"
     Write-Host "Emergency stop    : $(if ($stopEngaged) { 'ENGAGED (' + $StopFile + ')' } else { 'clear' })"
     exit 0
 }
@@ -191,7 +365,7 @@ if ($Terminal) {
     $resolvedTerminalRoot = (Resolve-Path -LiteralPath $rawRoot).ProviderPath
 }
 
-foreach ($f in @($StopFile, $ExpiresFile)) {
+foreach ($f in @($StopFile, $OwnerFile, $ExpiresFile)) {
     $parent = Split-Path -Parent $f
     if ([string]::IsNullOrWhiteSpace($parent) -or -not (Test-Path -LiteralPath $parent -PathType Container)) {
         throw "Parent directory does not exist for: $f"
@@ -271,7 +445,11 @@ if ($guiEnabled) {
         Write-Host " GUI Scope    : WINDOW (pinned target)"
         Write-Host " Pinned Target: PID=$targetPidVal | HWND=$targetHwndVal | Title='$targetTitle'"
     }
-    Write-Host " Initial Lease: $TtlSeconds s (UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))"
+    if ($Timed) {
+        Write-Host " Lifetime Mode: TIMED ($TtlSeconds s; UTC $($expUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')) | Local $($expUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')))"
+    } else {
+        Write-Host " Lifetime Mode: OWNER-BOUND (owner PID=$PID; valid indefinitely while this terminal stays open; Job Object kill-on-close active)" -ForegroundColor Green
+    }
 } else {
     Write-Host " GUI Plugins  : disabled (-NoGui)"
 }
@@ -280,9 +458,11 @@ if ($Terminal) {
     Write-Host " PluginTimeout: $PluginTimeoutMs ms (run_command max: 50000 ms; use start_job/job_status/read_job_output/cancel_job for long builds)"
 }
 Write-Host "------------------------------------------------------------------"
-if ($guiEnabled) {
-    Write-Host " RENEW (while running, no restart/re-pair):" -ForegroundColor Green
+if ($guiEnabled -and $Timed) {
+    Write-Host " RENEW (timed mode only, while running):" -ForegroundColor Green
     Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Renew"
+} elseif ($guiEnabled) {
+    Write-Host " LIFETIME     : No timed renewal needed; close this terminal or press Ctrl+C to end." -ForegroundColor Green
 }
 Write-Host " STOP (immediate halt):" -ForegroundColor Red
 Write-Host "   .\scripts\start-stage-gui-input-session.ps1 -Stop   (or press Ctrl+C here)"
@@ -318,6 +498,7 @@ $consentVars = @(
     'SMH_GUI_INPUT_ALLOW_NATIVE',
     'SMH_GUI_INPUT_ALLOWED_HWND',
     'SMH_GUI_INPUT_ALLOWED_PID',
+    'SMH_GUI_INPUT_SESSION_OWNER_FILE',
     'SMH_GUI_INPUT_EXPIRES_FILE',
     'SMH_GUI_INPUT_STOP_FILE',
     'SMH_TERMINAL_ENABLE',
@@ -326,6 +507,7 @@ $consentVars = @(
     'SMH_KEY_DIR'
 )
 
+$jobHandle = [IntPtr]::Zero
 try {
     Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $plugRoot | Out-Null
@@ -353,9 +535,34 @@ try {
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $inputDir 'plugin.json'), $inputManifest, $utf8NoBom)
 
-        # Write transient local lease file (re-read live by plugin for frictionless renewal)
-        $startExpUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
-        [System.IO.File]::WriteAllText($ExpiresFile, "$([int64]$startExpUtc.ToUnixTimeSeconds())`n", $utf8NoBom)
+        # Clear any stale marker from a prior mode so owner-bound and timed never conflict
+        Remove-Item -LiteralPath $OwnerFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $ExpiresFile -Force -ErrorAction SilentlyContinue
+        Remove-Item 'Env:SMH_GUI_INPUT_SESSION_OWNER_FILE' -ErrorAction SilentlyContinue
+        Remove-Item 'Env:SMH_GUI_INPUT_EXPIRES_FILE' -ErrorAction SilentlyContinue
+        Remove-Item 'Env:SMH_GUI_INPUT_EXPIRES_AT' -ErrorAction SilentlyContinue
+
+        if ($Timed) {
+            # Explicit legacy timed compatibility mode
+            $startExpUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
+            [System.IO.File]::WriteAllText($ExpiresFile, "$([int64]$startExpUtc.ToUnixTimeSeconds())`n", $utf8NoBom)
+            $env:SMH_GUI_INPUT_EXPIRES_FILE = $ExpiresFile
+        } else {
+            # Default STEP-49L operator-owned process-bound lifetime (no mandatory TTL)
+            $ownerCreationTime = [SmhOwnerLifetime]::GetProcessCreationTime100ns($PID)
+            if ($ownerCreationTime -eq 0) {
+                throw "Failed to read GetProcessTimes creation timestamp for launcher PID $PID; refusing to start unverified owner-bound session."
+            }
+            $ownerJson = (@{
+                version = 1
+                mode = 'owner_bound'
+                owner_pid = [uint32]$PID
+                owner_creation_time_100ns = [uint64]$ownerCreationTime
+                started_at = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            } | ConvertTo-Json -Compress)
+            [System.IO.File]::WriteAllText($OwnerFile, "$ownerJson`n", $utf8NoBom)
+            $env:SMH_GUI_INPUT_SESSION_OWNER_FILE = $OwnerFile
+        }
 
         $env:SMH_GUI_INPUT_SCOPE = $guiScope
         $env:SMH_GUI_INPUT_CONSENT = '1'
@@ -367,7 +574,6 @@ try {
             Remove-Item 'Env:SMH_GUI_INPUT_ALLOWED_HWND' -ErrorAction SilentlyContinue
             Remove-Item 'Env:SMH_GUI_INPUT_ALLOWED_PID' -ErrorAction SilentlyContinue
         }
-        $env:SMH_GUI_INPUT_EXPIRES_FILE = $ExpiresFile
         $env:SMH_GUI_INPUT_STOP_FILE = $StopFile
     }
 
@@ -403,15 +609,39 @@ try {
         $clientArgs.Add($plugName)
     }
 
-    Write-Host "Starting smh-client (profile: $Profile; persistent key dir: $KeyDir; plugins: $($enabledPluginNames -join ', '))..." -ForegroundColor Green
-    & $clientExe @clientArgs
+    $lifetimeSummary = if ($Timed) { "timed (${TtlSeconds}s)" } else { "owner_bound (owner PID=$PID, unlimited while this terminal stays open)" }
+    Write-Host "Starting smh-client (profile: $Profile; lifetime: $lifetimeSummary; persistent key dir: $KeyDir; plugins: $($enabledPluginNames -join ', '))..." -ForegroundColor Green
+
+    $jobHandle = [SmhOwnerLifetime]::CreateKillOnCloseJob()
+    if ($jobHandle -eq [IntPtr]::Zero) {
+        throw "Failed to create Win32 Kill-On-Close Job Object for child lifetime enforcement."
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $clientExe
+    $psi.Arguments = (($clientArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false
+    $childProc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $childProc) {
+        throw "Failed to start smh-client process ($clientExe)."
+    }
+    if (-not [SmhOwnerLifetime]::AssignProcessToJob($jobHandle, $childProc.Handle)) {
+        try { $childProc.Kill() } catch {}
+        throw "Failed to assign smh-client (PID=$($childProc.Id)) to Kill-On-Close Job Object; aborted fail-closed."
+    }
+    $childProc.WaitForExit()
 }
 finally {
+    if ($null -ne $jobHandle -and $jobHandle -ne [IntPtr]::Zero) {
+        [SmhOwnerLifetime]::CloseJob($jobHandle)
+    }
     foreach ($v in $consentVars) {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $plugRoot) {
         Remove-Item -LiteralPath $plugRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $OwnerFile) {
+        Remove-Item -LiteralPath $OwnerFile -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $ExpiresFile) {
         Remove-Item -LiteralPath $ExpiresFile -Force -ErrorAction SilentlyContinue
@@ -419,5 +649,5 @@ finally {
     if (Test-Path -LiteralPath $StopFile) {
         Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue
     }
-    Write-Host "Cleaned up transient consent env vars, lease file, temp plugin dir, and stop file (paired key preserved)." -ForegroundColor Cyan
+    Write-Host "Cleaned up transient consent env vars, owner/lease markers, Job Object, temp plugin dir, and stop file (paired key preserved)." -ForegroundColor Cyan
 }

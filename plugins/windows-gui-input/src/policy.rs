@@ -608,15 +608,54 @@ pub fn validate_scroll_deltas(delta_x: i64, delta_y: i64) -> Result<(i32, i32), 
     Ok((delta_x as i32, delta_y as i32))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifetimeMode {
+    Unconfigured,
+    OwnerBound,
+    Timed,
+}
+
+impl SessionLifetimeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::OwnerBound => "owner_bound",
+            Self::Timed => "timed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnerProcessIdentity {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerLivenessStatus {
+    AliveVerified,
+    NotRunning,
+    PidReused,
+    Unverifiable,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalOperatorSession {
     pub scope: SessionScope,
+    pub lifetime_mode: SessionLifetimeMode,
     pub consent_granted: bool,
     pub stop_engaged: bool,
     pub stop_file_path: Option<String>,
     pub stop_file_usable: bool,
     pub expires_at: Option<u64>,
     pub expires_file_path: Option<String>,
+    pub owner_file_path: Option<String>,
+    pub owner_identity: Option<OwnerProcessIdentity>,
+    pub owner_liveness: Option<OwnerLivenessStatus>,
     pub allowed_hwnd: Option<u64>,
     pub allowed_pid: Option<u32>,
     pub native_execution_allowed: bool,
@@ -812,6 +851,179 @@ fn inspect_expires_file(path_opt: Option<&str>, errors: &mut Vec<String>) -> Opt
     }
 }
 
+const MAX_OWNER_FILE_BYTES: u64 = 512;
+
+fn inspect_owner_file(path_opt: Option<&str>, errors: &mut Vec<String>) -> Option<OwnerProcessIdentity> {
+    let raw = path_opt?;
+    let p = Path::new(raw);
+    if p.file_name().is_none() {
+        errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE must point to a file path, not a directory".to_string());
+        return None;
+    }
+    match fs::metadata(p) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE points to a directory, not an owner marker file".to_string());
+                return None;
+            }
+            if meta.len() > MAX_OWNER_FILE_BYTES {
+                errors.push(format!("SMH_GUI_INPUT_SESSION_OWNER_FILE exceeds maximum allowed size ({MAX_OWNER_FILE_BYTES} bytes)"));
+                return None;
+            }
+        }
+        Err(e) => {
+            errors.push(format!("SMH_GUI_INPUT_SESSION_OWNER_FILE is missing or inaccessible: {e}"));
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity((MAX_OWNER_FILE_BYTES + 1) as usize);
+    let read_res = fs::File::open(p).and_then(|f| f.take(MAX_OWNER_FILE_BYTES + 1).read_to_end(&mut buf));
+    if let Err(e) = read_res {
+        errors.push(format!("SMH_GUI_INPUT_SESSION_OWNER_FILE could not be read: {e}"));
+        return None;
+    }
+    if buf.len() as u64 > MAX_OWNER_FILE_BYTES {
+        errors.push(format!("SMH_GUI_INPUT_SESSION_OWNER_FILE exceeds maximum allowed size ({MAX_OWNER_FILE_BYTES} bytes)"));
+        return None;
+    }
+    let text = match std::str::from_utf8(&buf) {
+        Ok(t) => t.trim(),
+        Err(_) => {
+            errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE is not valid UTF-8".to_string());
+            return None;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("malformed SMH_GUI_INPUT_SESSION_OWNER_FILE JSON: {e}"));
+            return None;
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE must contain a JSON object".to_string());
+        return None;
+    };
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "version" | "mode" | "owner_pid" | "owner_creation_time_100ns" | "started_at") {
+            errors.push(format!("unsupported SMH_GUI_INPUT_SESSION_OWNER_FILE field: {k}"));
+            return None;
+        }
+    }
+    if obj.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE requires version=1".to_string());
+        return None;
+    }
+    if obj.get("mode").and_then(|v| v.as_str()) != Some("owner_bound") {
+        errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE requires mode='owner_bound'".to_string());
+        return None;
+    }
+    let pid = match obj.get("owner_pid").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE requires positive u32 owner_pid".to_string());
+            return None;
+        }
+    };
+    let creation_time_100ns = match obj.get("owner_creation_time_100ns").and_then(|v| v.as_u64()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE requires positive u64 owner_creation_time_100ns".to_string());
+            return None;
+        }
+    };
+    let started_at = match obj.get("started_at") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                errors.push("SMH_GUI_INPUT_SESSION_OWNER_FILE started_at must be a positive integer".to_string());
+                return None;
+            }
+        },
+    };
+    Some(OwnerProcessIdentity { pid, creation_time_100ns, started_at })
+}
+
+#[cfg(windows)]
+pub fn verify_owner_process_liveness(owner: &OwnerProcessIdentity) -> OwnerLivenessStatus {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0); }
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn GetProcessTimes(
+            handle: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, owner.pid) };
+    if raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_ACCESS_DENIED {
+            OwnerLivenessStatus::Unverifiable
+        } else {
+            OwnerLivenessStatus::NotRunning
+        };
+    }
+    let _guard = HandleGuard(raw);
+
+    let wait = unsafe { WaitForSingleObject(raw, 0) };
+    if wait == WAIT_OBJECT_0 {
+        return OwnerLivenessStatus::NotRunning;
+    }
+    if wait != WAIT_TIMEOUT {
+        return OwnerLivenessStatus::Unverifiable;
+    }
+
+    let mut creation = FileTime::default();
+    let mut exit_t = FileTime::default();
+    let mut kernel_t = FileTime::default();
+    let mut user_t = FileTime::default();
+    let ok = unsafe { GetProcessTimes(raw, &mut creation, &mut exit_t, &mut kernel_t, &mut user_t) };
+    if ok == 0 {
+        return OwnerLivenessStatus::Unverifiable;
+    }
+    let actual = ((creation.high as u64) << 32) | (creation.low as u64);
+    if actual == 0 || actual != owner.creation_time_100ns {
+        return OwnerLivenessStatus::PidReused;
+    }
+    OwnerLivenessStatus::AliveVerified
+}
+
+#[cfg(not(windows))]
+pub fn verify_owner_process_liveness(_owner: &OwnerProcessIdentity) -> OwnerLivenessStatus {
+    OwnerLivenessStatus::Unverifiable
+}
+
 impl LocalOperatorSession {
     /// Reads operator-controlled local environment and stop-switch / lease files.
     /// Remote agents cannot set or override these controls via plugin RPC.
@@ -821,17 +1033,19 @@ impl LocalOperatorSession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        Self::from_raw_with_scope(
+        Self::from_raw_with_owner_probe(
             env::var("SMH_GUI_INPUT_SCOPE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_CONSENT").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP").ok().as_deref(),
             env::var("SMH_GUI_INPUT_STOP_FILE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_EXPIRES_AT").ok().as_deref(),
             env::var("SMH_GUI_INPUT_EXPIRES_FILE").ok().as_deref(),
+            env::var("SMH_GUI_INPUT_SESSION_OWNER_FILE").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOWED_HWND").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOWED_PID").ok().as_deref(),
             env::var("SMH_GUI_INPUT_ALLOW_NATIVE").ok().as_deref(),
             now_secs,
+            &verify_owner_process_liveness,
         )
     }
 
@@ -888,6 +1102,7 @@ impl LocalOperatorSession {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw_with_scope(
         scope_raw: Option<&str>,
@@ -901,10 +1116,40 @@ impl LocalOperatorSession {
         allow_native_raw: Option<&str>,
         now_secs: u64,
     ) -> Self {
+        Self::from_raw_with_owner_probe(
+            scope_raw,
+            consent_raw,
+            stop_raw,
+            stop_file_raw,
+            expires_raw,
+            expires_file_raw,
+            None,
+            allowed_hwnd_raw,
+            allowed_pid_raw,
+            allow_native_raw,
+            now_secs,
+            &verify_owner_process_liveness,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw_with_owner_probe(
+        scope_raw: Option<&str>,
+        consent_raw: Option<&str>,
+        stop_raw: Option<&str>,
+        stop_file_raw: Option<&str>,
+        expires_raw: Option<&str>,
+        expires_file_raw: Option<&str>,
+        owner_file_raw: Option<&str>,
+        allowed_hwnd_raw: Option<&str>,
+        allowed_pid_raw: Option<&str>,
+        allow_native_raw: Option<&str>,
+        now_secs: u64,
+        owner_probe: &dyn Fn(&OwnerProcessIdentity) -> OwnerLivenessStatus,
+    ) -> Self {
         let mut config_errors = Vec::new();
         let scope = parse_scope_env(scope_raw, &mut config_errors);
-        let consent_granted =
-            parse_bool_env("SMH_GUI_INPUT_CONSENT", consent_raw, &mut config_errors);
+        let consent_granted = parse_bool_env("SMH_GUI_INPUT_CONSENT", consent_raw, &mut config_errors);
         let stop_env = parse_bool_env("SMH_GUI_INPUT_STOP", stop_raw, &mut config_errors);
         let stop_file_path = stop_file_raw
             .map(str::trim)
@@ -912,38 +1157,54 @@ impl LocalOperatorSession {
             .map(ToString::to_string);
         let (stop_file_present, stop_file_usable) =
             inspect_stop_file(stop_file_path.as_deref(), &mut config_errors);
+
+        let owner_file_path = owner_file_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let expires_file_path = expires_file_raw
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let expires_at = if expires_file_path.is_some() {
-            inspect_expires_file(expires_file_path.as_deref(), &mut config_errors)
-        } else {
-            parse_nonzero_u64_env("SMH_GUI_INPUT_EXPIRES_AT", expires_raw, &mut config_errors)
-        };
-        let allowed_hwnd = parse_nonzero_u64_env(
-            "SMH_GUI_INPUT_ALLOWED_HWND",
-            allowed_hwnd_raw,
-            &mut config_errors,
-        );
-        let allowed_pid = parse_nonzero_u32_env(
-            "SMH_GUI_INPUT_ALLOWED_PID",
-            allowed_pid_raw,
-            &mut config_errors,
-        );
-        let native_execution_allowed = parse_bool_env(
-            "SMH_GUI_INPUT_ALLOW_NATIVE",
-            allow_native_raw,
-            &mut config_errors,
-        );
+        let has_expires_env = expires_raw.map(str::trim).filter(|s| !s.is_empty()).is_some();
+
+        let (lifetime_mode, expires_at, owner_identity, owner_liveness) =
+            if owner_file_path.is_some() && (expires_file_path.is_some() || has_expires_env) {
+                config_errors.push(
+                    "conflicting session lifetime controls: cannot combine SMH_GUI_INPUT_SESSION_OWNER_FILE with timed expiry env vars".to_string(),
+                );
+                (SessionLifetimeMode::Unconfigured, None, None, None)
+            } else if owner_file_path.is_some() {
+                let identity = inspect_owner_file(owner_file_path.as_deref(), &mut config_errors);
+                let liveness = identity.as_ref().map(owner_probe);
+                (SessionLifetimeMode::OwnerBound, None, identity, liveness)
+            } else if expires_file_path.is_some() || has_expires_env {
+                let exp = if expires_file_path.is_some() {
+                    inspect_expires_file(expires_file_path.as_deref(), &mut config_errors)
+                } else {
+                    parse_nonzero_u64_env("SMH_GUI_INPUT_EXPIRES_AT", expires_raw, &mut config_errors)
+                };
+                (SessionLifetimeMode::Timed, exp, None, None)
+            } else {
+                (SessionLifetimeMode::Unconfigured, None, None, None)
+            };
+
+        let allowed_hwnd = parse_nonzero_u64_env("SMH_GUI_INPUT_ALLOWED_HWND", allowed_hwnd_raw, &mut config_errors);
+        let allowed_pid = parse_nonzero_u32_env("SMH_GUI_INPUT_ALLOWED_PID", allowed_pid_raw, &mut config_errors);
+        let native_execution_allowed = parse_bool_env("SMH_GUI_INPUT_ALLOW_NATIVE", allow_native_raw, &mut config_errors);
+
         Self {
             scope,
+            lifetime_mode,
             consent_granted,
             stop_engaged: stop_env || stop_file_present,
             stop_file_path,
             stop_file_usable,
             expires_at,
             expires_file_path,
+            owner_file_path,
+            owner_identity,
+            owner_liveness,
             allowed_hwnd,
             allowed_pid,
             native_execution_allowed,
@@ -953,7 +1214,40 @@ impl LocalOperatorSession {
     }
 
     pub fn remaining_secs(&self) -> Option<u64> {
-        self.expires_at.map(|exp| exp.saturating_sub(self.now_secs))
+        match self.lifetime_mode {
+            SessionLifetimeMode::Timed => self.expires_at.map(|exp| exp.saturating_sub(self.now_secs)),
+            SessionLifetimeMode::OwnerBound | SessionLifetimeMode::Unconfigured => None,
+        }
+    }
+
+    pub fn owner_alive(&self) -> Option<bool> {
+        match self.lifetime_mode {
+            SessionLifetimeMode::OwnerBound => {
+                Some(self.owner_liveness == Some(OwnerLivenessStatus::AliveVerified))
+            }
+            SessionLifetimeMode::Timed | SessionLifetimeMode::Unconfigured => None,
+        }
+    }
+
+    fn validate_owner_bound_liveness(&self) -> Result<(), String> {
+        let Some(ref owner) = self.owner_identity else {
+            return Err("owner-bound native session is missing a valid local owner marker".to_string());
+        };
+        match self.owner_liveness {
+            Some(OwnerLivenessStatus::AliveVerified) => Ok(()),
+            Some(OwnerLivenessStatus::NotRunning) => Err(format!(
+                "local operator owner process (PID {}) is no longer running; session ended",
+                owner.pid
+            )),
+            Some(OwnerLivenessStatus::PidReused) => Err(format!(
+                "local operator owner PID {} was reused (creation time mismatch); failing closed",
+                owner.pid
+            )),
+            Some(OwnerLivenessStatus::Unverifiable) | None => Err(format!(
+                "local operator owner process (PID {}) could not be verified; failing closed",
+                owner.pid
+            )),
+        }
     }
 
     /// Validates native session readiness (without checking a specific RPC target).
@@ -981,23 +1275,34 @@ impl LocalOperatorSession {
                     .to_string(),
             );
         }
-        let exp = self.expires_at.ok_or_else(|| {
-            "native input requires a finite future SMH_GUI_INPUT_EXPIRES_AT (unix epoch seconds)"
-                .to_string()
-        })?;
-        if self.now_secs >= exp {
-            return Err("local operator input session has expired".to_string());
-        }
-        if exp.saturating_sub(self.now_secs) > MAX_NATIVE_SESSION_SECS {
-            return Err(format!(
-                "SMH_GUI_INPUT_EXPIRES_AT exceeds maximum native session horizon ({MAX_NATIVE_SESSION_SECS} s)"
-            ));
-        }
         if self.stop_file_path.is_none() || !self.stop_file_usable {
             return Err(
                 "native input requires a usable local SMH_GUI_INPUT_STOP_FILE path (existing accessible parent directory)"
                     .to_string(),
             );
+        }
+        match self.lifetime_mode {
+            SessionLifetimeMode::OwnerBound => self.validate_owner_bound_liveness()?,
+            SessionLifetimeMode::Timed => {
+                let exp = self.expires_at.ok_or_else(|| {
+                    "native input in timed mode requires a finite future SMH_GUI_INPUT_EXPIRES_AT (unix epoch seconds)"
+                        .to_string()
+                })?;
+                if self.now_secs >= exp {
+                    return Err("local operator input session has expired".to_string());
+                }
+                if exp.saturating_sub(self.now_secs) > MAX_NATIVE_SESSION_SECS {
+                    return Err(format!(
+                        "SMH_GUI_INPUT_EXPIRES_AT exceeds maximum native session horizon ({MAX_NATIVE_SESSION_SECS} s)"
+                    ));
+                }
+            }
+            SessionLifetimeMode::Unconfigured => {
+                return Err(
+                    "native input requires either a local owner-bound session (SMH_GUI_INPUT_SESSION_OWNER_FILE) or an explicit finite SMH_GUI_INPUT_EXPIRES_AT / SMH_GUI_INPUT_EXPIRES_FILE"
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -1026,6 +1331,8 @@ impl LocalOperatorSession {
         }
         if require_native_session {
             self.validate_native_session_controls()?;
+        } else if self.lifetime_mode == SessionLifetimeMode::OwnerBound {
+            self.validate_owner_bound_liveness()?;
         } else if let Some(exp) = self.expires_at {
             if self.now_secs >= exp {
                 return Err("local operator input session has expired".to_string());
@@ -1056,6 +1363,8 @@ impl LocalOperatorSession {
         }
         if require_native_session {
             self.validate_native_session_controls()?;
+        } else if self.lifetime_mode == SessionLifetimeMode::OwnerBound {
+            self.validate_owner_bound_liveness()?;
         } else if let Some(exp) = self.expires_at {
             if self.now_secs >= exp {
                 return Err("local operator input session has expired".to_string());

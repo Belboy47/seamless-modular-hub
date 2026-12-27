@@ -195,3 +195,29 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 - **Activating `staging-opt` (when operator chooses to restart)**: Stop the running staging hub/client, ensure `target/staging-opt` is built (`cargo build --profile staging-opt --workspace --locked --offline`), and launch with `-Profile staging-opt` so both hub/client and plugin manifests point to `target/staging-opt`.
 - **Queued (not dropped)**: `STEP-49B` (snapshot refs) and `STEP-49C` (incremental deltas).
 
+## STEP-49L: Operator-Owned GUI Session Lifetime (Process-Bound Default)
+
+### Research and Own-vs-Reuse Judgment
+- **Official Microsoft references**:
+  - `JOBOBJECT_BASIC_LIMIT_INFORMATION` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `0x2000`): `https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information`
+  - Win32 Job Objects (`CreateJobObject`, `SetInformationJobObject`, `AssignProcessToJobObject`): `https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects`
+  - `GetProcessTimes` kernel `FILETIME` creation timestamp for PID-reuse-safe identity (`PID + creation_time_100ns`): `https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes`
+  - Console control signals (`SetConsoleCtrlHandler` / `CTRL_CLOSE_EVENT`): `https://learn.microsoft.com/en-us/windows/console/handlerroutine`
+- **Own vs. reuse**: PowerShell 5.1 has no built-in Job Object cmdlet, and SMH plugins are `--locked --offline` Rust binaries with zero external Win32 wrapper crates. We implement minimal, direct Win32 `kernel32.dll` FFI in `plugins/windows-gui-input/src/policy.rs` (`OpenProcess`, `WaitForSingleObject(0)`, `GetProcessTimes`, RAII `CloseHandle`) and an inline C# `Add-Type` `SmhOwnerLifetime` helper in `scripts/start-stage-gui-input-session.ps1`.
+
+### Implemented Behavior
+- **Default `owner_bound` lifetime (no mandatory 1800s TTL)**:
+  - The local interactive foreground launcher writes `SMH_GUI_INPUT_SESSION_OWNER_FILE` (`smh-gui-owner.json`: `version=1`, `mode="owner_bound"`, `owner_pid`, `owner_creation_time_100ns`, `started_at`) and launches `smh-client.exe` assigned to an unnamed Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  - Consent remains valid indefinitely while the original interactive foreground launcher process stays alive, and ends immediately on Ctrl+C, terminal close (even when PowerShell `finally` cannot run, because closing the Job Object handle terminates child processes), explicit `-Stop`, owner death, or PID reuse.
+  - Remote callers cannot set, write, or renew `SMH_GUI_INPUT_SESSION_OWNER_FILE` or any local consent control.
+- **Fail-closed plugin verification (`windows-gui-input`)**:
+  - Re-validates `SMH_GUI_INPUT_SESSION_OWNER_FILE` on every RPC and pre-mutation recheck: missing, directory, >512 bytes, malformed JSON, unknown fields, zero PID/creation time, conflicting owner+timed env vars, `WaitForSingleObject(0) != WAIT_TIMEOUT` (`not_running`), `GetProcessTimes` creation-time mismatch (`pid_reused`), or inaccessible handle (`unverifiable`) all fail closed.
+  - `session_status` reports `lifetime_mode` (`"owner_bound"` | `"timed"` | `"unconfigured"`), `remaining_secs: null` and `expires_at: null` when unlimited (`owner_bound`), `owner_file_configured`, `owner_pid`, `owner_alive`, and `owner_liveness`.
+- **Optional `-Timed` compatibility mode**:
+  - Passing `-Timed [-TtlSeconds 60..1800]` retains legacy finite-TTL leases and `-Renew`.
+  - In default `owner_bound` mode, `-Renew` reports that renewal is not needed while the owner is alive (or fails closed if stale); `-Stop` writes the stop flag and removes both owner and lease markers; `-Status` inspects live owner liveness (`PID + creation_time_100ns`) or timed lease status.
+- **Activation (no live restart performed in STEP-49L)**:
+  - When ready to switch from the existing timed session to owner-bound mode: stop the current staging terminal (`Ctrl+C` or `-Stop`), rebuild if needed (`cargo build --profile staging-opt --workspace --locked --offline` or `debug`), and run:
+    - `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt` (or `-Profile debug`).
+- **Queued (not dropped)**: `STEP-49B` (snapshot refs) and `STEP-49C` (incremental deltas).
+

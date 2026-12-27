@@ -115,6 +115,27 @@ fn handle_op(
         "session_status" => {
             let session = session_loader();
             let native_check = session.validate_native_session_controls();
+            let bounds = json!({
+                "max_text_chars": MAX_TEXT_CHARS,
+                "max_key_repeat": MAX_KEY_REPEAT,
+                "max_clicks": MAX_CLICKS,
+                "max_hold_ms": MAX_HOLD_MS,
+                "max_delay_ms": MAX_DELAY_MS,
+                "default_native_type_delay_ms": DEFAULT_NATIVE_TYPE_DELAY_MS,
+                "min_native_type_delay_ms": MIN_NATIVE_TYPE_DELAY_MS,
+                "max_op_duration_ms": MAX_OP_DURATION_MS,
+                "max_scroll_delta": MAX_SCROLL_DELTA,
+                "max_events_per_op": MAX_EVENTS_PER_OP,
+                "max_drag_points": MAX_DRAG_POINTS,
+                "max_drag_steps": MAX_DRAG_STEPS,
+                "default_native_drag_step_delay_ms": DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
+                "max_modifiers": MAX_MODIFIERS,
+                "max_native_session_secs": MAX_NATIVE_SESSION_SECS,
+                "max_clipboard_bytes": MAX_CLIPBOARD_BYTES,
+                "max_batch_steps": MAX_BATCH_STEPS,
+                "max_batch_step_delay_ms": MAX_BATCH_STEP_DELAY_MS,
+                "max_preflight_idle_ms": MAX_PREFLIGHT_IDLE_MS
+            });
             Ok(json!({
                 "backend": backend.backend_kind(),
                 "scope": session.scope.as_str(),
@@ -128,33 +149,18 @@ fn handle_op(
                 "stop_engaged": session.stop_engaged,
                 "stop_file_configured": session.stop_file_path.is_some(),
                 "stop_file_usable": session.stop_file_usable,
+                "lifetime_mode": session.lifetime_mode.as_str(),
                 "expires_at": session.expires_at,
                 "expires_file_configured": session.expires_file_path.is_some(),
+                "owner_file_configured": session.owner_file_path.is_some(),
+                "owner_pid": session.owner_identity.as_ref().map(|o| o.pid),
+                "owner_alive": session.owner_alive(),
+                "owner_liveness": session.owner_liveness,
                 "remaining_secs": session.remaining_secs(),
                 "allowed_hwnd": session.allowed_hwnd,
                 "allowed_pid": session.allowed_pid,
                 "config_errors": session.config_errors,
-                "bounds": {
-                    "max_text_chars": MAX_TEXT_CHARS,
-                    "max_key_repeat": MAX_KEY_REPEAT,
-                    "max_clicks": MAX_CLICKS,
-                    "max_hold_ms": MAX_HOLD_MS,
-                    "max_delay_ms": MAX_DELAY_MS,
-                    "default_native_type_delay_ms": DEFAULT_NATIVE_TYPE_DELAY_MS,
-                    "min_native_type_delay_ms": MIN_NATIVE_TYPE_DELAY_MS,
-                    "max_op_duration_ms": MAX_OP_DURATION_MS,
-                    "max_scroll_delta": MAX_SCROLL_DELTA,
-                    "max_events_per_op": MAX_EVENTS_PER_OP,
-                    "max_drag_points": MAX_DRAG_POINTS,
-                    "max_drag_steps": MAX_DRAG_STEPS,
-                    "default_native_drag_step_delay_ms": DEFAULT_NATIVE_DRAG_STEP_DELAY_MS,
-                    "max_modifiers": MAX_MODIFIERS,
-                    "max_native_session_secs": MAX_NATIVE_SESSION_SECS,
-                    "max_clipboard_bytes": MAX_CLIPBOARD_BYTES,
-                    "max_batch_steps": MAX_BATCH_STEPS,
-                    "max_batch_step_delay_ms": MAX_BATCH_STEP_DELAY_MS,
-                    "max_preflight_idle_ms": MAX_PREFLIGHT_IDLE_MS
-                }
+                "bounds": bounds
             }))
         }
         "focus_window" => handle_focus_window(backend, session_loader, args),
@@ -1743,13 +1749,24 @@ fn main() {
         )
     {
         // Obvious local operator terminal indication (never logs typed text or args).
+        let lifetime_label = match session_init.lifetime_mode {
+            policy::SessionLifetimeMode::OwnerBound => format!(
+                "owner_bound(owner_pid={},unlimited)",
+                session_init.owner_identity.as_ref().map(|o| o.pid).unwrap_or(0)
+            ),
+            policy::SessionLifetimeMode::Timed => format!(
+                "timed(remaining_secs={})",
+                session_init.remaining_secs().unwrap_or(0)
+            ),
+            policy::SessionLifetimeMode::Unconfigured => "unconfigured".to_string(),
+        };
         let _ = writeln!(
             io::stderr(),
-            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: scope={} op={op} pinned_hwnd={} pinned_pid={} remaining_secs={} stop_file={} (create stop file to halt immediately)",
+            "[windows_gui_input] LOCAL NATIVE SESSION ACTIVE: scope={} lifetime={} op={op} pinned_hwnd={} pinned_pid={} stop_file={} (create stop file or close launcher terminal to halt immediately)",
             session_init.scope.as_str(),
+            lifetime_label,
             session_init.allowed_hwnd.unwrap_or(0),
             session_init.allowed_pid.unwrap_or(0),
-            session_init.remaining_secs().unwrap_or(0),
             session_init.stop_file_path.as_deref().unwrap_or("<unset>"),
         );
     }
@@ -1786,12 +1803,16 @@ mod tests {
     fn consented_session() -> LocalOperatorSession {
         LocalOperatorSession {
             scope: SessionScope::Window,
+            lifetime_mode: policy::SessionLifetimeMode::Unconfigured,
             consent_granted: true,
             stop_engaged: false,
             stop_file_path: None,
             stop_file_usable: false,
             expires_at: None,
             expires_file_path: None,
+            owner_file_path: None,
+            owner_identity: None,
+            owner_liveness: None,
             allowed_hwnd: None,
             allowed_pid: None,
             native_execution_allowed: false,
@@ -4388,6 +4409,149 @@ Line 2",
         ] {
             assert!(handle_op(&mut backend, &sess, "uia_invoke", &bad).is_err());
         }
+    }
+
+    #[test]
+    fn owner_bound_session_lifetime_fails_closed_on_death_pid_reuse_stale_and_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "smh-step49l-owner-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stop_file = dir.join("stop.flag");
+        let owner_file = dir.join("owner.json");
+        let expires_file = dir.join("expires.txt");
+
+        let valid_owner_json = r#"{"version":1,"mode":"owner_bound","owner_pid":42424,"owner_creation_time_100ns":134000000000000000,"started_at":1700000000}"#;
+        std::fs::write(&owner_file, valid_owner_json).unwrap();
+
+        let make_sess = |now_secs: u64, probe: &dyn Fn(&policy::OwnerProcessIdentity) -> policy::OwnerLivenessStatus| {
+            LocalOperatorSession::from_raw_with_owner_probe(
+                Some("desktop"),
+                Some("1"),
+                None,
+                Some(stop_file.to_str().unwrap()),
+                None,
+                None,
+                Some(owner_file.to_str().unwrap()),
+                None,
+                None,
+                Some("1"),
+                now_secs,
+                probe,
+            )
+        };
+
+        // 1. Active owner-bound session remains valid indefinitely (well past 1800s) with remaining_secs = None
+        let alive_sess = make_sess(1_700_100_000, &|_| policy::OwnerLivenessStatus::AliveVerified);
+        assert_eq!(alive_sess.lifetime_mode, policy::SessionLifetimeMode::OwnerBound);
+        assert_eq!(alive_sess.remaining_secs(), None);
+        assert_eq!(alive_sess.expires_at, None);
+        assert_eq!(alive_sess.owner_alive(), Some(true));
+        assert!(alive_sess.validate_native_session_controls().is_ok());
+
+        let mut backend = MockInputBackend::new(false, None);
+        let status = handle_op(&mut backend, &|| alive_sess.clone(), "session_status", &json!({})).unwrap();
+        assert_eq!(status["lifetime_mode"], "owner_bound");
+        assert!(status["remaining_secs"].is_null());
+        assert!(status["expires_at"].is_null());
+        assert_eq!(status["owner_file_configured"], true);
+        assert_eq!(status["owner_pid"], 42424);
+        assert_eq!(status["owner_alive"], true);
+        assert_eq!(status["owner_liveness"], "alive_verified");
+        assert_eq!(status["native_session_valid"], true);
+
+        // 2. Simulated owner death fails closed
+        let dead_sess = make_sess(1_700_100_005, &|_| policy::OwnerLivenessStatus::NotRunning);
+        assert_eq!(dead_sess.owner_alive(), Some(false));
+        let err = dead_sess.validate_native_session_controls().unwrap_err();
+        assert!(err.contains("no longer running"), "unexpected err: {err}");
+
+        // 3. Simulated PID reuse (creation time mismatch) fails closed
+        let reused_sess = make_sess(1_700_100_005, &|_| policy::OwnerLivenessStatus::PidReused);
+        assert_eq!(reused_sess.owner_alive(), Some(false));
+        let err = reused_sess.validate_native_session_controls().unwrap_err();
+        assert!(err.contains("reused"), "unexpected err: {err}");
+
+        // 4. Unverifiable owner fails closed
+        let unv_sess = make_sess(1_700_100_005, &|_| policy::OwnerLivenessStatus::Unverifiable);
+        assert!(unv_sess.validate_native_session_controls().is_err());
+
+        // 5. Emergency stop overrides active owner-bound session
+        std::fs::write(&stop_file, "stop").unwrap();
+        let stopped_sess = make_sess(1_700_100_005, &|_| policy::OwnerLivenessStatus::AliveVerified);
+        assert!(stopped_sess.validate_native_session_controls().unwrap_err().contains("emergency stop"));
+        std::fs::remove_file(&stop_file).unwrap();
+
+        // 6. Conflicting owner_file + expires_file fails closed
+        std::fs::write(&expires_file, "1700001800
+").unwrap();
+        let conflict = LocalOperatorSession::from_raw_with_owner_probe(
+            Some("desktop"),
+            Some("1"),
+            None,
+            Some(stop_file.to_str().unwrap()),
+            None,
+            Some(expires_file.to_str().unwrap()),
+            Some(owner_file.to_str().unwrap()),
+            None,
+            None,
+            Some("1"),
+            1_700_000_000,
+            &|_| policy::OwnerLivenessStatus::AliveVerified,
+        );
+        assert!(conflict.validate_native_session_controls().unwrap_err().contains("conflicting"));
+
+        // 7. Malformed / zero-PID / unknown-field / missing owner marker fails closed
+        for bad in [
+            r#"{"version":1,"mode":"owner_bound","owner_pid":0,"owner_creation_time_100ns":1}"#,
+            r#"{"version":1,"mode":"timed","owner_pid":123,"owner_creation_time_100ns":1}"#,
+            r#"{"version":1,"mode":"owner_bound","owner_pid":123,"owner_creation_time_100ns":1,"extra":true}"#,
+            "not-json",
+        ] {
+            std::fs::write(&owner_file, bad).unwrap();
+            let bad_sess = make_sess(1_700_000_000, &|_| policy::OwnerLivenessStatus::AliveVerified);
+            assert!(bad_sess.validate_native_session_controls().is_err(), "expected err for {bad}");
+        }
+        std::fs::remove_file(&owner_file).unwrap();
+        let missing_sess = make_sess(1_700_000_000, &|_| policy::OwnerLivenessStatus::AliveVerified);
+        assert!(missing_sess.validate_native_session_controls().is_err());
+
+        // 8. Explicit timed mode remains supported for compatibility
+        let timed_sess = LocalOperatorSession::from_raw_with_owner_probe(
+            Some("desktop"),
+            Some("1"),
+            None,
+            Some(stop_file.to_str().unwrap()),
+            None,
+            Some(expires_file.to_str().unwrap()),
+            None,
+            None,
+            None,
+            Some("1"),
+            1_700_000_000,
+            &|_| policy::OwnerLivenessStatus::AliveVerified,
+        );
+        assert_eq!(timed_sess.lifetime_mode, policy::SessionLifetimeMode::Timed);
+        assert_eq!(timed_sess.remaining_secs(), Some(1800));
+        assert!(timed_sess.validate_native_session_controls().is_ok());
+
+        // 9. Native OS probe on Windows rejects wrong creation time for current PID (PID reuse)
+        #[cfg(windows)]
+        {
+            let bogus_creation = policy::OwnerProcessIdentity {
+                pid: std::process::id(),
+                creation_time_100ns: 1,
+                started_at: None,
+            };
+            assert_eq!(
+                policy::verify_owner_process_liveness(&bogus_creation),
+                policy::OwnerLivenessStatus::PidReused
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
