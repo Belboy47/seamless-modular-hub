@@ -177,6 +177,10 @@ fn handle_op(
         "uia_invoke" => handle_uia_invoke(backend, session_loader, args),
         "uia_toggle" => handle_uia_toggle(backend, session_loader, args),
         "uia_select" => handle_uia_select(backend, session_loader, args),
+        "uia_expand_collapse" => handle_uia_expand_collapse(backend, session_loader, args),
+        "uia_scroll" => handle_uia_scroll(backend, session_loader, args),
+        "uia_scroll_into_view" => handle_uia_scroll_into_view(backend, session_loader, args),
+        "uia_set_range_value" => handle_uia_set_range_value(backend, session_loader, args),
         other => Err(format!("unsupported operation: {other}")),
     }
 }
@@ -1825,6 +1829,280 @@ fn handle_uia_select(
             map.insert("resolved_ref".to_string(), rr);
         }
     }
+    Ok(payload)
+}
+
+fn handle_uia_expand_collapse(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_expand_collapse requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    validate_selector_or_ref_syntax(args, "uia_expand_collapse")?;
+    let action_raw = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    let action = match action_raw.as_str() {
+        "expand" => "expand",
+        "collapse" => "collapse",
+        _ => return Err("uia_expand_collapse requires explicit 'action': \"expand\" or \"collapse\"".to_string()),
+    };
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight") {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_expand_collapse",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+    let (selector, resolved_ref) = resolve_selector_or_element_ref(backend, args, &target, "uia_expand_collapse")?;
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_expand_collapse(&target, &selector, action, timeout_ms, &preflight, &pre_mutate_recheck)? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_expand_collapse",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+    let mut payload = json!({
+        "backend": backend.backend_kind(), "op": "uia_expand_collapse",
+        "scope": session.scope.as_str(), "hwnd": verified.hwnd, "pid": verified.pid,
+        "denied": false, "mutated": true, "requested_action": outcome.requested_action,
+        "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "state_before": outcome.state_before, "state_after": outcome.state_after,
+        "state_changed": outcome.state_changed, "post_read_error": outcome.post_read_error,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics, "elapsed_ms": outcome.elapsed_ms
+    });
+    if let Some(rr) = resolved_ref { if let Some(m) = payload.as_object_mut() { m.insert("resolved_ref".into(), rr); } }
+    Ok(payload)
+}
+
+fn handle_uia_scroll(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_scroll requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    validate_selector_or_ref_syntax(args, "uia_scroll")?;
+    let h_str = args.get("horizontal_amount").and_then(|v| v.as_str()).unwrap_or("no_amount");
+    let v_str = args.get("vertical_amount").and_then(|v| v.as_str()).unwrap_or("no_amount");
+    let horizontal = smh_windows_uia_patterns::ScrollAmount::parse(h_str)?;
+    let vertical = smh_windows_uia_patterns::ScrollAmount::parse(v_str)?;
+    if horizontal == smh_windows_uia_patterns::ScrollAmount::NoAmount && vertical == smh_windows_uia_patterns::ScrollAmount::NoAmount {
+        return Err("uia_scroll requires at least one of 'horizontal_amount' or 'vertical_amount' to be non-zero (not no_amount)".to_string());
+    }
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight") {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_scroll",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+    let (selector, resolved_ref) = resolve_selector_or_element_ref(backend, args, &target, "uia_scroll")?;
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_scroll(&target, &selector, horizontal, vertical, timeout_ms, &preflight, &pre_mutate_recheck)? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_scroll",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+    let mut payload = json!({
+        "backend": backend.backend_kind(), "op": "uia_scroll",
+        "scope": session.scope.as_str(), "hwnd": verified.hwnd, "pid": verified.pid,
+        "denied": false, "mutated": true, "was_foreground": was_foreground,
+        "horizontal_amount": outcome.horizontal_amount, "vertical_amount": outcome.vertical_amount,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "state_before": outcome.state_before, "state_after": outcome.state_after,
+        "state_changed": outcome.state_changed, "post_read_error": outcome.post_read_error,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics, "elapsed_ms": outcome.elapsed_ms
+    });
+    if let Some(rr) = resolved_ref { if let Some(m) = payload.as_object_mut() { m.insert("resolved_ref".into(), rr); } }
+    Ok(payload)
+}
+
+fn handle_uia_scroll_into_view(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_scroll_into_view requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    validate_selector_or_ref_syntax(args, "uia_scroll_into_view")?;
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight") {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_scroll_into_view",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+    let (selector, resolved_ref) = resolve_selector_or_element_ref(backend, args, &target, "uia_scroll_into_view")?;
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_scroll_into_view(&target, &selector, timeout_ms, &preflight, &pre_mutate_recheck)? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_scroll_into_view",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+    let mut payload = json!({
+        "backend": backend.backend_kind(), "op": "uia_scroll_into_view",
+        "scope": session.scope.as_str(), "hwnd": verified.hwnd, "pid": verified.pid,
+        "denied": false, "mutated": true, "was_foreground": was_foreground,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "is_offscreen_before": outcome.is_offscreen_before,
+        "is_offscreen_after": outcome.is_offscreen_after,
+        "bounds_before_px": outcome.bounds_before_px,
+        "bounds_after_px": outcome.bounds_after_px,
+        "visibility_or_bounds_changed": outcome.visibility_or_bounds_changed,
+        "post_read_error": outcome.post_read_error,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics, "elapsed_ms": outcome.elapsed_ms
+    });
+    if let Some(rr) = resolved_ref { if let Some(m) = payload.as_object_mut() { m.insert("resolved_ref".into(), rr); } }
+    Ok(payload)
+}
+
+fn handle_uia_set_range_value(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    check_deadline(started)?;
+    let target = parse_optional_target(args)?
+        .ok_or_else(|| "uia_set_range_value requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    validate_selector_or_ref_syntax(args, "uia_set_range_value")?;
+    let value = args.get("value").and_then(|v| v.as_f64())
+        .ok_or_else(|| "uia_set_range_value requires finite numeric 'value'".to_string())?;
+    if !value.is_finite() {
+        return Err("uia_set_range_value 'value' must be finite".to_string());
+    }
+    let timeout_ms = parse_uia_timeout_ms(args)?;
+    let preflight = parse_non_interference_preflight(args)?;
+    let session = session_loader();
+    let require_native_session = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(&target, require_native_session)?;
+
+    if preflight.is_enabled() {
+        let activity = backend.session_activity_status();
+        if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, &preflight, "preflight") {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_set_range_value",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+    }
+    let (selector, resolved_ref) = resolve_selector_or_element_ref(backend, args, &target, "uia_set_range_value")?;
+    let pre_mutate_recheck = || -> Result<(), String> {
+        check_deadline(started)?;
+        let fresh_sess = session_loader();
+        fresh_sess.check_authorized_for_target(&target, require_native_session)
+    };
+    let (verified, was_foreground, outcome) = match backend.uia_set_range_value(&target, &selector, value, timeout_ms, &preflight, &pre_mutate_recheck)? {
+        UiaPreflightOutcome::Denied(denial) => {
+            return Ok(json!({
+                "backend": backend.backend_kind(), "op": "uia_set_range_value",
+                "scope": session.scope.as_str(), "hwnd": target.hwnd, "pid": target.expected_pid,
+                "denied": true, "mutated": false, "denial": denial,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }));
+        }
+        UiaPreflightOutcome::Executed(res) => res,
+    };
+    let mut payload = json!({
+        "backend": backend.backend_kind(), "op": "uia_set_range_value",
+        "scope": session.scope.as_str(), "hwnd": verified.hwnd, "pid": verified.pid,
+        "denied": false, "mutated": true, "was_foreground": was_foreground,
+        "target_value": outcome.target_value,
+        "foreground_before_hwnd": outcome.foreground_before_hwnd,
+        "foreground_after_hwnd": outcome.foreground_after_hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "element": outcome.element,
+        "state_before": outcome.state_before, "state_after": outcome.state_after,
+        "value_changed": outcome.value_changed, "matches_target": outcome.matches_target,
+        "post_read_error": outcome.post_read_error,
+        "readback_scope": outcome.readback_scope,
+        "independent_verification_required": outcome.independent_verification_required,
+        "diagnostics": outcome.diagnostics, "elapsed_ms": outcome.elapsed_ms
+    });
+    if let Some(rr) = resolved_ref { if let Some(m) = payload.as_object_mut() { m.insert("resolved_ref".into(), rr); } }
     Ok(payload)
 }
 
@@ -5026,5 +5304,134 @@ Line 2",
 
         std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn step50b_expand_collapse_scroll_scroll_into_view_and_range_value_regressions() {
+        let mut backend = MockInputBackend::new(false, None);
+        let desk_sess = consented_desktop_session;
+
+        // 1. ExpandCollapse: collapsed -> expanded -> collapsed
+        let exp = handle_op(&mut backend, &desk_sess, "uia_expand_collapse", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "ComboBox", "name": "Theme Selector", "automation_id": "theme_combo" },
+            "action": "expand"
+        })).unwrap();
+        assert_eq!(exp["op"], "uia_expand_collapse");
+        assert_eq!(exp["denied"], false);
+        assert_eq!(exp["mutated"], true);
+        assert_eq!(exp["state_before"], "collapsed");
+        assert_eq!(exp["state_after"], "expanded");
+        assert_eq!(exp["state_changed"], true);
+
+        let col = handle_op(&mut backend, &desk_sess, "uia_expand_collapse", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "ComboBox", "name": "Theme Selector", "automation_id": "theme_combo" },
+            "action": "collapse"
+        })).unwrap();
+        assert_eq!(col["state_before"], "expanded");
+        assert_eq!(col["state_after"], "collapsed");
+
+        // LeafNode rejected
+        let leaf_err = handle_op(&mut backend, &desk_sess, "uia_expand_collapse", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "TreeItem", "name": "Leaf Entry", "automation_id": "leaf_item" },
+            "action": "expand"
+        })).unwrap_err();
+        assert!(leaf_err.contains("leaf_node"));
+
+        // Invalid action rejected
+        let bad_act = handle_op(&mut backend, &desk_sess, "uia_expand_collapse", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "ComboBox", "automation_id": "theme_combo" },
+            "action": "toggle"
+        })).unwrap_err();
+        assert!(bad_act.contains("expand"));
+
+        // 2. Scroll: vertical large_increment succeeds, horizontal fails (not horizontally scrollable)
+        let scr = handle_op(&mut backend, &desk_sess, "uia_scroll", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Pane", "name": "Log Viewport", "automation_id": "log_scroll" },
+            "vertical_amount": "large_increment"
+        })).unwrap();
+        assert_eq!(scr["op"], "uia_scroll");
+        assert_eq!(scr["mutated"], true);
+        assert_eq!(scr["state_before"]["vertical_scroll_percent"], 0.0);
+        assert_eq!(scr["state_after"]["vertical_scroll_percent"], 25.0);
+        assert_eq!(scr["state_changed"], true);
+
+        let h_err = handle_op(&mut backend, &desk_sess, "uia_scroll", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Pane", "automation_id": "log_scroll" },
+            "horizontal_amount": "small_increment"
+        })).unwrap_err();
+        assert!(h_err.contains("not horizontally scrollable"));
+
+        let zero_err = handle_op(&mut backend, &desk_sess, "uia_scroll", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Pane", "automation_id": "log_scroll" }
+        })).unwrap_err();
+        assert!(zero_err.contains("no_amount"));
+
+        // 3. ScrollIntoView: offscreen ListItem succeeds and transitions offscreen->visible
+        let siv = handle_op(&mut backend, &desk_sess, "uia_scroll_into_view", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "ListItem", "name": "Offscreen Row", "automation_id": "offscreen_row" }
+        })).unwrap();
+        assert_eq!(siv["op"], "uia_scroll_into_view");
+        assert_eq!(siv["mutated"], true);
+        assert_eq!(siv["is_offscreen_before"], true);
+        assert_eq!(siv["is_offscreen_after"], false);
+        assert_eq!(siv["visibility_or_bounds_changed"], true);
+
+        // 4. RangeValue: valid set succeeds, out-of-bounds rejected, read-only rejected
+        let rv = handle_op(&mut backend, &desk_sess, "uia_set_range_value", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Slider", "name": "Volume", "automation_id": "volume_slider" },
+            "value": 75.5
+        })).unwrap();
+        assert_eq!(rv["op"], "uia_set_range_value");
+        assert_eq!(rv["mutated"], true);
+        assert_eq!(rv["state_before"]["value"], 50.0);
+        assert_eq!(rv["state_after"]["value"], 75.5);
+        assert_eq!(rv["matches_target"], true);
+
+        let oob = handle_op(&mut backend, &desk_sess, "uia_set_range_value", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Slider", "automation_id": "volume_slider" },
+            "value": 150.0
+        })).unwrap_err();
+        assert!(oob.contains("outside"));
+
+        let ro = handle_op(&mut backend, &desk_sess, "uia_set_range_value", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "ProgressBar", "automation_id": "build_progress" },
+            "value": 60.0
+        })).unwrap_err();
+        assert!(ro.contains("read-only"));
+
+        // Unsupported pattern + stale PID + preflight denial
+        let unsup = handle_op(&mut backend, &desk_sess, "uia_set_range_value", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
+            "value": 10.0
+        })).unwrap_err();
+        assert!(unsup.contains("RangeValuePattern"));
+
+        let stale = handle_op(&mut backend, &desk_sess, "uia_expand_collapse", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 9999 },
+            "selector": { "role": "ComboBox", "automation_id": "theme_combo" },
+            "action": "expand"
+        })).unwrap_err();
+        assert!(stale.contains("pid mismatch"));
+
+        let denied = handle_op(&mut backend, &desk_sess, "uia_set_range_value", &json!({
+            "target": { "hwnd": 1002, "expected_pid": 4343 },
+            "selector": { "role": "Slider", "automation_id": "volume_slider" },
+            "value": 25.0,
+            "preflight": { "require_target_foreground": true }
+        })).unwrap();
+        assert_eq!(denied["denied"], true);
+        assert_eq!(denied["mutated"], false);
     }
 }

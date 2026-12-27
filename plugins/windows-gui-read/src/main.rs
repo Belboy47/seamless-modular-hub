@@ -2678,4 +2678,36 @@ mod tests {
         std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn step50b_inspect_control_state_exposes_extended_pattern_states() {
+        let backend = crate::mock::MockGuiBackend;
+        let res = handle_op(
+            &backend,
+            "inspect_control_state",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" }
+            }),
+            None,
+        ).unwrap();
+        assert_eq!(res["patterns"]["selection_item"]["supported"], true);
+        assert_eq!(res["patterns"]["scroll_item"]["supported"], true);
+        assert_eq!(res["patterns"]["expand_collapse"]["supported"], false);
+        assert_eq!(res["patterns"]["scroll"]["supported"], false);
+        assert_eq!(res["patterns"]["range_value"]["supported"], false);
+
+        // Default inspect_window_text omits optional pattern fields (zero default overhead)
+        let default_tree = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({ "hwnd": 1001, "expected_pid": 4242, "format": "json" }),
+            None,
+        ).unwrap();
+        for node in default_tree["nodes"].as_array().unwrap() {
+            assert!(node.get("expand_collapse_state").is_none());
+            assert!(node.get("range_value").is_none());
+        }
+    }
 }

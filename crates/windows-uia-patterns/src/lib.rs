@@ -65,6 +65,25 @@ pub const VTBL_TOGGLE_PATTERN_CACHED_TOGGLE_STATE: usize = 5;
 pub const VTBL_SELECTION_ITEM_PATTERN_SELECT: usize = 3;
 pub const VTBL_SELECTION_ITEM_PATTERN_CURRENT_IS_SELECTED: usize = 6;
 pub const VTBL_SELECTION_ITEM_PATTERN_CACHED_IS_SELECTED: usize = 8;
+pub const VTBL_EXPAND_COLLAPSE_EXPAND: usize = 3;
+pub const VTBL_EXPAND_COLLAPSE_COLLAPSE: usize = 4;
+pub const VTBL_EXPAND_COLLAPSE_CURRENT_STATE: usize = 5;
+pub const VTBL_EXPAND_COLLAPSE_CACHED_STATE: usize = 6;
+pub const VTBL_SCROLL_SCROLL: usize = 3;
+pub const VTBL_SCROLL_CURRENT_H_PERCENT: usize = 5;
+pub const VTBL_SCROLL_CURRENT_V_PERCENT: usize = 6;
+pub const VTBL_SCROLL_CURRENT_H_VIEW_SIZE: usize = 7;
+pub const VTBL_SCROLL_CURRENT_V_VIEW_SIZE: usize = 8;
+pub const VTBL_SCROLL_CURRENT_H_SCROLLABLE: usize = 9;
+pub const VTBL_SCROLL_CURRENT_V_SCROLLABLE: usize = 10;
+pub const VTBL_SCROLL_ITEM_SCROLL_INTO_VIEW: usize = 3;
+pub const VTBL_RANGE_VALUE_SET_VALUE: usize = 3;
+pub const VTBL_RANGE_VALUE_CURRENT_VALUE: usize = 4;
+pub const VTBL_RANGE_VALUE_CURRENT_IS_READ_ONLY: usize = 5;
+pub const VTBL_RANGE_VALUE_CURRENT_MAXIMUM: usize = 6;
+pub const VTBL_RANGE_VALUE_CURRENT_MINIMUM: usize = 7;
+pub const VTBL_RANGE_VALUE_CURRENT_LARGE_CHANGE: usize = 8;
+pub const VTBL_RANGE_VALUE_CURRENT_SMALL_CHANGE: usize = 9;
 
 // UIA Property IDs (UIAutomationClient.h)
 // NOTE: UIA_ValueValuePropertyId (30045) is intentionally NOT exported for cache requests so
@@ -84,10 +103,13 @@ pub const UIA_TOGGLE_TOGGLE_STATE_PROPERTY_ID: i32 = 30086;
 
 use std::ffi::c_void;
 
-/// `UIA_SelectionItemPatternId` from `UIAutomationClient.h`.
+pub const UIA_RANGE_VALUE_PATTERN_ID: i32 = 10003;
+pub const UIA_SCROLL_PATTERN_ID: i32 = 10004;
+pub const UIA_EXPAND_COLLAPSE_PATTERN_ID: i32 = 10005;
 pub const UIA_SELECTION_ITEM_PATTERN_ID: i32 = 10010;
-/// `UIA_TogglePatternId` from `UIAutomationClient.h`.
 pub const UIA_TOGGLE_PATTERN_ID: i32 = 10015;
+pub const UIA_SCROLL_ITEM_PATTERN_ID: i32 = 10017;
+pub const UIA_SCROLL_PATTERN_NO_SCROLL: f64 = -1.0;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,13 +128,91 @@ pub const IID_IUI_AUTOMATION_TOGGLE_PATTERN: ComGuid = ComGuid {
     data4: [0x8b, 0xfd, 0x4c, 0xd0, 0xa3, 0x3c, 0x8c, 0x70],
 };
 
-/// `IID_IUIAutomationSelectionItemPattern` = `a8efa66a-0fda-421a-9194-38021f3578ea`.
 pub const IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN: ComGuid = ComGuid {
-    data1: 0xa8efa66a,
-    data2: 0x0fda,
-    data3: 0x421a,
+    data1: 0xa8efa66a, data2: 0x0fda, data3: 0x421a,
     data4: [0x91, 0x94, 0x38, 0x02, 0x1f, 0x35, 0x78, 0xea],
 };
+pub const IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN: ComGuid = ComGuid {
+    data1: 0x619be086, data2: 0x1f4e, data3: 0x4ee4,
+    data4: [0xba, 0xfa, 0x21, 0x01, 0x28, 0x73, 0x87, 0x30],
+};
+pub const IID_IUI_AUTOMATION_SCROLL_PATTERN: ComGuid = ComGuid {
+    data1: 0x88f4d42a, data2: 0xe881, data3: 0x459d,
+    data4: [0xa7, 0x7c, 0x73, 0xbb, 0xbb, 0x7e, 0x02, 0xdc],
+};
+pub const IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN: ComGuid = ComGuid {
+    data1: 0xb488300f, data2: 0xd015, data3: 0x4f19,
+    data4: [0x9c, 0x29, 0xbb, 0x59, 0x5e, 0x36, 0x45, 0xef],
+};
+pub const IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN: ComGuid = ComGuid {
+    data1: 0x59213f4f, data2: 0x7346, data3: 0x49e5,
+    data4: [0xb1, 0x20, 0x80, 0x55, 0x59, 0x87, 0xa1, 0x48],
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandCollapseState { Collapsed, Expanded, PartiallyExpanded, LeafNode, Unknown(i32) }
+impl ExpandCollapseState {
+    pub fn from_raw(raw: i32) -> Self {
+        match raw { 0 => Self::Collapsed, 1 => Self::Expanded, 2 => Self::PartiallyExpanded, 3 => Self::LeafNode, o => Self::Unknown(o) }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Collapsed => "collapsed", Self::Expanded => "expanded", Self::PartiallyExpanded => "partially_expanded", Self::LeafNode => "leaf_node", Self::Unknown(_) => "unknown" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAmount { LargeDecrement = 0, SmallDecrement = 1, NoAmount = 2, LargeIncrement = 3, SmallIncrement = 4 }
+impl ScrollAmount {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "large_decrement" | "page_up" | "page_left" => Ok(Self::LargeDecrement),
+            "small_decrement" | "line_up" | "line_left" | "up" | "left" => Ok(Self::SmallDecrement),
+            "no_amount" | "none" => Ok(Self::NoAmount),
+            "large_increment" | "page_down" | "page_right" => Ok(Self::LargeIncrement),
+            "small_increment" | "line_down" | "line_right" | "down" | "right" => Ok(Self::SmallIncrement),
+            other => Err(format!("unsupported scroll amount '{other}' (expected large_decrement, small_decrement, no_amount, large_increment, small_increment)")),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::LargeDecrement => "large_decrement", Self::SmallDecrement => "small_decrement", Self::NoAmount => "no_amount", Self::LargeIncrement => "large_increment", Self::SmallIncrement => "small_increment" }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollPatternSnapshot {
+    pub horizontally_scrollable: bool,
+    pub vertically_scrollable: bool,
+    pub horizontal_scroll_percent: Option<f64>,
+    pub vertical_scroll_percent: Option<f64>,
+    pub horizontal_view_size: Option<f64>,
+    pub vertical_view_size: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeValuePatternSnapshot {
+    pub value: f64, pub minimum: f64, pub maximum: f64,
+    pub small_change: f64, pub large_change: f64, pub is_read_only: bool,
+}
+
+pub fn validate_range_value_set(target: f64, state: &RangeValuePatternSnapshot) -> Result<(), String> {
+    if !target.is_finite() { return Err("range value must be a finite number".to_string()); }
+    if state.is_read_only { return Err("target control RangeValuePattern is read-only".to_string()); }
+    if !state.minimum.is_finite() || !state.maximum.is_finite() || state.minimum > state.maximum {
+        return Err("target control reported invalid RangeValuePattern min/max bounds".to_string());
+    }
+    if target < state.minimum || target > state.maximum {
+        return Err(format!("value {target} is outside control RangeValuePattern bounds [{}, {}]", state.minimum, state.maximum));
+    }
+    Ok(())
+}
+
+pub fn is_expand_collapse_role(role: &str) -> bool {
+    matches!(role, "ComboBox" | "TreeItem" | "MenuItem" | "SplitButton" | "DataItem")
+}
+
+pub fn is_range_value_role(role: &str) -> bool {
+    matches!(role, "Slider" | "Spinner" | "ProgressBar" | "ScrollBar")
+}
 
 /// `ToggleState` enum from `UIAutomationCore.h`:
 /// `ToggleState_Off = 0`, `ToggleState_On = 1`, `ToggleState_Indeterminate = 2`.
@@ -312,13 +412,215 @@ mod com_impl {
         let hr = f(pat, &mut raw);
         if hr < 0 { Err(hr) } else { Ok(raw != 0) }
     }
+
+    /// Calls `IUIAutomationExpandCollapsePattern::get_CurrentExpandCollapseState` (vtable slot 5).
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationExpandCollapsePattern` COM pointer.
+    pub unsafe fn read_expand_collapse_state(
+        pat: *mut c_void,
+    ) -> Result<ExpandCollapseState, HRESULT> {
+        let mut raw: i32 = -1;
+        let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_EXPAND_COLLAPSE_CURRENT_STATE));
+        let hr = f(pat, &mut raw);
+        if hr < 0 {
+            Err(hr)
+        } else {
+            Ok(ExpandCollapseState::from_raw(raw))
+        }
+    }
+
+    /// Calls `IUIAutomationExpandCollapsePattern::get_CachedExpandCollapseState` (vtable slot 6).
+    ///
+    /// # Safety
+    /// `pat` must be a valid cached `IUIAutomationExpandCollapsePattern` COM pointer.
+    pub unsafe fn read_cached_expand_collapse_state(
+        pat: *mut c_void,
+    ) -> Result<ExpandCollapseState, HRESULT> {
+        let mut raw: i32 = -1;
+        let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_EXPAND_COLLAPSE_CACHED_STATE));
+        let hr = f(pat, &mut raw);
+        if hr < 0 {
+            Err(hr)
+        } else {
+            Ok(ExpandCollapseState::from_raw(raw))
+        }
+    }
+
+    /// Calls `IUIAutomationExpandCollapsePattern::Expand` (vtable slot 3) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationExpandCollapsePattern` COM pointer.
+    pub unsafe fn invoke_expand(pat: *mut c_void) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_EXPAND_COLLAPSE_EXPAND));
+        let hr = f(pat);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
+
+    /// Calls `IUIAutomationExpandCollapsePattern::Collapse` (vtable slot 4) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationExpandCollapsePattern` COM pointer.
+    pub unsafe fn invoke_collapse(pat: *mut c_void) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_EXPAND_COLLAPSE_COLLAPSE));
+        let hr = f(pat);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
+
+    /// Reads current scroll geometry and scrollability from `IUIAutomationScrollPattern` (slots 5..=10).
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationScrollPattern` COM pointer.
+    pub unsafe fn read_scroll_state(
+        pat: *mut c_void,
+    ) -> Result<ScrollPatternSnapshot, HRESULT> {
+        let mut h_pct: f64 = UIA_SCROLL_PATTERN_NO_SCROLL;
+        let mut v_pct: f64 = UIA_SCROLL_PATTERN_NO_SCROLL;
+        let mut h_view: f64 = 0.0;
+        let mut v_view: f64 = 0.0;
+        let mut h_scroll: BOOL = 0;
+        let mut v_scroll: BOOL = 0;
+
+        let f_f64 = |slot: usize, out: &mut f64| -> Result<(), HRESULT> {
+            let f: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT =
+                std::mem::transmute(vtbl_fn(pat, slot));
+            let hr = f(pat, out as *mut f64);
+            if hr < 0 { Err(hr) } else { Ok(()) }
+        };
+        let f_bool = |slot: usize, out: &mut BOOL| -> Result<(), HRESULT> {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(vtbl_fn(pat, slot));
+            let hr = f(pat, out as *mut BOOL);
+            if hr < 0 { Err(hr) } else { Ok(()) }
+        };
+
+        f_f64(VTBL_SCROLL_CURRENT_H_PERCENT, &mut h_pct)?;
+        f_f64(VTBL_SCROLL_CURRENT_V_PERCENT, &mut v_pct)?;
+        f_f64(VTBL_SCROLL_CURRENT_H_VIEW_SIZE, &mut h_view)?;
+        f_f64(VTBL_SCROLL_CURRENT_V_VIEW_SIZE, &mut v_view)?;
+        f_bool(VTBL_SCROLL_CURRENT_H_SCROLLABLE, &mut h_scroll)?;
+        f_bool(VTBL_SCROLL_CURRENT_V_SCROLLABLE, &mut v_scroll)?;
+
+        Ok(ScrollPatternSnapshot {
+            horizontal_scroll_percent: if h_pct.is_finite() && h_pct >= 0.0 {
+                Some(h_pct)
+            } else {
+                None
+            },
+            vertical_scroll_percent: if v_pct.is_finite() && v_pct >= 0.0 {
+                Some(v_pct)
+            } else {
+                None
+            },
+            horizontal_view_size: if h_view.is_finite() && h_view >= 0.0 {
+                Some(h_view)
+            } else {
+                None
+            },
+            vertical_view_size: if v_view.is_finite() && v_view >= 0.0 {
+                Some(v_view)
+            } else {
+                None
+            },
+            horizontally_scrollable: h_scroll != 0,
+            vertically_scrollable: v_scroll != 0,
+        })
+    }
+
+    /// Calls `IUIAutomationScrollPattern::Scroll` (vtable slot 3) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationScrollPattern` COM pointer.
+    pub unsafe fn invoke_scroll(
+        pat: *mut c_void,
+        horizontal: ScrollAmount,
+        vertical: ScrollAmount,
+    ) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void, i32, i32) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_SCROLL_SCROLL));
+        let hr = f(pat, horizontal as i32, vertical as i32);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
+
+    /// Calls `IUIAutomationScrollItemPattern::ScrollIntoView` (vtable slot 3) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationScrollItemPattern` COM pointer.
+    pub unsafe fn invoke_scroll_into_view(pat: *mut c_void) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_SCROLL_ITEM_SCROLL_INTO_VIEW));
+        let hr = f(pat);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
+
+    /// Reads current range value properties from `IUIAutomationRangeValuePattern` (slots 4..=9).
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationRangeValuePattern` COM pointer.
+    pub unsafe fn read_range_value_state(
+        pat: *mut c_void,
+    ) -> Result<RangeValuePatternSnapshot, HRESULT> {
+        let mut value: f64 = 0.0;
+        let mut is_ro: BOOL = 0;
+        let mut maximum: f64 = 0.0;
+        let mut minimum: f64 = 0.0;
+        let mut large_change: f64 = 0.0;
+        let mut small_change: f64 = 0.0;
+
+        let f_f64 = |slot: usize, out: &mut f64| -> Result<(), HRESULT> {
+            let f: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT =
+                std::mem::transmute(vtbl_fn(pat, slot));
+            let hr = f(pat, out as *mut f64);
+            if hr < 0 { Err(hr) } else { Ok(()) }
+        };
+
+        f_f64(VTBL_RANGE_VALUE_CURRENT_VALUE, &mut value)?;
+        {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(vtbl_fn(pat, VTBL_RANGE_VALUE_CURRENT_IS_READ_ONLY));
+            let hr = f(pat, &mut is_ro);
+            if hr < 0 {
+                return Err(hr);
+            }
+        }
+        f_f64(VTBL_RANGE_VALUE_CURRENT_MAXIMUM, &mut maximum)?;
+        f_f64(VTBL_RANGE_VALUE_CURRENT_MINIMUM, &mut minimum)?;
+        f_f64(VTBL_RANGE_VALUE_CURRENT_LARGE_CHANGE, &mut large_change)?;
+        f_f64(VTBL_RANGE_VALUE_CURRENT_SMALL_CHANGE, &mut small_change)?;
+
+        Ok(RangeValuePatternSnapshot {
+            value,
+            minimum,
+            maximum,
+            small_change,
+            large_change,
+            is_read_only: is_ro != 0,
+        })
+    }
+
+    /// Calls `IUIAutomationRangeValuePattern::SetValue` (vtable slot 3) exactly once.
+    ///
+    /// # Safety
+    /// `pat` must be a valid `IUIAutomationRangeValuePattern` COM pointer.
+    pub unsafe fn invoke_set_range_value(pat: *mut c_void, value: f64) -> Result<(), HRESULT> {
+        let f: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT =
+            std::mem::transmute(vtbl_fn(pat, VTBL_RANGE_VALUE_SET_VALUE));
+        let hr = f(pat, value);
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
 }
 
 #[cfg(windows)]
 pub use com_impl::{
-    invoke_select, invoke_toggle, query_cached_pattern_on_element, query_pattern_on_element,
-    read_cached_is_selected, read_cached_toggle_state, read_is_selected, read_toggle_state,
-    release_com_ptr,
+    invoke_collapse, invoke_expand, invoke_scroll, invoke_scroll_into_view, invoke_select,
+    invoke_set_range_value, invoke_toggle, query_cached_pattern_on_element,
+    query_pattern_on_element, read_cached_expand_collapse_state, read_cached_is_selected,
+    read_cached_toggle_state, read_expand_collapse_state, read_is_selected,
+    read_range_value_state, read_scroll_state, read_toggle_state, release_com_ptr,
 };
 
 #[cfg(test)]
@@ -365,5 +667,72 @@ mod tests {
         assert_eq!(UIA_IS_OFFSCREEN_PROPERTY_ID, 30022);
         #[cfg(all(windows, target_pointer_width = "64"))]
         assert_eq!(std::mem::size_of::<snapshots::VariantRaw>(), 24);
+    }
+
+    #[test]
+    fn step50b_pattern_constants_enums_and_range_validation() {
+        assert_eq!(UIA_RANGE_VALUE_PATTERN_ID, 10003);
+        assert_eq!(UIA_SCROLL_PATTERN_ID, 10004);
+        assert_eq!(UIA_EXPAND_COLLAPSE_PATTERN_ID, 10005);
+        assert_eq!(UIA_SCROLL_ITEM_PATTERN_ID, 10017);
+        assert_eq!(VTBL_EXPAND_COLLAPSE_EXPAND, 3);
+        assert_eq!(VTBL_EXPAND_COLLAPSE_COLLAPSE, 4);
+        assert_eq!(VTBL_EXPAND_COLLAPSE_CURRENT_STATE, 5);
+        assert_eq!(VTBL_EXPAND_COLLAPSE_CACHED_STATE, 6);
+        assert_eq!(VTBL_SCROLL_SCROLL, 3);
+        assert_eq!(VTBL_SCROLL_CURRENT_H_PERCENT, 5);
+        assert_eq!(VTBL_SCROLL_CURRENT_V_PERCENT, 6);
+        assert_eq!(VTBL_SCROLL_CURRENT_H_VIEW_SIZE, 7);
+        assert_eq!(VTBL_SCROLL_CURRENT_V_VIEW_SIZE, 8);
+        assert_eq!(VTBL_SCROLL_CURRENT_H_SCROLLABLE, 9);
+        assert_eq!(VTBL_SCROLL_CURRENT_V_SCROLLABLE, 10);
+        assert_eq!(VTBL_SCROLL_ITEM_SCROLL_INTO_VIEW, 3);
+        assert_eq!(VTBL_RANGE_VALUE_SET_VALUE, 3);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_VALUE, 4);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_IS_READ_ONLY, 5);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_MAXIMUM, 6);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_MINIMUM, 7);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_LARGE_CHANGE, 8);
+        assert_eq!(VTBL_RANGE_VALUE_CURRENT_SMALL_CHANGE, 9);
+
+        assert_eq!(ExpandCollapseState::from_raw(0), ExpandCollapseState::Collapsed);
+        assert_eq!(ExpandCollapseState::from_raw(1), ExpandCollapseState::Expanded);
+        assert_eq!(ExpandCollapseState::from_raw(2), ExpandCollapseState::PartiallyExpanded);
+        assert_eq!(ExpandCollapseState::from_raw(3), ExpandCollapseState::LeafNode);
+        assert_eq!(ExpandCollapseState::from_raw(42).as_str(), "unknown");
+
+        assert_eq!(ScrollAmount::parse("large_decrement").unwrap(), ScrollAmount::LargeDecrement);
+        assert_eq!(ScrollAmount::parse("small_decrement").unwrap(), ScrollAmount::SmallDecrement);
+        assert_eq!(ScrollAmount::parse("no_amount").unwrap(), ScrollAmount::NoAmount);
+        assert_eq!(ScrollAmount::parse("large_increment").unwrap(), ScrollAmount::LargeIncrement);
+        assert_eq!(ScrollAmount::parse("small_increment").unwrap(), ScrollAmount::SmallIncrement);
+        assert!(ScrollAmount::parse("invalid").is_err());
+        assert_eq!(ScrollAmount::LargeIncrement as i32, 3);
+
+        assert!(is_expand_collapse_role("ComboBox"));
+        assert!(is_expand_collapse_role("TreeItem"));
+        assert!(!is_expand_collapse_role("Text"));
+        assert!(is_range_value_role("Slider"));
+        assert!(is_range_value_role("Spinner"));
+        assert!(!is_range_value_role("Button"));
+
+        let snap = RangeValuePatternSnapshot {
+            value: 50.0,
+            minimum: 0.0,
+            maximum: 100.0,
+            small_change: 1.0,
+            large_change: 10.0,
+            is_read_only: false,
+        };
+        assert!(validate_range_value_set(0.0, &snap).is_ok());
+        assert!(validate_range_value_set(100.0, &snap).is_ok());
+        assert!(validate_range_value_set(50.5, &snap).is_ok());
+        assert!(validate_range_value_set(f64::NAN, &snap).unwrap_err().contains("finite"));
+        assert!(validate_range_value_set(f64::INFINITY, &snap).unwrap_err().contains("finite"));
+        assert!(validate_range_value_set(-0.1, &snap).unwrap_err().contains("outside"));
+        assert!(validate_range_value_set(100.1, &snap).unwrap_err().contains("outside"));
+
+        let ro_snap = RangeValuePatternSnapshot { is_read_only: true, ..snap };
+        assert!(validate_range_value_set(50.0, &ro_snap).unwrap_err().contains("read-only"));
     }
 }

@@ -358,3 +358,45 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 - `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: **0 warnings**.
 - Rebuilt `debug` + `staging-opt` for `smh-plugin-windows-gui-read` (per-RPC, no live restart required).
 - **Queued (not dropped)**: fix latent `observe_value_fresh_native` `TextPattern` vtable slots (8->7, 6->12) in `windows-gui-input`, additional controls, `find_element`/`capture_element`, OCR, WGC/DXGI.
+
+## STEP-50B — TextPattern Correctness & Additional Target-Directed Desktop Controls
+
+### 1. Research, Licenses, and Own-vs-Reuse Judgment
+- **Microsoft Windows UIA References (SDK `10.0.26100.0`, `UIAutomationClient.h` / `UIAutomationCore.h`)**:
+  - `IUIAutomationExpandCollapsePattern` (`UIA_ExpandCollapsePatternId = 10005`, IID `619be086-1f4e-4ee4-bafa-210128738730`, slots `[3] Expand`, `[4] Collapse`, `[5] get_CurrentExpandCollapseState`, `[6] get_CachedExpandCollapseState`): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationexpandcollapsepattern`
+  - `IUIAutomationScrollPattern` (`UIA_ScrollPatternId = 10004`, IID `88f4d42a-e881-459d-a77c-73bbbb7e02dc`, slots `[3] Scroll`, `[5..=10]` current percent/view-size/scrollable): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollpattern`
+  - `IUIAutomationScrollItemPattern` (`UIA_ScrollItemPatternId = 10017`, IID `b488300f-d015-4f19-9c29-bb595e3645ef`, slot `[3] ScrollIntoView`): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollitempattern`
+  - `IUIAutomationRangeValuePattern` (`UIA_RangeValuePatternId = 10003`, IID `59213f4f-7346-49e5-b120-80555987a148`, slots `[3] SetValue`, `[4..=9]` value/is_read_only/max/min/large_change/small_change): `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationrangevaluepattern-setvalue`
+- **Ecosystem Comparison**:
+  - `microsoft/windows-rs` (**MIT OR Apache-2.0**, `https://github.com/microsoft/windows-rs`) — official bindings, heavy transitive footprint.
+  - `leexgone/uiautomation-rs` (**Apache-2.0**, `https://github.com/leexgone/uiautomation-rs`) — ergonomic wrappers over `windows-rs`.
+  - `pywinauto/pywinauto` (**BSD-3-Clause**, `https://github.com/pywinauto/pywinauto`) — Python UIA control wrappers (`uia_controls.py`).
+  - `microsoft/winappCli` (**MIT**, `https://github.com/microsoft/winappcli`) — Windows app CLI tooling.
+- **Decision (Own)**: Zero new crates (`--locked --offline`); extend shared `crates/windows-uia-patterns` with SDK-verified COM constants, IIDs, vtable slots, and safe-contract helpers reused by both `windows-gui-read` and `windows-gui-input`.
+
+### 2. TextPattern Vtable Bug Fix & COM Slot Audit
+- Fixed `observe_control_value_fresh_native` in `plugins/windows-gui-input/src/uia.rs`:
+  - `IUIAutomationTextPattern::get_DocumentRange`: slot `8` (wrong — `get_SupportedTextSelection`) -> `VTBL_TEXT_PATTERN_DOCUMENT_RANGE` (`7`).
+  - `IUIAutomationTextRange::GetText`: slot `6` (wrong — `CompareEndpoints`) -> `VTBL_TEXT_RANGE_GET_TEXT` (`12`).
+  - Added direct `VTBL_ELEM_CURRENT_IS_PASSWORD` fail-closed probe, strict BSTR cleanup on negative HRESULT, and extracted `read_text_pattern_document_bounded` with a fake-COM-vtable regression test (`text_pattern_uses_sdk_slots_7_and_12_and_enforces_caps`).
+- Audited all remaining COM vtable slots in `plugins/windows-gui-input/src/uia.rs` against SDK `10.0.26100.0`; replaced raw offscreen/password slot literals (`38`/`35`) with shared `smh_windows_uia_patterns` constants.
+
+### 3. Read-Only & Target-Directed Desktop Controls
+- **`plugins/windows-gui-read`**:
+  - Extended `inspect_control_state` (`ControlPatternStates`) with `expand_collapse`, `scroll`, `scroll_item`, and `range_value` (with `supported`, `pattern_hr`, `state_hr`, and bounded pattern fields).
+  - Extended `inspect_window_text` (`include_control_states: true` only; zero default overhead; cache-compatible across both cached and uncached paths) with optional `expand_collapse_state` (applicable roles) and `range_value` (applicable roles).
+- **`plugins/windows-gui-input`**:
+  - Added 4 target-directed single-action ops supporting exact `selector` OR snapshot `element_ref`, full owner/consent/stop/preflight/target-identity/deadline/password checks, separate observed before/after state, truthful `post_read_error` on post-read failure, and `independent_verification_required: true`:
+    - `uia_expand_collapse` (`action: "expand" | "collapse"`, rejects `leaf_node`).
+    - `uia_scroll` (bounded `horizontal_amount` / `vertical_amount`, rejects `no_amount`+`no_amount` and non-scrollable axes).
+    - `uia_scroll_into_view` (`ScrollItemPattern::ScrollIntoView`; uniquely permits offscreen target resolution while staying fail-closed on `hr_off < 0` and passwords; reports before/after `is_offscreen` and `bounds_px`).
+    - `uia_set_range_value` (finite `value`, rejects read-only and out-of-bounds `[minimum, maximum]`).
+  - Registered the 4 ops in `plugins/windows-gui-input/plugin.json` and `scripts/start-stage-gui-input-session.ps1`.
+
+### 4. Validation & Activation
+- Workspace tests: **141 passed, 0 failed** (`cargo test --workspace --locked --offline`).
+- Clippy: **0 warnings** (`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`).
+- Rebuilt both `debug` and `staging-opt` profiles for `smh-plugin-windows-gui-read` and `smh-plugin-windows-gui-input`.
+- Live benign native read-only check on `ChatGPT` (`hwnd=264802`, `pid=25136`, `Edit "Ask ChatGPT"`): `inspect_control_state` returned all 6 pattern probes cleanly (`scroll_item.supported=true`, `pattern_hr=0x00000000`).
+- **Live activation note**: Existing `owner_bound` staging session was NOT restarted. `windows_gui_read` picks up the extended `inspect_control_state` immediately on per-RPC spawn; to expose the 4 new `windows_gui_input` ops live, Sina must re-run `scripts/start-stage-gui-input-session.ps1` (regenerating the staged manifest with the 4 new op names) and restart the staging client.
+- **Queued (unchanged)**: `find_element`/`capture_element`, bounded wait, OCR, WGC/DXGI; persistent worker remains deferred (~28 ms combined spawn+COM cost).

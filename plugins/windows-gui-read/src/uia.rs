@@ -102,6 +102,10 @@ pub struct UiTextNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_selected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand_collapse_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<String>,
     #[serde(skip_serializing)]
     pub runtime_id: Option<Vec<i32>>,
@@ -162,6 +166,8 @@ pub struct RawUiNode {
     pub runtime_id: Option<Vec<i32>>,
     pub toggle_state: Option<String>,
     pub is_selected: Option<bool>,
+    pub expand_collapse_state: Option<String>,
+    pub range_value: Option<f64>,
 }
 
 pub fn truncate_chars(input: &str, max_chars: usize) -> (String, bool) {
@@ -374,6 +380,8 @@ pub fn filter_and_bound_nodes(
             focused: raw.focused,
             toggle_state: if opts.include_control_states { raw.toggle_state } else { None },
             is_selected: if opts.include_control_states { raw.is_selected } else { None },
+            expand_collapse_state: if opts.include_control_states { raw.expand_collapse_state } else { None },
+            range_value: if opts.include_control_states { raw.range_value } else { None },
             automation_id: if opts.include_refs { raw.automation_id } else { None },
             runtime_id: if opts.include_refs { raw.runtime_id } else { None },
         });
@@ -931,7 +939,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
-                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None,
+                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None, expand_collapse_state: None, range_value: None,
             });
             continue;
         }
@@ -946,7 +954,7 @@ pub fn inspect_window_uia(
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
-                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None,
+                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None, expand_collapse_state: None, range_value: None,
             });
             continue;
         }
@@ -1018,6 +1026,42 @@ pub fn inspect_window_uia(
             (ts, sel)
         } else { (None, None) };
 
+        let expand_collapse_state = if opts.include_control_states
+            && state_probes < MAX_OPTIONAL_STATE_PROBES
+            && uia_pat::is_expand_collapse_role(&role)
+        {
+            state_probes += 1;
+            unsafe {
+                let (_hr, pat_opt) = uia_pat::query_pattern_on_element(
+                    elem.as_ptr(),
+                    uia_pat::UIA_EXPAND_COLLAPSE_PATTERN_ID,
+                    &uia_pat::IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN,
+                );
+                if let Some(pat) = pat_opt {
+                    let res = uia_pat::read_expand_collapse_state(pat).ok().map(|s| s.as_str().to_string());
+                    uia_pat::release_com_ptr(pat);
+                    res
+                } else { None }
+            }
+        } else { None };
+        let range_value = if opts.include_control_states
+            && state_probes < MAX_OPTIONAL_STATE_PROBES
+            && uia_pat::is_range_value_role(&role)
+        {
+            state_probes += 1;
+            unsafe {
+                let (_hr, pat_opt) = uia_pat::query_pattern_on_element(
+                    elem.as_ptr(),
+                    uia_pat::UIA_RANGE_VALUE_PATTERN_ID,
+                    &uia_pat::IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN,
+                );
+                if let Some(pat) = pat_opt {
+                    let res = uia_pat::read_range_value_state(pat).ok().map(|s| s.value);
+                    uia_pat::release_com_ptr(pat);
+                    res
+                } else { None }
+            }
+        } else { None };
         raw_nodes.push(RawUiNode {
             role, name, value,
             bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
@@ -1042,7 +1086,7 @@ pub fn inspect_window_uia(
                     }
                 }
             } else { None },
-            toggle_state, is_selected,
+            toggle_state, is_selected, expand_collapse_state, range_value,
         });
     }
 
@@ -1352,9 +1396,73 @@ pub struct SelectionItemPatternState {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct ExpandCollapsePatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ScrollPatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizontally_scrollable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertically_scrollable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizontal_scroll_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertical_scroll_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizontal_view_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertical_view_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ScrollItemPatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RangeValuePatternState {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub large_change: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_read_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_hr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_hr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct ControlPatternStates {
     pub toggle: TogglePatternState,
     pub selection_item: SelectionItemPatternState,
+    pub expand_collapse: ExpandCollapsePatternState,
+    pub scroll: ScrollPatternState,
+    pub scroll_item: ScrollItemPatternState,
+    pub range_value: RangeValuePatternState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1413,6 +1521,7 @@ enum SingleControlMode<'a> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::large_enum_variant)]
 enum SingleControlOutput {
     VerifyValue(ControlValueVerification),
     InspectState(ControlStateInspection),
@@ -1867,6 +1976,77 @@ fn run_single_control_uia(
                     }
                     smh_windows_uia_patterns::release_com_ptr(pat);
                 }
+                let (hr_ec, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_EXPAND_COLLAPSE_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN,
+                );
+                patterns.expand_collapse.pattern_hr = Some(fmt_hr(hr_ec));
+                if let Some(pat) = pat_opt {
+                    patterns.expand_collapse.supported = true;
+                    match smh_windows_uia_patterns::read_expand_collapse_state(pat) {
+                        Ok(st) => {
+                            patterns.expand_collapse.state = Some(st.as_str().to_string());
+                            patterns.expand_collapse.state_hr = Some(fmt_hr(0));
+                        }
+                        Err(hr_st) => { patterns.expand_collapse.state_hr = Some(fmt_hr(hr_st)); }
+                    }
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+                let (hr_sc, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_SCROLL_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_PATTERN,
+                );
+                patterns.scroll.pattern_hr = Some(fmt_hr(hr_sc));
+                if let Some(pat) = pat_opt {
+                    patterns.scroll.supported = true;
+                    match smh_windows_uia_patterns::read_scroll_state(pat) {
+                        Ok(st) => {
+                            patterns.scroll.horizontally_scrollable = Some(st.horizontally_scrollable);
+                            patterns.scroll.vertically_scrollable = Some(st.vertically_scrollable);
+                            patterns.scroll.horizontal_scroll_percent = st.horizontal_scroll_percent;
+                            patterns.scroll.vertical_scroll_percent = st.vertical_scroll_percent;
+                            patterns.scroll.horizontal_view_size = st.horizontal_view_size;
+                            patterns.scroll.vertical_view_size = st.vertical_view_size;
+                            patterns.scroll.state_hr = Some(fmt_hr(0));
+                        }
+                        Err(hr_st) => { patterns.scroll.state_hr = Some(fmt_hr(hr_st)); }
+                    }
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+                let (hr_si, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_SCROLL_ITEM_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN,
+                );
+                patterns.scroll_item.pattern_hr = Some(fmt_hr(hr_si));
+                if let Some(pat) = pat_opt {
+                    patterns.scroll_item.supported = true;
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
+                let (hr_rv, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
+                    matched.elem.as_ptr(),
+                    smh_windows_uia_patterns::UIA_RANGE_VALUE_PATTERN_ID,
+                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN,
+                );
+                patterns.range_value.pattern_hr = Some(fmt_hr(hr_rv));
+                if let Some(pat) = pat_opt {
+                    patterns.range_value.supported = true;
+                    match smh_windows_uia_patterns::read_range_value_state(pat) {
+                        Ok(st) => {
+                            patterns.range_value.value = Some(st.value);
+                            patterns.range_value.minimum = Some(st.minimum);
+                            patterns.range_value.maximum = Some(st.maximum);
+                            patterns.range_value.small_change = Some(st.small_change);
+                            patterns.range_value.large_change = Some(st.large_change);
+                            patterns.range_value.is_read_only = Some(st.is_read_only);
+                            patterns.range_value.state_hr = Some(fmt_hr(0));
+                        }
+                        Err(hr_st) => { patterns.range_value.state_hr = Some(fmt_hr(hr_st)); }
+                    }
+                    smh_windows_uia_patterns::release_com_ptr(pat);
+                }
             }
             return Ok(SingleControlOutput::InspectState(ControlStateInspection {
                 window,
@@ -2057,7 +2237,7 @@ mod tests {
                 is_offscreen: false,
                 automation_id: None,
                 runtime_id: None,
-                is_password: is_password_probe_redacted(-2147467259, 0), toggle_state: None, is_selected: None,
+                is_password: is_password_probe_redacted(-2147467259, 0), toggle_state: None, is_selected: None, expand_collapse_state: None, range_value: None,
             },
             RawUiNode {
                 role: "Button".into(),
@@ -2069,7 +2249,7 @@ mod tests {
                 is_offscreen: false,
                 automation_id: None,
                 runtime_id: None,
-                is_password: is_password_probe_redacted(0, 0), toggle_state: None, is_selected: None,
+                is_password: is_password_probe_redacted(0, 0), toggle_state: None, is_selected: None, expand_collapse_state: None, range_value: None,
             },
         ];
         let (nodes, stats) = filter_and_bound_nodes(raw, &InspectWindowOptions::default(), 2, false, 1);

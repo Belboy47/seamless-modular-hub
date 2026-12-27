@@ -187,6 +187,122 @@ pub struct UiaSelectOutcome {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UiaExpandCollapseOutcome {
+    pub element: UiaElementInfo,
+    pub requested_action: String,
+    pub state_before: String,
+    pub state_after: Option<String>,
+    pub state_changed: Option<bool>,
+    pub post_read_error: Option<String>,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaScrollState {
+    pub horizontally_scrollable: bool,
+    pub vertically_scrollable: bool,
+    pub horizontal_scroll_percent: Option<f64>,
+    pub vertical_scroll_percent: Option<f64>,
+    pub horizontal_view_size: Option<f64>,
+    pub vertical_view_size: Option<f64>,
+}
+
+impl From<smh_windows_uia_patterns::ScrollPatternSnapshot> for UiaScrollState {
+    fn from(s: smh_windows_uia_patterns::ScrollPatternSnapshot) -> Self {
+        Self {
+            horizontally_scrollable: s.horizontally_scrollable,
+            vertically_scrollable: s.vertically_scrollable,
+            horizontal_scroll_percent: s.horizontal_scroll_percent,
+            vertical_scroll_percent: s.vertical_scroll_percent,
+            horizontal_view_size: s.horizontal_view_size,
+            vertical_view_size: s.vertical_view_size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaScrollOutcome {
+    pub element: UiaElementInfo,
+    pub horizontal_amount: String,
+    pub vertical_amount: String,
+    pub state_before: UiaScrollState,
+    pub state_after: Option<UiaScrollState>,
+    pub state_changed: Option<bool>,
+    pub post_read_error: Option<String>,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaScrollIntoViewOutcome {
+    pub element: UiaElementInfo,
+    pub is_offscreen_before: bool,
+    pub is_offscreen_after: Option<bool>,
+    pub bounds_before_px: RectPx,
+    pub bounds_after_px: Option<RectPx>,
+    pub visibility_or_bounds_changed: Option<bool>,
+    pub post_read_error: Option<String>,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaRangeValueState {
+    pub value: f64,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub small_change: f64,
+    pub large_change: f64,
+    pub is_read_only: bool,
+}
+
+impl From<smh_windows_uia_patterns::RangeValuePatternSnapshot> for UiaRangeValueState {
+    fn from(s: smh_windows_uia_patterns::RangeValuePatternSnapshot) -> Self {
+        Self {
+            value: s.value,
+            minimum: s.minimum,
+            maximum: s.maximum,
+            small_change: s.small_change,
+            large_change: s.large_change,
+            is_read_only: s.is_read_only,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiaSetRangeValueOutcome {
+    pub element: UiaElementInfo,
+    pub target_value: f64,
+    pub state_before: UiaRangeValueState,
+    pub state_after: Option<UiaRangeValueState>,
+    pub value_changed: Option<bool>,
+    pub matches_target: Option<bool>,
+    pub post_read_error: Option<String>,
+    pub readback_scope: &'static str,
+    pub independent_verification_required: bool,
+    pub foreground_before_hwnd: u64,
+    pub foreground_after_hwnd: u64,
+    pub foreground_changed: bool,
+    pub diagnostics: UiaResolutionDiagnostics,
+    pub elapsed_ms: u64,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct UiaInvokeOutcome {
     pub element: UiaElementInfo,
     pub foreground_before_hwnd: u64,
@@ -675,6 +791,19 @@ mod win_uia {
         target_pattern_iid: &GUID,
         deadline: Instant,
     ) -> Result<(ComGuard, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
+        resolve_unique_element_with_opts(
+            hwnd, selector, target_pattern_id, target_pattern_iid, deadline, false,
+        )
+    }
+
+    fn resolve_unique_element_with_opts(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        target_pattern_id: i32,
+        target_pattern_iid: &GUID,
+        deadline: Instant,
+        allow_offscreen: bool,
+    ) -> Result<(ComGuard, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
         let com_guard = if hr_init >= 0 {
             ComGuard(true)
@@ -803,7 +932,7 @@ mod win_uia {
             let mut is_offscreen: BOOL = 1;
             let hr_off = unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(38));
+                    std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_OFFSCREEN));
                 f(elem.as_ptr(), &mut is_offscreen)
             };
             let offscreen_hidden = is_offscreen_probe_hidden(hr_off, is_offscreen);
@@ -811,7 +940,7 @@ mod win_uia {
             let mut is_password: BOOL = 0;
             let hr_pw = unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(35));
+                    std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_PASSWORD));
                 f(elem.as_ptr(), &mut is_password)
             };
             let pw_redacted = is_password_probe_redacted(hr_pw, is_password);
@@ -887,7 +1016,7 @@ mod win_uia {
                 });
             }
 
-            if offscreen_hidden {
+            if hr_off < 0 || (!allow_offscreen && offscreen_hidden) {
                 diag.offscreen_or_hr_skipped += 1;
                 continue;
             }
@@ -965,7 +1094,13 @@ mod win_uia {
         let deadline = start + Duration::from_millis(timeout_ms);
         let (_com, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, deadline)?;
 
-        if is_password_like_control(&info.role, &info.name) {
+        let mut is_pw: BOOL = 1;
+        let hr_pw = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_PASSWORD));
+            f(elem.as_ptr(), &mut is_pw)
+        };
+        if hr_pw < 0 || is_pw != 0 || is_password_like_control(&info.role, &info.name) {
             return Err("refused uia_set_value on password-like control".to_string());
         }
 
@@ -1224,6 +1359,49 @@ mod win_uia {
         Ok((text, truncated, lower_bound))
     }
 
+
+    /// Reads `IUIAutomationTextPattern::get_DocumentRange` (SDK vtable slot 7) and
+    /// `IUIAutomationTextRange::GetText` (SDK vtable slot 12) with strict UTF-16 unit
+    /// and UTF-8 byte caps, HRESULT validation, and guaranteed BSTR cleanup.
+    pub(crate) unsafe fn read_text_pattern_document_bounded(
+        tp_ptr: *mut c_void,
+        max_utf8_bytes: usize,
+    ) -> Result<(String, bool, usize), String> {
+        if tp_ptr.is_null() {
+            return Err("TextPattern COM pointer was null".to_string());
+        }
+        let mut range_raw: *mut c_void = ptr::null_mut();
+        let tp_vtbl = *(tp_ptr as *const *const *const c_void);
+        let get_doc_range: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(*tp_vtbl.add(smh_windows_uia_patterns::VTBL_TEXT_PATTERN_DOCUMENT_RANGE));
+        let hr_range = get_doc_range(tp_ptr, &mut range_raw);
+        if hr_range < 0 {
+            return Err(format!(
+                "IUIAutomationTextPattern::get_DocumentRange failed (HRESULT 0x{:08x})",
+                hr_range as u32
+            ));
+        }
+        let range = ComPtr::new(range_raw)
+            .ok_or_else(|| "IUIAutomationTextPattern::get_DocumentRange returned null range".to_string())?;
+        let req_units = (max_utf8_bytes.saturating_add(1)).min(i32::MAX as usize) as i32;
+        let mut txt_bstr: BSTR = ptr::null_mut();
+        let get_text: unsafe extern "system" fn(*mut c_void, i32, *mut BSTR) -> HRESULT =
+            std::mem::transmute(range.vtbl_fn(smh_windows_uia_patterns::VTBL_TEXT_RANGE_GET_TEXT));
+        let hr_txt = get_text(range.as_ptr(), req_units, &mut txt_bstr);
+        if hr_txt < 0 {
+            if !txt_bstr.is_null() {
+                SysFreeString(txt_bstr);
+            }
+            return Err(format!(
+                "IUIAutomationTextRange::GetText failed (HRESULT 0x{:08x})",
+                hr_txt as u32
+            ));
+        }
+        let raw_units = if txt_bstr.is_null() { 0 } else { SysStringLen(txt_bstr) as usize };
+        let (text, decode_trunc, lower) = read_bstr_bounded(txt_bstr, max_utf8_bytes)?;
+        let truncated = decode_trunc || raw_units >= max_utf8_bytes.saturating_add(1);
+        Ok((text, truncated, lower))
+    }
     pub fn observe_control_value_fresh_native(
         hwnd: u64,
         selector: &UiaControlSelector,
@@ -1288,38 +1466,19 @@ mod win_uia {
         };
         if hr_tp >= 0 {
             if let Some(tp) = ComPtr::new(text_pat_raw) {
-                let mut range_raw: *mut c_void = ptr::null_mut();
-                let hr_range = unsafe {
-                    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(tp.vtbl_fn(8));
-                    f(tp.as_ptr(), &mut range_raw)
-                };
-                if hr_range >= 0 {
-                    if let Some(range) = ComPtr::new(range_raw) {
-                        let req_units = (MAX_OBSERVE_VALUE_UTF8_BYTES + 1) as i32;
-                        let mut txt_bstr: BSTR = ptr::null_mut();
-                        let hr_txt = unsafe {
-                            let f: unsafe extern "system" fn(*mut c_void, i32, *mut BSTR) -> HRESULT = std::mem::transmute(range.vtbl_fn(6));
-                            f(range.as_ptr(), req_units, &mut txt_bstr)
-                        };
-                        if hr_txt >= 0 {
-                            let raw_units = if txt_bstr.is_null() { 0 } else { (unsafe { SysStringLen(txt_bstr) }) as usize };
-                            match read_bstr_bounded(txt_bstr, MAX_OBSERVE_VALUE_UTF8_BYTES) {
-                                Ok((text, decode_trunc, lower)) => {
-                                    let truncated = decode_trunc || raw_units >= (MAX_OBSERVE_VALUE_UTF8_BYTES + 1);
-                                    return build_value_observation(
-                                        "text_pattern",
-                                        if truncated { None } else { Some(&text) },
-                                        truncated,
-                                        if truncated { Some(format!("text exceeded {} byte/unit cap", MAX_OBSERVE_VALUE_UTF8_BYTES)) } else { None },
-                                        if truncated { Some(lower) } else { None },
-                                        expected_value,
-                                        start.elapsed().as_millis() as u64,
-                                    );
-                                }
-                                Err(e) => return value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, e),
-                            }
-                        }
+                match unsafe { read_text_pattern_document_bounded(tp.as_ptr(), MAX_OBSERVE_VALUE_UTF8_BYTES) } {
+                    Ok((text, truncated, lower)) => {
+                        return build_value_observation(
+                            "text_pattern",
+                            if truncated { None } else { Some(&text) },
+                            truncated,
+                            if truncated { Some(format!("text exceeded {} byte/unit cap", MAX_OBSERVE_VALUE_UTF8_BYTES)) } else { None },
+                            if truncated { Some(lower) } else { None },
+                            expected_value,
+                            start.elapsed().as_millis() as u64,
+                        );
                     }
+                    Err(e) => return value_observation_error("error", expected_value, start.elapsed().as_millis() as u64, e),
                 }
             }
         }
@@ -1524,11 +1683,428 @@ mod win_uia {
             error: None,
         }
     }
+
+    pub fn uia_expand_collapse_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        action: &str,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaExpandCollapseOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element(
+            hwnd, selector, smh_windows_uia_patterns::UIA_EXPAND_COLLAPSE_PATTERN_ID, &iid, deadline,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_expand_collapse on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_EXPAND_COLLAPSE_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support ExpandCollapsePattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationExpandCollapsePattern".to_string())?;
+        let before = unsafe { smh_windows_uia_patterns::read_expand_collapse_state(pat.as_ptr()) }
+            .map_err(|hr| format!("pre-action get_CurrentExpandCollapseState failed (HRESULT 0x{:08x})", hr as u32))?;
+        if before == smh_windows_uia_patterns::ExpandCollapseState::LeafNode {
+            return Err("target UIA control is in leaf_node state and cannot be expanded or collapsed".to_string());
+        }
+        pre_mutate_recheck()?;
+        let act_res = match action {
+            "expand" => unsafe { smh_windows_uia_patterns::invoke_expand(pat.as_ptr()) },
+            "collapse" => unsafe { smh_windows_uia_patterns::invoke_collapse(pat.as_ptr()) },
+            other => return Err(format!("unsupported expand/collapse action '{other}'")),
+        };
+        act_res.map_err(|hr| format!("IUIAutomationExpandCollapsePattern::{action} failed (HRESULT 0x{:08x})", hr as u32))?;
+        let (state_after, state_changed, post_read_error) = match unsafe { smh_windows_uia_patterns::read_expand_collapse_state(pat.as_ptr()) } {
+            Ok(after) => (Some(after.as_str().to_string()), Some(before != after), None),
+            Err(hr) => (None, None, Some(format!("post-action get_CurrentExpandCollapseState failed (HRESULT 0x{:08x})", hr as u32))),
+        };
+        Ok(UiaExpandCollapseOutcome {
+            element: info,
+            requested_action: action.to_string(),
+            state_before: before.as_str().to_string(),
+            state_after,
+            state_changed,
+            post_read_error,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn uia_scroll_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        horizontal: smh_windows_uia_patterns::ScrollAmount,
+        vertical: smh_windows_uia_patterns::ScrollAmount,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaScrollOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element(
+            hwnd, selector, smh_windows_uia_patterns::UIA_SCROLL_PATTERN_ID, &iid, deadline,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_scroll on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_SCROLL_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support ScrollPattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationScrollPattern".to_string())?;
+        let before = unsafe { smh_windows_uia_patterns::read_scroll_state(pat.as_ptr()) }
+            .map_err(|hr| format!("pre-scroll ScrollPattern state read failed (HRESULT 0x{:08x})", hr as u32))?;
+        if horizontal != smh_windows_uia_patterns::ScrollAmount::NoAmount && !before.horizontally_scrollable {
+            return Err("target UIA control is not horizontally scrollable".to_string());
+        }
+        if vertical != smh_windows_uia_patterns::ScrollAmount::NoAmount && !before.vertically_scrollable {
+            return Err("target UIA control is not vertically scrollable".to_string());
+        }
+        pre_mutate_recheck()?;
+        unsafe { smh_windows_uia_patterns::invoke_scroll(pat.as_ptr(), horizontal, vertical) }
+            .map_err(|hr| format!("IUIAutomationScrollPattern::Scroll failed (HRESULT 0x{:08x})", hr as u32))?;
+        let (state_after, state_changed, post_read_error) = match unsafe { smh_windows_uia_patterns::read_scroll_state(pat.as_ptr()) } {
+            Ok(after) => {
+                let changed = before.horizontal_scroll_percent != after.horizontal_scroll_percent
+                    || before.vertical_scroll_percent != after.vertical_scroll_percent;
+                (Some(UiaScrollState::from(after)), Some(changed), None)
+            }
+            Err(hr) => (None, None, Some(format!("post-scroll ScrollPattern state read failed (HRESULT 0x{:08x})", hr as u32))),
+        };
+        Ok(UiaScrollOutcome {
+            element: info,
+            horizontal_amount: horizontal.as_str().to_string(),
+            vertical_amount: vertical.as_str().to_string(),
+            state_before: UiaScrollState::from(before),
+            state_after,
+            state_changed,
+            post_read_error,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+    pub fn uia_scroll_into_view_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaScrollIntoViewOutcome, String> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element_with_opts(
+            hwnd, selector, smh_windows_uia_patterns::UIA_SCROLL_ITEM_PATTERN_ID, &iid, deadline, true,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_scroll_into_view on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let mut off_before: BOOL = 1;
+        let hr_off_b = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_OFFSCREEN));
+            f(elem.as_ptr(), &mut off_before)
+        };
+        if hr_off_b < 0 {
+            return Err(format!("pre-scroll_into_view get_CurrentIsOffscreen failed (HRESULT 0x{:08x})", hr_off_b as u32));
+        }
+        let is_offscreen_before = off_before != 0;
+        let bounds_before_px = info.bounds_px;
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_SCROLL_ITEM_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support ScrollItemPattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationScrollItemPattern".to_string())?;
+        pre_mutate_recheck()?;
+        unsafe { smh_windows_uia_patterns::invoke_scroll_into_view(pat.as_ptr()) }
+            .map_err(|hr| format!("IUIAutomationScrollItemPattern::ScrollIntoView failed (HRESULT 0x{:08x})", hr as u32))?;
+        let mut off_after: BOOL = 1;
+        let hr_off_a = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_CURRENT_IS_OFFSCREEN));
+            f(elem.as_ptr(), &mut off_after)
+        };
+        let mut rect_a = RECT::default();
+        let hr_rect_a = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(43));
+            f(elem.as_ptr(), &mut rect_a)
+        };
+        let (is_offscreen_after, bounds_after_px, visibility_or_bounds_changed, post_read_error) =
+            if hr_off_a >= 0 && hr_rect_a >= 0 {
+                let oa = off_after != 0;
+                let ba = RectPx {
+                    x: rect_a.left,
+                    y: rect_a.top,
+                    width: rect_a.right.saturating_sub(rect_a.left).max(0) as u32,
+                    height: rect_a.bottom.saturating_sub(rect_a.top).max(0) as u32,
+                };
+                (Some(oa), Some(ba), Some(oa != is_offscreen_before || ba != bounds_before_px), None)
+            } else {
+                (None, None, None, Some(format!("post-scroll_into_view readback failed (offscreen_hr=0x{:08x}, bounds_hr=0x{:08x})", hr_off_a as u32, hr_rect_a as u32)))
+            };
+        Ok(UiaScrollIntoViewOutcome {
+            element: info,
+            is_offscreen_before,
+            is_offscreen_after,
+            bounds_before_px,
+            bounds_after_px,
+            visibility_or_bounds_changed,
+            post_read_error,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn uia_set_range_value_native(
+        hwnd: u64,
+        selector: &UiaControlSelector,
+        target_value: f64,
+        timeout_ms: u64,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaSetRangeValueOutcome, String> {
+        if !target_value.is_finite() {
+            return Err("target range value must be a finite number".to_string());
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN);
+        let (_com, elem, info, diagnostics) = resolve_unique_element(
+            hwnd, selector, smh_windows_uia_patterns::UIA_RANGE_VALUE_PATTERN_ID, &iid, deadline,
+        )?;
+        if is_password_like_control(&info.role, &info.name) {
+            return Err("refused uia_set_range_value on password-like control".to_string());
+        }
+        let mut is_enabled: BOOL = 0;
+        let hr_en = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(elem.vtbl_fn(28));
+            f(elem.as_ptr(), &mut is_enabled)
+        };
+        if hr_en < 0 || is_enabled == 0 {
+            return Err("target UIA control is disabled or IsEnabled query failed".to_string());
+        }
+        let (hr_pat, pat_opt) = unsafe {
+            smh_windows_uia_patterns::query_pattern_on_element(
+                elem.as_ptr(),
+                smh_windows_uia_patterns::UIA_RANGE_VALUE_PATTERN_ID,
+                &smh_windows_uia_patterns::IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN,
+            )
+        };
+        if hr_pat < 0 {
+            return Err(format!("target UIA control does not support RangeValuePattern (HRESULT 0x{:08x})", hr_pat as u32));
+        }
+        let pat = ComPtr::new(pat_opt.unwrap_or(ptr::null_mut()))
+            .ok_or_else(|| "target UIA control does not expose IUIAutomationRangeValuePattern".to_string())?;
+        let before = unsafe { smh_windows_uia_patterns::read_range_value_state(pat.as_ptr()) }
+            .map_err(|hr| format!("pre-set RangeValuePattern state read failed (HRESULT 0x{:08x})", hr as u32))?;
+        smh_windows_uia_patterns::validate_range_value_set(target_value, &before)?;
+        pre_mutate_recheck()?;
+        unsafe { smh_windows_uia_patterns::invoke_set_range_value(pat.as_ptr(), target_value) }
+            .map_err(|hr| format!("IUIAutomationRangeValuePattern::SetValue failed (HRESULT 0x{:08x})", hr as u32))?;
+        let (state_after, value_changed, matches_target, post_read_error) = match unsafe { smh_windows_uia_patterns::read_range_value_state(pat.as_ptr()) } {
+            Ok(after) => {
+                let changed = (after.value - before.value).abs() > f64::EPSILON;
+                let matches = (after.value - target_value).abs() <= 1e-9;
+                (Some(UiaRangeValueState::from(after)), Some(changed), Some(matches), None)
+            }
+            Err(hr) => (None, None, None, Some(format!("post-set RangeValuePattern state read failed (HRESULT 0x{:08x})", hr as u32))),
+        };
+        Ok(UiaSetRangeValueOutcome {
+            element: info,
+            target_value,
+            state_before: UiaRangeValueState::from(before),
+            state_after,
+            value_changed,
+            matches_target,
+            post_read_error,
+            readback_scope: "same_com_element_immediate",
+            independent_verification_required: true,
+            foreground_before_hwnd: 0,
+            foreground_after_hwnd: 0,
+            foreground_changed: false,
+            diagnostics,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 #[cfg(windows)]
 pub use win_uia::{
-    observe_control_value_fresh_native, observe_window_summary_fresh_native, uia_invoke_native,
-    uia_select_native, uia_set_value_native, uia_toggle_native,
+    observe_control_value_fresh_native, observe_window_summary_fresh_native,
+    uia_expand_collapse_native, uia_invoke_native, uia_scroll_into_view_native, uia_scroll_native,
+    uia_select_native, uia_set_range_value_native, uia_set_value_native, uia_toggle_native,
 };
+
+#[cfg(all(test, windows))]
+#[allow(clippy::upper_case_acronyms)]
+mod text_pattern_vtable_tests {
+    use super::win_uia::read_text_pattern_document_bounded;
+    use std::ffi::c_void;
+    use std::ptr;
+    type BSTR = *mut u16;
+    type HRESULT = i32;
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SysAllocStringLen(str_in: *const u16, ui: u32) -> BSTR;
+    }
+
+    #[repr(C)]
+    struct FakeRange {
+        vtbl: *const *const c_void,
+        hr: HRESULT,
+        text: Option<String>,
+        released: bool,
+    }
+
+    #[repr(C)]
+    struct FakeTextPattern {
+        vtbl: *const *const c_void,
+        hr: HRESULT,
+        range_ptr: *mut c_void,
+    }
+
+    unsafe extern "system" fn wrong_slot_panic() -> HRESULT {
+        panic!("wrong COM vtable slot called!");
+    }
+
+    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+        let r = &mut *(this as *mut FakeRange);
+        r.released = true;
+        0
+    }
+
+    unsafe extern "system" fn fake_get_doc_range(
+        this: *mut c_void,
+        out_range: *mut *mut c_void,
+    ) -> HRESULT {
+        let tp = &*(this as *const FakeTextPattern);
+        if tp.hr < 0 {
+            return tp.hr;
+        }
+        *out_range = tp.range_ptr;
+        0
+    }
+
+    unsafe extern "system" fn fake_get_text(
+        this: *mut c_void,
+        max_len: i32,
+        out_bstr: *mut BSTR,
+    ) -> HRESULT {
+        let r = &*(this as *const FakeRange);
+        if r.hr < 0 {
+            return r.hr;
+        }
+        if let Some(ref s) = r.text {
+            let units: Vec<u16> = s.encode_utf16().take(max_len.max(0) as usize).collect();
+            *out_bstr = SysAllocStringLen(units.as_ptr(), units.len() as u32);
+        } else {
+            *out_bstr = ptr::null_mut();
+        }
+        0
+    }
+
+    #[test]
+    fn text_pattern_uses_sdk_slots_7_and_12_and_enforces_caps() {
+        let mut range_vtbl: [*const c_void; 14] = [wrong_slot_panic as *const c_void; 14];
+        range_vtbl[2] = fake_release as *const c_void;
+        range_vtbl[smh_windows_uia_patterns::VTBL_TEXT_RANGE_GET_TEXT] = fake_get_text as *const c_void;
+
+        let mut tp_vtbl: [*const c_void; 10] = [wrong_slot_panic as *const c_void; 10];
+        tp_vtbl[smh_windows_uia_patterns::VTBL_TEXT_PATTERN_DOCUMENT_RANGE] = fake_get_doc_range as *const c_void;
+
+        // 1. Normal text
+        let mut range = FakeRange { vtbl: range_vtbl.as_ptr(), hr: 0, text: Some("hello world".into()), released: false };
+        let mut tp = FakeTextPattern { vtbl: tp_vtbl.as_ptr(), hr: 0, range_ptr: (&mut range as *mut FakeRange) as *mut c_void };
+        let (txt, trunc, lower) = unsafe { read_text_pattern_document_bounded((&mut tp as *mut FakeTextPattern) as *mut c_void, 64) }.unwrap();
+        assert_eq!(txt, "hello world");
+        assert!(!trunc);
+        assert_eq!(lower, 11);
+        assert!(range.released);
+
+        // 2. Over-cap text triggers truncation
+        let mut range2 = FakeRange { vtbl: range_vtbl.as_ptr(), hr: 0, text: Some("0123456789ABCDEF".into()), released: false };
+        let mut tp2 = FakeTextPattern { vtbl: tp_vtbl.as_ptr(), hr: 0, range_ptr: (&mut range2 as *mut FakeRange) as *mut c_void };
+        let (_t2, trunc2, _l2) = unsafe { read_text_pattern_document_bounded((&mut tp2 as *mut FakeTextPattern) as *mut c_void, 8) }.unwrap();
+        assert!(trunc2);
+        assert!(range2.released);
+
+        // 3. Null BSTR returns empty non-truncated
+        let mut range3 = FakeRange { vtbl: range_vtbl.as_ptr(), hr: 0, text: None, released: false };
+        let mut tp3 = FakeTextPattern { vtbl: tp_vtbl.as_ptr(), hr: 0, range_ptr: (&mut range3 as *mut FakeRange) as *mut c_void };
+        let (t3, trunc3, _) = unsafe { read_text_pattern_document_bounded((&mut tp3 as *mut FakeTextPattern) as *mut c_void, 64) }.unwrap();
+        assert_eq!(t3, "");
+        assert!(!trunc3);
+
+        // 4. Failing HRESULT propagates cleanly
+        let mut tp4 = FakeTextPattern { vtbl: tp_vtbl.as_ptr(), hr: -2147467259, range_ptr: ptr::null_mut() };
+        let err = unsafe { read_text_pattern_document_bounded((&mut tp4 as *mut FakeTextPattern) as *mut c_void, 64) }.unwrap_err();
+        assert!(err.contains("get_DocumentRange failed"));
+    }
+}
 

@@ -20,7 +20,11 @@
     "uia_set_value",
     "uia_invoke",
     "uia_toggle",
-    "uia_select"
+    "uia_select",
+    "uia_expand_collapse",
+    "uia_scroll",
+    "uia_scroll_into_view",
+    "uia_set_range_value"
   ],
   "command": ["../../target/debug/smh-plugin-windows-gui-input"]
 }

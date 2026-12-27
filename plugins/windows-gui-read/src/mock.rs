@@ -333,6 +333,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 1]),
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Text".into(),
@@ -347,6 +349,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 2]),
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -361,6 +365,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 3]),
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Button".into(),
@@ -375,6 +381,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 4]),
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -389,6 +397,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: None,
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Edit".into(),
@@ -403,6 +413,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: None,
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "Text".into(),
@@ -417,6 +429,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 7]),
                 toggle_state: None,
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "CheckBox".to_string(),
@@ -431,6 +445,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 10]),
                 toggle_state: Some("indeterminate".to_string()),
                 is_selected: None,
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "RadioButton".to_string(),
@@ -445,6 +461,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 11]),
                 toggle_state: None,
                 is_selected: Some(false),
+                expand_collapse_state: None,
+                range_value: None,
             },
             RawUiNode {
                 role: "RadioButton".to_string(),
@@ -459,6 +477,8 @@ impl GuiBackend for MockGuiBackend {
                 runtime_id: Some(vec![42, w.hwnd as i32, 12]),
                 toggle_state: None,
                 is_selected: Some(true),
+                expand_collapse_state: None,
+                range_value: None,
             },
         ];
         let mut scoped_root_label: Option<String> = None;
@@ -945,6 +965,38 @@ impl GuiBackend for MockGuiBackend {
                 is_selected: m.is_selected,
                 pattern_hr: Some("0x00000000".to_string()),
                 state_hr: m.is_selected.map(|_| "0x00000000".to_string()),
+            },
+            expand_collapse: crate::uia::ExpandCollapsePatternState {
+                supported: m.role == "ComboBox",
+                state: if m.role == "ComboBox" { Some("collapsed".to_string()) } else { None },
+                pattern_hr: Some("0x00000000".to_string()),
+                state_hr: if m.role == "ComboBox" { Some("0x00000000".to_string()) } else { None },
+            },
+            scroll: crate::uia::ScrollPatternState {
+                supported: m.role == "Document",
+                horizontally_scrollable: if m.role == "Document" { Some(false) } else { None },
+                vertically_scrollable: if m.role == "Document" { Some(true) } else { None },
+                horizontal_scroll_percent: None,
+                vertical_scroll_percent: if m.role == "Document" { Some(12.5) } else { None },
+                horizontal_view_size: if m.role == "Document" { Some(100.0) } else { None },
+                vertical_view_size: if m.role == "Document" { Some(35.0) } else { None },
+                pattern_hr: Some("0x00000000".to_string()),
+                state_hr: if m.role == "Document" { Some("0x00000000".to_string()) } else { None },
+            },
+            scroll_item: crate::uia::ScrollItemPatternState {
+                supported: m.role == "RadioButton",
+                pattern_hr: Some("0x00000000".to_string()),
+            },
+            range_value: crate::uia::RangeValuePatternState {
+                supported: m.role == "Slider",
+                value: if m.role == "Slider" { Some(50.0) } else { None },
+                minimum: if m.role == "Slider" { Some(0.0) } else { None },
+                maximum: if m.role == "Slider" { Some(100.0) } else { None },
+                small_change: if m.role == "Slider" { Some(1.0) } else { None },
+                large_change: if m.role == "Slider" { Some(10.0) } else { None },
+                is_read_only: if m.role == "Slider" { Some(false) } else { None },
+                pattern_hr: Some("0x00000000".to_string()),
+                state_hr: if m.role == "Slider" { Some("0x00000000".to_string()) } else { None },
             },
         };
         Ok(ControlStateInspection {

@@ -7,7 +7,7 @@ use crate::backend::{
     SessionActivityStatus, UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{build_value_observation, is_password_like_control, role_matches_observe_filter, truncate_diag_label, value_observation_error, window_observation_error, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaObservedNode, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation, MAX_DIAGNOSTIC_CANDIDATES, MAX_OBSERVE_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
+use crate::uia::{build_value_observation, is_password_like_control, role_matches_observe_filter, truncate_diag_label, value_observation_error, window_observation_error, UiaCandidateSummary, UiaControlSelector, UiaElementInfo, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaObservedNode, UiaResolutionDiagnostics, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaRangeValueState, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaScrollState, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation, MAX_DIAGNOSTIC_CANDIDATES, MAX_OBSERVE_VALUE_UTF8_BYTES, UIA_DPI_AWARENESS, UIA_TRAVERSAL_VIEW};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -46,6 +46,13 @@ pub struct MockUiaControl {
     pub supports_selection_item: bool,
     pub is_selected: bool,
     pub selection_group: Option<String>,
+    pub supports_expand_collapse: bool,
+    pub expand_collapse_state: String,
+    pub supports_scroll: bool,
+    pub scroll_state: Option<UiaScrollState>,
+    pub supports_scroll_item: bool,
+    pub supports_range_value: bool,
+    pub range_value_state: Option<UiaRangeValueState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +67,10 @@ pub enum MockEvent {
     UiaInvoke { hwnd: u64, automation_id: String },
     UiaToggle { hwnd: u64, automation_id: String },
     UiaSelect { hwnd: u64, automation_id: String },
+    UiaExpandCollapse { hwnd: u64, automation_id: String, action: String },
+    UiaScroll { hwnd: u64, automation_id: String, horizontal: String, vertical: String },
+    UiaScrollIntoView { hwnd: u64, automation_id: String },
+    UiaSetRangeValue { hwnd: u64, automation_id: String },
 }
 
 pub struct MockInputBackend {
@@ -256,6 +267,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -278,6 +296,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -300,6 +325,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -322,6 +354,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -344,6 +383,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -366,6 +412,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -388,6 +441,13 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -410,6 +470,105 @@ impl MockInputBackend {
                     supports_selection_item: false,
                     is_selected: false,
                     selection_group: None,
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "ComboBox".into(), name: "Theme Selector".into(), automation_id: "theme_combo".into(),
+                    runtime_id: Some(vec![42, 1002, 20]),
+                    bounds_px: RectPx { x: 2020, y: 510, width: 160, height: 28 },
+                    is_enabled: true, is_offscreen: false, is_password: false,
+                    supports_value: false, is_read_only: false, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: true, expand_collapse_state: "collapsed".into(),
+                    supports_scroll: false, scroll_state: None, supports_scroll_item: false,
+                    supports_range_value: false, range_value_state: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "TreeItem".into(), name: "Leaf Entry".into(), automation_id: "leaf_item".into(),
+                    runtime_id: Some(vec![42, 1002, 21]),
+                    bounds_px: RectPx { x: 2020, y: 545, width: 160, height: 22 },
+                    is_enabled: true, is_offscreen: false, is_password: false,
+                    supports_value: false, is_read_only: false, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: true, expand_collapse_state: "leaf_node".into(),
+                    supports_scroll: false, scroll_state: None, supports_scroll_item: false,
+                    supports_range_value: false, range_value_state: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "Pane".into(), name: "Log Viewport".into(), automation_id: "log_scroll".into(),
+                    runtime_id: Some(vec![42, 1002, 22]),
+                    bounds_px: RectPx { x: 2020, y: 575, width: 300, height: 120 },
+                    is_enabled: true, is_offscreen: false, is_password: false,
+                    supports_value: false, is_read_only: false, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: false, expand_collapse_state: String::new(),
+                    supports_scroll: true,
+                    scroll_state: Some(UiaScrollState {
+                        horizontally_scrollable: false, vertically_scrollable: true,
+                        horizontal_scroll_percent: None, vertical_scroll_percent: Some(0.0),
+                        horizontal_view_size: Some(100.0), vertical_view_size: Some(25.0),
+                    }),
+                    supports_scroll_item: false,
+                    supports_range_value: false, range_value_state: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "ListItem".into(), name: "Offscreen Row".into(), automation_id: "offscreen_row".into(),
+                    runtime_id: Some(vec![42, 1002, 23]),
+                    bounds_px: RectPx { x: 2020, y: 980, width: 280, height: 24 },
+                    is_enabled: true, is_offscreen: true, is_password: false,
+                    supports_value: false, is_read_only: false, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: false, expand_collapse_state: String::new(),
+                    supports_scroll: false, scroll_state: None, supports_scroll_item: true,
+                    supports_range_value: false, range_value_state: None,
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "Slider".into(), name: "Volume".into(), automation_id: "volume_slider".into(),
+                    runtime_id: Some(vec![42, 1002, 24]),
+                    bounds_px: RectPx { x: 2020, y: 705, width: 200, height: 24 },
+                    is_enabled: true, is_offscreen: false, is_password: false,
+                    supports_value: false, is_read_only: false, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: false, expand_collapse_state: String::new(),
+                    supports_scroll: false, scroll_state: None, supports_scroll_item: false,
+                    supports_range_value: true,
+                    range_value_state: Some(UiaRangeValueState {
+                        value: 50.0, minimum: 0.0, maximum: 100.0,
+                        small_change: 1.0, large_change: 10.0, is_read_only: false,
+                    }),
+                },
+                MockUiaControl {
+                    hwnd: 1002, role: "ProgressBar".into(), name: "Build Progress".into(), automation_id: "build_progress".into(),
+                    runtime_id: Some(vec![42, 1002, 25]),
+                    bounds_px: RectPx { x: 2020, y: 735, width: 200, height: 18 },
+                    is_enabled: true, is_offscreen: false, is_password: false,
+                    supports_value: false, is_read_only: true, supports_invoke: false,
+                    value: String::new(), simulate_readback_mismatch: false,
+                    supports_toggle: false, toggle_state: String::new(), tri_state_toggle: false,
+                    supports_selection_item: false, is_selected: false, selection_group: None,
+                    supports_expand_collapse: false, expand_collapse_state: String::new(),
+                    supports_scroll: false, scroll_state: None, supports_scroll_item: false,
+                    supports_range_value: true,
+                    range_value_state: Some(UiaRangeValueState {
+                        value: 40.0, minimum: 0.0, maximum: 100.0,
+                        small_change: 1.0, large_change: 10.0, is_read_only: true,
+                    }),
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -432,6 +591,13 @@ impl MockInputBackend {
                     supports_selection_item: true,
                     is_selected: false,
                     selection_group: Some("opts".into()),
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
                 MockUiaControl {
                     hwnd: 1002,
@@ -454,6 +620,13 @@ impl MockInputBackend {
                     supports_selection_item: true,
                     is_selected: true,
                     selection_group: Some("opts".into()),
+                    supports_expand_collapse: false,
+                    expand_collapse_state: String::new(),
+                    supports_scroll: false,
+                    scroll_state: None,
+                    supports_scroll_item: false,
+                    supports_range_value: false,
+                    range_value_state: None,
                 },
             ],
         }
@@ -1420,6 +1593,220 @@ impl InputBackend for MockInputBackend {
         })))
     }
 
+    fn uia_expand_collapse(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        action: &str,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaExpandCollapseOutcome)>, String> {
+        if self.locked_desktop { return Err("interactive desktop is unavailable, locked, or on a secure desktop".into()); }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd).ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?.clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated { return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd)); }
+        if win.pid != target.expected_pid { return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid)); }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget { hwnd: win.hwnd, pid: win.pid, class_name: win.class_name.clone(), title: win.title.clone(), bounds_px: win.bounds_px };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let (matched_idx, diag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, selector, false)?;
+        let ctrl = &self.uia_controls[matched_idx];
+        if ctrl.is_password || is_password_like_control(&ctrl.role, &ctrl.name) { return Err("refused uia_expand_collapse on password-like control".into()); }
+        if !ctrl.is_enabled { return Err("target UIA control is disabled".into()); }
+        if !ctrl.supports_expand_collapse { return Err("target UIA control does not support ExpandCollapsePattern".into()); }
+        if ctrl.expand_collapse_state == "leaf_node" { return Err("target UIA control is in leaf_node state and cannot be expanded or collapsed".into()); }
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.session_activity_status();
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let cmut = &mut self.uia_controls[matched_idx];
+        let before = cmut.expand_collapse_state.clone();
+        let after = match action {
+            "expand" => "expanded".to_string(),
+            "collapse" => "collapsed".to_string(),
+            other => return Err(format!("unsupported expand/collapse action '{other}'")),
+        };
+        cmut.expand_collapse_state = after.clone();
+        let info = UiaElementInfo { role: cmut.role.clone(), name: cmut.name.clone(), automation_id: cmut.automation_id.clone(), bounds_px: cmut.bounds_px };
+        self.events.push(MockEvent::UiaExpandCollapse { hwnd: target.hwnd, automation_id: info.automation_id.clone(), action: action.to_string() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaExpandCollapseOutcome {
+            element: info, requested_action: action.to_string(),
+            state_changed: Some(before != after), state_before: before, state_after: Some(after),
+            post_read_error: None, readback_scope: "same_com_element_immediate", independent_verification_required: true,
+            foreground_before_hwnd: fg_before, foreground_after_hwnd: fg_after, foreground_changed: fg_before != fg_after,
+            diagnostics: diag, elapsed_ms: 1,
+        })))
+    }
+
+    fn uia_scroll(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        horizontal: smh_windows_uia_patterns::ScrollAmount,
+        vertical: smh_windows_uia_patterns::ScrollAmount,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollOutcome)>, String> {
+        if self.locked_desktop { return Err("interactive desktop is unavailable, locked, or on a secure desktop".into()); }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd).ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?.clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated { return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd)); }
+        if win.pid != target.expected_pid { return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid)); }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget { hwnd: win.hwnd, pid: win.pid, class_name: win.class_name.clone(), title: win.title.clone(), bounds_px: win.bounds_px };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let (matched_idx, diag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, selector, false)?;
+        let ctrl = &self.uia_controls[matched_idx];
+        if ctrl.is_password || is_password_like_control(&ctrl.role, &ctrl.name) { return Err("refused uia_scroll on password-like control".into()); }
+        if !ctrl.is_enabled { return Err("target UIA control is disabled".into()); }
+        if !ctrl.supports_scroll { return Err("target UIA control does not support ScrollPattern".into()); }
+        let before = ctrl.scroll_state.clone().ok_or_else(|| "target UIA control has no ScrollPattern state".to_string())?;
+        if horizontal != smh_windows_uia_patterns::ScrollAmount::NoAmount && !before.horizontally_scrollable {
+            return Err("target UIA control is not horizontally scrollable".into());
+        }
+        if vertical != smh_windows_uia_patterns::ScrollAmount::NoAmount && !before.vertically_scrollable {
+            return Err("target UIA control is not vertically scrollable".into());
+        }
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.session_activity_status();
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let step = |cur: Option<f64>, amt: smh_windows_uia_patterns::ScrollAmount| -> Option<f64> {
+            let v = cur?;
+            let d = match amt {
+                smh_windows_uia_patterns::ScrollAmount::LargeDecrement => -25.0,
+                smh_windows_uia_patterns::ScrollAmount::SmallDecrement => -5.0,
+                smh_windows_uia_patterns::ScrollAmount::NoAmount => 0.0,
+                smh_windows_uia_patterns::ScrollAmount::SmallIncrement => 5.0,
+                smh_windows_uia_patterns::ScrollAmount::LargeIncrement => 25.0,
+            };
+            Some((v + d).clamp(0.0, 100.0))
+        };
+        let mut after = before.clone();
+        if before.horizontally_scrollable { after.horizontal_scroll_percent = step(before.horizontal_scroll_percent, horizontal); }
+        if before.vertically_scrollable { after.vertical_scroll_percent = step(before.vertical_scroll_percent, vertical); }
+        let cmut = &mut self.uia_controls[matched_idx];
+        cmut.scroll_state = Some(after.clone());
+        let info = UiaElementInfo { role: cmut.role.clone(), name: cmut.name.clone(), automation_id: cmut.automation_id.clone(), bounds_px: cmut.bounds_px };
+        self.events.push(MockEvent::UiaScroll { hwnd: target.hwnd, automation_id: info.automation_id.clone(), horizontal: horizontal.as_str().into(), vertical: vertical.as_str().into() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let changed = before.horizontal_scroll_percent != after.horizontal_scroll_percent || before.vertical_scroll_percent != after.vertical_scroll_percent;
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaScrollOutcome {
+            element: info, horizontal_amount: horizontal.as_str().into(), vertical_amount: vertical.as_str().into(),
+            state_before: before, state_after: Some(after), state_changed: Some(changed), post_read_error: None,
+            readback_scope: "same_com_element_immediate", independent_verification_required: true,
+            foreground_before_hwnd: fg_before, foreground_after_hwnd: fg_after, foreground_changed: fg_before != fg_after,
+            diagnostics: diag, elapsed_ms: 1,
+        })))
+    }
+    fn uia_scroll_into_view(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollIntoViewOutcome)>, String> {
+        if self.locked_desktop { return Err("interactive desktop is unavailable, locked, or on a secure desktop".into()); }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd).ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?.clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated { return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd)); }
+        if win.pid != target.expected_pid { return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid)); }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget { hwnd: win.hwnd, pid: win.pid, class_name: win.class_name.clone(), title: win.title.clone(), bounds_px: win.bounds_px };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let (matched_idx, diag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, selector, true)?;
+        let ctrl = &self.uia_controls[matched_idx];
+        if ctrl.is_password || is_password_like_control(&ctrl.role, &ctrl.name) { return Err("refused uia_scroll_into_view on password-like control".into()); }
+        if !ctrl.is_enabled { return Err("target UIA control is disabled".into()); }
+        if !ctrl.supports_scroll_item { return Err("target UIA control does not support ScrollItemPattern".into()); }
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.session_activity_status();
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let cmut = &mut self.uia_controls[matched_idx];
+        let off_before = cmut.is_offscreen;
+        let bounds_before = cmut.bounds_px;
+        if cmut.is_offscreen {
+            cmut.is_offscreen = false;
+            cmut.bounds_px.y = 600;
+        }
+        let off_after = cmut.is_offscreen;
+        let bounds_after = cmut.bounds_px;
+        let info = UiaElementInfo { role: cmut.role.clone(), name: cmut.name.clone(), automation_id: cmut.automation_id.clone(), bounds_px: bounds_after };
+        self.events.push(MockEvent::UiaScrollIntoView { hwnd: target.hwnd, automation_id: info.automation_id.clone() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaScrollIntoViewOutcome {
+            element: info, is_offscreen_before: off_before, is_offscreen_after: Some(off_after),
+            bounds_before_px: bounds_before, bounds_after_px: Some(bounds_after),
+            visibility_or_bounds_changed: Some(off_before != off_after || bounds_before != bounds_after),
+            post_read_error: None, readback_scope: "same_com_element_immediate", independent_verification_required: true,
+            foreground_before_hwnd: fg_before, foreground_after_hwnd: fg_after, foreground_changed: fg_before != fg_after,
+            diagnostics: diag, elapsed_ms: 1,
+        })))
+    }
+
+    fn uia_set_range_value(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        value: f64,
+        _timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String> {
+        if !value.is_finite() { return Err("target range value must be a finite number".into()); }
+        if self.locked_desktop { return Err("interactive desktop is unavailable, locked, or on a secure desktop".into()); }
+        let win = self.windows.iter().find(|w| w.hwnd == target.hwnd).ok_or_else(|| format!("target window hwnd {} does not exist", target.hwnd))?.clone();
+        if !win.is_visible || win.is_minimized || !win.is_enabled || win.is_elevated { return Err(format!("target window hwnd {} is unavailable or elevated", target.hwnd)); }
+        if win.pid != target.expected_pid { return Err(format!("target window hwnd {} pid mismatch: actual {}, expected {}", target.hwnd, win.pid, target.expected_pid)); }
+        let was_fg = win.is_foreground;
+        let verified = VerifiedTarget { hwnd: win.hwnd, pid: win.pid, class_name: win.class_name.clone(), title: win.title.clone(), bounds_px: win.bounds_px };
+        let fg_before = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        let (matched_idx, diag) = resolve_mock_uia_control(&self.uia_controls, target.hwnd, selector, false)?;
+        let ctrl = &self.uia_controls[matched_idx];
+        if ctrl.is_password || is_password_like_control(&ctrl.role, &ctrl.name) { return Err("refused uia_set_range_value on password-like control".into()); }
+        if !ctrl.is_enabled { return Err("target UIA control is disabled".into()); }
+        if !ctrl.supports_range_value { return Err("target UIA control does not support RangeValuePattern".into()); }
+        let before = ctrl.range_value_state.clone().ok_or_else(|| "target UIA control has no RangeValuePattern state".to_string())?;
+        let snap = smh_windows_uia_patterns::RangeValuePatternSnapshot {
+            value: before.value, minimum: before.minimum, maximum: before.maximum,
+            small_change: before.small_change, large_change: before.large_change, is_read_only: before.is_read_only,
+        };
+        smh_windows_uia_patterns::validate_range_value_set(value, &snap)?;
+        pre_mutate_recheck()?;
+        if preflight.is_enabled() {
+            let activity = self.session_activity_status();
+            if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                return Ok(UiaPreflightOutcome::Denied(denial));
+            }
+        }
+        let mut after = before.clone();
+        after.value = value;
+        let cmut = &mut self.uia_controls[matched_idx];
+        cmut.range_value_state = Some(after.clone());
+        let info = UiaElementInfo { role: cmut.role.clone(), name: cmut.name.clone(), automation_id: cmut.automation_id.clone(), bounds_px: cmut.bounds_px };
+        self.events.push(MockEvent::UiaSetRangeValue { hwnd: target.hwnd, automation_id: info.automation_id.clone() });
+        let fg_after = self.windows.iter().find(|w| w.is_foreground).map(|w| w.hwnd).unwrap_or(0);
+        Ok(UiaPreflightOutcome::Executed((verified, was_fg, UiaSetRangeValueOutcome {
+            element: info, target_value: value,
+            value_changed: Some((after.value - before.value).abs() > f64::EPSILON),
+            matches_target: Some((after.value - value).abs() <= 1e-9),
+            state_before: before, state_after: Some(after), post_read_error: None,
+            readback_scope: "same_com_element_immediate", independent_verification_required: true,
+            foreground_before_hwnd: fg_before, foreground_after_hwnd: fg_after, foreground_changed: fg_before != fg_after,
+            diagnostics: diag, elapsed_ms: 1,
+        })))
+    }
     fn observe_uia_control_value_fresh(
         &self,
         target: &TargetWindowSpec,
@@ -1580,4 +1967,31 @@ impl InputBackend for MockInputBackend {
             error: None,
         }
     }
+}
+
+fn resolve_mock_uia_control(
+    controls: &[MockUiaControl],
+    hwnd: u64,
+    selector: &UiaControlSelector,
+    allow_offscreen: bool,
+) -> Result<(usize, UiaResolutionDiagnostics), String> {
+    let mut diag = UiaResolutionDiagnostics { total_descendants: controls.len(), ..Default::default() };
+    let mut matches: Vec<usize> = Vec::new();
+    for (idx, ctrl) in controls.iter().enumerate() {
+        if ctrl.hwnd != hwnd { continue; }
+        if ctrl.role != selector.role { continue; }
+        diag.role_matches += 1;
+        if !allow_offscreen && ctrl.is_offscreen { diag.offscreen_or_hr_skipped += 1; continue; }
+        if ctrl.is_password { diag.password_or_hr_skipped += 1; continue; }
+        if let Some(ref exp_name) = selector.name { if &ctrl.name != exp_name { continue; } diag.name_matches += 1; }
+        if let Some(ref exp_id) = selector.automation_id { if &ctrl.automation_id != exp_id { continue; } diag.automation_id_matches += 1; }
+        if let Some(exp_bounds) = selector.expected_bounds_px { if ctrl.bounds_px != exp_bounds { continue; } diag.bounds_matches += 1; }
+        if let Some(ref exp_rt) = selector.expected_runtime_id {
+            if !exp_rt.is_empty() && ctrl.runtime_id.as_deref() != Some(exp_rt.as_slice()) { continue; }
+        }
+        matches.push(idx);
+    }
+    if matches.is_empty() { return Err(format!("no UIA control matched selector (role='{}')", selector.role)); }
+    if matches.len() > 1 { return Err(format!("ambiguous UIA selector: {} controls matched (role='{}')", matches.len(), selector.role)); }
+    Ok((matches[0], diag))
 }

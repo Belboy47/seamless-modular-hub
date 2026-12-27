@@ -1,7 +1,7 @@
 //! Input backend abstraction and guaranteed hold-release tracker.
 
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
+use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,7 +290,43 @@ pub trait InputBackend {
         preflight: &NonInterferencePreflight,
         pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSelectOutcome)>, String>;
-    fn observe_uia_control_value_fresh(
+    fn uia_expand_collapse(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        action: &str,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaExpandCollapseOutcome)>, String>;
+    #[allow(clippy::too_many_arguments)]
+    fn uia_scroll(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        horizontal: smh_windows_uia_patterns::ScrollAmount,
+        vertical: smh_windows_uia_patterns::ScrollAmount,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollOutcome)>, String>;
+    fn uia_scroll_into_view(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollIntoViewOutcome)>, String>;
+    fn uia_set_range_value(
+        &mut self,
+        target: &TargetWindowSpec,
+        selector: &UiaControlSelector,
+        value: f64,
+        timeout_ms: u64,
+        preflight: &NonInterferencePreflight,
+        pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String>;    fn observe_uia_control_value_fresh(
         &self,
         target: &TargetWindowSpec,
         selector: &UiaControlSelector,

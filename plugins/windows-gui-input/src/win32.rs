@@ -14,7 +14,7 @@ use crate::backend::{
     UiaPreflightOutcome, VerifiedTarget,
 };
 use crate::policy::{MouseButton, RectPx, TargetWindowSpec};
-use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
+use crate::uia::{UiaControlSelector, UiaInvokeObserveOpts, UiaInvokeOutcome, UiaSelectOutcome, UiaSetValueObserveOpts, UiaSetValueOutcome, UiaExpandCollapseOutcome, UiaScrollIntoViewOutcome, UiaScrollOutcome, UiaSetRangeValueOutcome, UiaToggleOutcome, UiaValueObservation, UiaWindowObservation};
 
 /// Verifies that `focus_window` actually promoted `target_hwnd` to foreground.
 /// Never accepts a nonzero `SetForegroundWindow` return alone when `GetForegroundWindow()` disagrees.
@@ -177,7 +177,50 @@ impl InputBackend for RealWindowsInputBackend {
     ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSelectOutcome)>, String> {
         Err("unsupported platform: windows_gui_input requires Windows".to_string())
     }
-    fn observe_uia_control_value_fresh(
+    fn uia_expand_collapse(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _action: &str,
+        _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaExpandCollapseOutcome)>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+    fn uia_scroll(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _horizontal: smh_windows_uia_patterns::ScrollAmount,
+        _vertical: smh_windows_uia_patterns::ScrollAmount,
+        _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollOutcome)>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+    fn uia_scroll_into_view(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollIntoViewOutcome)>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }
+    fn uia_set_range_value(
+        &mut self,
+        _target: &TargetWindowSpec,
+        _selector: &UiaControlSelector,
+        _value: f64,
+        _timeout_ms: u64,
+        _preflight: &NonInterferencePreflight,
+        _pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String> {
+        Err("unsupported platform: windows_gui_input requires Windows".to_string())
+    }    fn observe_uia_control_value_fresh(
         &self,
         _target: &TargetWindowSpec,
         _selector: &UiaControlSelector,
@@ -1293,7 +1336,141 @@ mod win_impl {
             Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
         }
 
-        fn observe_uia_control_value_fresh(
+        fn uia_expand_collapse(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            action: &str,
+            timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaExpandCollapseOutcome)>, String> {
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let (_fresh, _) = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err("__smh_preflight_denied__".to_string());
+                    }
+                }
+                Ok(())
+            };
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let res = crate::uia::uia_expand_collapse_native(verified.hwnd, selector, action, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() { return Ok(UiaPreflightOutcome::Denied(denial)); }
+            let mut outcome = res?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }
+
+        fn uia_scroll(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            horizontal: smh_windows_uia_patterns::ScrollAmount,
+            vertical: smh_windows_uia_patterns::ScrollAmount,
+            timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollOutcome)>, String> {
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let (_fresh, _) = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err("__smh_preflight_denied__".to_string());
+                    }
+                }
+                Ok(())
+            };
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let res = crate::uia::uia_scroll_native(verified.hwnd, selector, horizontal, vertical, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() { return Ok(UiaPreflightOutcome::Denied(denial)); }
+            let mut outcome = res?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }
+
+        fn uia_scroll_into_view(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaScrollIntoViewOutcome)>, String> {
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let (_fresh, _) = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err("__smh_preflight_denied__".to_string());
+                    }
+                }
+                Ok(())
+            };
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let res = crate::uia::uia_scroll_into_view_native(verified.hwnd, selector, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() { return Ok(UiaPreflightOutcome::Denied(denial)); }
+            let mut outcome = res?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }
+
+        fn uia_set_range_value(
+            &mut self,
+            target: &TargetWindowSpec,
+            selector: &UiaControlSelector,
+            value: f64,
+            timeout_ms: u64,
+            preflight: &NonInterferencePreflight,
+            pre_mutate_recheck: &dyn Fn() -> Result<(), String>,
+        ) -> Result<UiaPreflightOutcome<(VerifiedTarget, bool, UiaSetRangeValueOutcome)>, String> {
+            let (verified, was_fg) = verify_target_identity_no_fg(target)?;
+            let denial_slot: std::cell::RefCell<Option<NonInterferenceDenial>> = std::cell::RefCell::new(None);
+            let combined_recheck = || -> Result<(), String> {
+                pre_mutate_recheck()?;
+                let (_fresh, _) = verify_target_identity_no_fg(target)?;
+                if preflight.is_enabled() {
+                    let activity = query_session_activity_status();
+                    if let Err(denial) = evaluate_non_interference_preflight(&activity, target.hwnd, preflight, "pre_mutation_recheck") {
+                        *denial_slot.borrow_mut() = Some(denial);
+                        return Err("__smh_preflight_denied__".to_string());
+                    }
+                }
+                Ok(())
+            };
+            let fg_before = unsafe { GetForegroundWindow() as usize as u64 };
+            let res = crate::uia::uia_set_range_value_native(verified.hwnd, selector, value, timeout_ms, &combined_recheck);
+            if let Some(denial) = denial_slot.into_inner() { return Ok(UiaPreflightOutcome::Denied(denial)); }
+            let mut outcome = res?;
+            let fg_after = unsafe { GetForegroundWindow() as usize as u64 };
+            outcome.foreground_before_hwnd = fg_before;
+            outcome.foreground_after_hwnd = fg_after;
+            outcome.foreground_changed = fg_before != fg_after;
+            Ok(UiaPreflightOutcome::Executed((verified, was_fg, outcome)))
+        }        fn observe_uia_control_value_fresh(
             &self,
             target: &TargetWindowSpec,
             selector: &UiaControlSelector,
