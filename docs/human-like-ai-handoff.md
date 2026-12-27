@@ -620,3 +620,47 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 
 ### 4. Evidence-Based Default Decision
 - **Default changed from legacy scalar nearest-neighbor to SIMD `bilinear`**: eliminates 1px UI stroke loss (0% -> 100% survival), boosts fidelity by +13.3 to +19.1 dB PSNR on real mixed-DPI UI captures, and shrinks JPEG payloads by 10.7%–20.4% (saving a full 32 KiB artifact chunk on 4K/1080p captures) at ~4.6–6.5ms AVX2 cost and zero peak-memory increase on 4K. Callers can explicitly opt into `"nearest"` (0.8–1.0ms, 3–4x faster than legacy scalar), `"box"`, `"catmull_rom"` (crispest UI text, 3.8–8.5ms), or `"lanczos3"`.
+---
+
+## SMH-LIVE-001-STEP-52B2: Real End-to-End Gemini Image-Delivery Analysis & Stateless Unchanged-Frame Short-Circuit (`plugins/windows-gui-read`)
+
+### 1. Pre-Implementation Research (MCP ImageContent, Client Behavior & Accessibility-First Precedents)
+| Source / Implementation | URL | License | Key Finding & Decision |
+| :--- | :--- | :--- | :--- |
+| **MCP `ImageContent` Specification (2025-11-25 / draft)** | https://modelcontextprotocol.io/specification/draft/schema & https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.ts | MIT | Standardizes `{ type: "image", data: "<base64>", mimeType }`. Verified SMH Hub (`server/src/dashboard/mcp.rs:1921-1934`) already emits spec-compliant `ImageContent` + JSON metadata text block in `read_plugin_image` (aggregating chunks up to 2 MiB on-hub). |
+| **MCP Client Image Rendering Discrepancies (`patent.dev`)** | https://patent.dev/model-context-protocol-has-an-image-problem/ | Public article | Documents inconsistent `ImageContent` handling across MCP hosts (stripping image blocks or dumping raw base64 text); warns against assuming every MCP host renders `ImageContent`. |
+| **Microsoft Azure Dev Blog (MCP Images & Apps)** | https://techcommunity.microsoft.com/blog/azuredevcommunityblog/beyond-text-returning-images-and-interactive-apps-from-mcp-servers/4535865 | Public article | Confirms `ImageContent` requires explicit host multimodal support. |
+| **Playwright MCP & `rod-mcp` Token Cost Analysis** | https://github.com/microsoft/playwright-mcp & https://github.com/aliwatters/rod-mcp/issues/34 | Apache-2.0 / MIT | Base64 returned as text costs ~100k-140k tokens (50-120x more than vision APIs); accessibility snapshots remain the primary default, with images opt-in. |
+| **RenderScreenshot Agent Benchmark** | https://renderscreenshot.com/agents | Public benchmark | Median across 26 pages: raw HTML 97,744 tokens, accessibility tree 8,148, visible text 2,066, 1280x800 screenshot 1,334 vision tokens; JPEG/WebP q=80 halves transfer size vs PNG. |
+| **`Benni-OS/mcp-forge`** | https://github.com/benni-os/mcp-forge | MIT | Demonstrates bounded delta/unchanged compaction to avoid redundant payloads across repeated observations. |
+
+### 2. Live End-to-End Gemini Provider Verification (`N = 3`, `windows-stage`, `DISPLAY2` crop `x=420, y=60, 800x400`, `direct_region_capture=true`)
+*Missing data note*: Provider-internal MCP host/network wall-clock timings are not exposed to the Gemini model runtime; local plugin phase timings (`capture_ms`, `encode_ms`, `plugin_total_ms`), bytes, chunks, RPC counts, and actual provider-visible outputs were recorded directly.
+
+| Path & Format | Trials (`N=3` crop + 1x 4K) | Local Plugin Total (ms) | Encoded Bytes / Chunks | Provider RPCs | Provider-Visible Result in Gemini |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`read_plugin_image` ? JPEG q=80 4:2:0** | T1 / T2 / T3 (+ 4K) | 9 / 13 / 9 (4K: 198) | 32,576 (1 ch) / 38,253 (2 ch) / 28,301 (1 ch) (4K: 551,821 / 17 ch) | **2** (`capture_screen` + `read_plugin_image`) | **NO image rendered.** Gemini MCP host dropped the `ImageContent` block and delivered only the `type: "text"` JSON metadata (`artifact_id`, `mime_type`, `sha256`, `total_bytes`). |
+| **`read_plugin_image` ? JPEG q=80 4:4:4** | T2 / T3 (+ 4K) | 13 / 14 (4K: 200) | 40,152 (2 ch) / 30,202 (1 ch) (4K: 619,677 / 19 ch) | **2** | **NO image rendered.** Same: only JSON metadata text reached Gemini. |
+| **`read_plugin_image` ? PNG** | T1 / T2 / T3 (+ 4K) | 19 / 17 / 16 (4K: 240) | 39,592 (2 ch) / 54,559 (2 ch) / 38,186 (2 ch) (4K: 914,679 / 28 ch) | **2** | **NO image rendered.** Same: only JSON metadata text reached Gemini. |
+| **`read_plugin_artifact` (32 KiB chunks) ? JPEG & PNG** | T1 / T2 / T3 | same capture | 1-2 chunks | **2-3** (`capture_screen` + 1-2 chunk reads) | **Broken on offset=0** (even for single-chunk 28-32 KiB JPEGs): Gemini's tool-response parser sniffed image MIME and errored (`[A file "result" (image/jpeg|png) could not be opened because it is damaged or malformed]`). Continuation chunks (`offset=32768`) returned raw JSON `data_base64` text (unrenderable, wastes text tokens). |
+
+**Key Architectural Conclusion**:
+- SMH Hub's `read_plugin_image` is already spec-compliant and aggregates chunks server-side (zero hub/core changes needed).
+- Because the current Gemini MCP host neither renders `ImageContent` blocks into model vision context nor decodes chunked `read_plugin_artifact` image streams, **UIA-first (`inspect_window_text`, `find_element`, `inspect_control_state`, `verify_control_value`, incremental snapshots) + local WinRT OCR (`ocr_read`)** is the only reliable text/state ground truth for Gemini, while `read_plugin_image` remains valuable for MCP hosts that do render `ImageContent` (e.g., Claude Desktop / ChatGPT / vision-capable MCP clients).
+
+### 3. Plugin-Only Optimization Implemented (`plugins/windows-gui-read`)
+- Added **stateless, caller-carried repeated-frame unchanged short-circuit** (zero new dependencies ? reuses `sha2`; zero persistent pixel cache; zero watchers; zero hub/core changes):
+  - `capture_screen` and `capture_element` now always compute and return deterministic `frame_sha256` (`SHA-256("smh_frame_rgb24_v1:" || width_le || height_le || rgb24_bytes)`) with `timings_ms.hash_ms`.
+  - Callers may pass optional `previous_frame_sha256` (strictly validated 64-char hex, case-insensitive) and optional `skip_stage_if_unchanged` (boolean, default `true`).
+  - When `frame_sha256 == previous_frame_sha256` and `skip_stage_if_unchanged == true`: skips JPEG/PNG encoding and staging file write, omits `smh_artifact_stage`, and returns `unchanged: true`, `artifact_skipped: true`, `encoded_bytes: 0`, `estimated_artifact_chunks: 0` ? allowing callers to skip the follow-up `read_plugin_image` / `read_plugin_artifact` RPC entirely (**2+ RPCs -> 1 RPC, 0 image bytes transferred**).
+
+### 4. Benchmark Results (`N = 7` cold `staging-opt` subprocess spawns on `windows-stage`)
+| Workload | Mode | Unchanged Hits | Wall p50 / p95 (ms) | `hash_ms` p50 | `encode_ms` p50 | Encoded Bytes / Chunks | Staged Files |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Crop 800x400 JPEG420` | Normal | ? | 27.7 / 38.2 | 3 | 2 | 29,426 / 1 | 1 |
+| `Crop 800x400 JPEG420` | **Unchanged short-circuit** | **7/7** | **22.0 / 26.1 (-20.6% / -31.7%)** | 3 | **0** | **0 / 0** | **0** |
+| `Crop 800x400 PNG` | Normal | ? | 27.4 / 32.6 | 3 | 5 | 36,309 / 2 | 1 |
+| `Crop 800x400 PNG` | **Unchanged short-circuit** | **7/7** | **22.0 / 22.3 (-19.7% / -31.6%)** | 3 | **0** | **0 / 0** | **0** |
+| `4K->1280 JPEG420` (full desktop) | Normal vs short-circuit | 0/7 (live chrome/clock) | 133.0 / 253.0 vs 132.1 / 142.8 | 9 | 8 | 125,644 / 4 | 1 |
+
+- Exact-pixel `frame_sha256` delivers clean 100% hit rates and zero false positives on bounded static crops/elements (`capture_element` / `crop_rect_px`), eliminating encoding, disk staging, and the entire follow-up image-fetch RPC. Full-monitor captures with live chrome/clock pixels miss cleanly and stage normally.

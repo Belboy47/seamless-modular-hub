@@ -18,6 +18,7 @@ mod uia;
 mod win32;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, BufRead, Write},
@@ -31,6 +32,47 @@ const DEFAULT_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const HARD_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 /// Raw byte chunk size of SMH's `read_plugin_artifact` (32 KiB).
 const ARTIFACT_CHUNK_RAW_BYTES: usize = 32 * 1024;
+
+/// Computes a deterministic SHA-256 hex digest over the post-crop/post-resize RGB24 frame.
+/// Stateless and caller-carried: no pixel buffer is retained across plugin invocations.
+fn compute_frame_sha256(img: &codec::RawRgbImage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"smh_frame_rgb24_v1:");
+    hasher.update(img.width.to_le_bytes());
+    hasher.update(img.height.to_le_bytes());
+    hasher.update(&img.rgb);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn parse_previous_frame_sha256(args: &Value) -> Result<Option<String>, String> {
+    match args.get("previous_frame_sha256") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "previous_frame_sha256 must be a 64-character hex SHA-256 string".into(),
+                );
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        }
+        _ => Err("previous_frame_sha256 must be a 64-character hex SHA-256 string".into()),
+    }
+}
+
+fn parse_skip_stage_if_unchanged(args: &Value) -> Result<bool, String> {
+    match args.get("skip_stage_if_unchanged") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err("skip_stage_if_unchanged must be a boolean".into()),
+    }
+}
 
 fn handle_op(
     backend: &dyn GuiBackend,
@@ -246,6 +288,8 @@ pub(crate) fn handle_capture(
         Some(Value::String(s)) => codec::ResizeFilter::parse(s)?,
         _ => return Err("resize_filter must be a string ('nearest', 'box', 'bilinear', 'catmull_rom', or 'lanczos3')".into()),
     };
+    let previous_frame_sha256 = parse_previous_frame_sha256(args)?;
+    let skip_stage_if_unchanged = parse_skip_stage_if_unchanged(args)?;
     let backend_req = gpu_capture::parse_capture_backend_request(args)?;
     let t_total = std::time::Instant::now();
     let t_capture = std::time::Instant::now();
@@ -337,27 +381,46 @@ pub(crate) fn handle_capture(
     let downscale_ms = t_downscale.elapsed().as_millis() as u64;
     let scale_x = pre_scale_width_px as f64 / scaled.width as f64;
     let scale_y = pre_scale_height_px as f64 / scaled.height as f64;
-    let t_encode = std::time::Instant::now();
-    let encoded = if ext == "png" {
-        codec::encode_png(&scaled)?
-    } else {
-        codec::encode_jpeg_with_subsampling(&scaled, quality, jpeg_subsampling)?
-    };
-    let encode_ms = t_encode.elapsed().as_millis() as u64;
-    let estimated_artifact_chunks = encoded.len().div_ceil(ARTIFACT_CHUNK_RAW_BYTES).max(1);
+    let t_hash = std::time::Instant::now();
+    let frame_sha256 = compute_frame_sha256(&scaled);
+    let hash_ms = t_hash.elapsed().as_millis() as u64;
+    let unchanged = previous_frame_sha256.as_deref() == Some(frame_sha256.as_str());
+    let artifact_skipped = unchanged && skip_stage_if_unchanged;
 
-    if encoded.len() > max_bytes {
-        return Err(format!(
-            "encoded {format} capture ({} bytes) exceeds max_bytes limit ({max_bytes}); reduce dimensions (max_width/max_height) or use format='jpeg'",
-            encoded.len()
-        ));
-    }
+    let (encoded_bytes, estimated_artifact_chunks, encode_ms, stage_write_ms, staged_filename) =
+        if artifact_skipped {
+            (0usize, 0usize, 0u64, 0u64, None)
+        } else {
+            let t_encode = std::time::Instant::now();
+            let encoded = if ext == "png" {
+                codec::encode_png(&scaled)?
+            } else {
+                codec::encode_jpeg_with_subsampling(&scaled, quality, jpeg_subsampling)?
+            };
+            let encode_ms = t_encode.elapsed().as_millis() as u64;
+            let estimated_artifact_chunks =
+                encoded.len().div_ceil(ARTIFACT_CHUNK_RAW_BYTES).max(1);
 
-    let filename = format!("capture.{ext}");
-    let t_stage_write = std::time::Instant::now();
-    fs::write(stage_dir.join(&filename), &encoded)
-        .map_err(|e| format!("failed to write staged capture: {e}"))?;
-    let stage_write_ms = t_stage_write.elapsed().as_millis() as u64;
+            if encoded.len() > max_bytes {
+                return Err(format!(
+                    "encoded {format} capture ({} bytes) exceeds max_bytes limit ({max_bytes}); reduce dimensions (max_width/max_height) or use format='jpeg'",
+                    encoded.len()
+                ));
+            }
+
+            let filename = format!("capture.{ext}");
+            let t_stage_write = std::time::Instant::now();
+            fs::write(stage_dir.join(&filename), &encoded)
+                .map_err(|e| format!("failed to write staged capture: {e}"))?;
+            let stage_write_ms = t_stage_write.elapsed().as_millis() as u64;
+            (
+                encoded.len(),
+                estimated_artifact_chunks,
+                encode_ms,
+                stage_write_ms,
+                Some(filename),
+            )
+        };
     let capture_method = match (backend_meta.actual_backend, target_type) {
         ("gdi", "window") => "gdi_print_window",
         ("gdi", _) => "gdi_bitblt",
@@ -370,7 +433,7 @@ pub(crate) fn handle_capture(
         _ => "gdi_bitblt",
     };
 
-    Ok(json!({
+    let mut out = json!({
         "backend": backend.backend_kind(),
         "target_type": target_type,
         "display_id": frame.display_id,
@@ -396,7 +459,10 @@ pub(crate) fn handle_capture(
         "format": if ext == "png" { "png" } else { "jpeg" },
         "jpeg_subsampling": if ext == "png" { Value::Null } else { json!(jpeg_subsampling.as_str()) },
         "resize_filter": resize_filter.as_str(),
-        "encoded_bytes": encoded.len(),
+        "frame_sha256": frame_sha256,
+        "unchanged": unchanged,
+        "artifact_skipped": artifact_skipped,
+        "encoded_bytes": encoded_bytes,
         "artifact_chunk_bytes": ARTIFACT_CHUNK_RAW_BYTES,
         "estimated_artifact_chunks": estimated_artifact_chunks,
         "capture_method": capture_method,
@@ -406,15 +472,22 @@ pub(crate) fn handle_capture(
             "capture_ms": capture_ms,
             "crop_ms": crop_ms,
             "downscale_ms": downscale_ms,
+            "hash_ms": hash_ms,
             "encode_ms": encode_ms,
             "stage_write_ms": stage_write_ms,
             "total_ms": t_total.elapsed().as_millis() as u64
-        },
-        "smh_artifact_stage": {
-            "file": filename,
-            "mime_type": mime_type
         }
-    }))
+    });
+    if let (Some(filename), Some(obj)) = (staged_filename, out.as_object_mut()) {
+        obj.insert(
+            "smh_artifact_stage".into(),
+            json!({
+                "file": filename,
+                "mime_type": mime_type
+            }),
+        );
+    }
+    Ok(out)
 }
 
 pub(crate) fn enforce_window_scope_with_env(
@@ -2734,5 +2807,153 @@ mod tests {
             assert!(node.get("expand_collapse_state").is_none());
             assert!(node.get("range_value").is_none());
         }
+    }
+
+    #[test]
+    fn step52b2_capture_screen_unchanged_short_circuit_skips_encode_and_stage() {
+        let backend = crate::mock::MockGuiBackend;
+        let tmp = std::env::temp_dir().join(format!(
+            "smh_step52b2_unchanged_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let first = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "format": "jpeg"
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        let sha = first["frame_sha256"].as_str().unwrap().to_string();
+        assert_eq!(sha.len(), 64);
+        assert_eq!(first["unchanged"], false);
+        assert_eq!(first["artifact_skipped"], false);
+        assert!(first["encoded_bytes"].as_u64().unwrap() > 0);
+        assert!(first.get("smh_artifact_stage").is_some());
+        assert!(tmp.join("capture.jpg").exists());
+
+        std::fs::remove_file(tmp.join("capture.jpg")).unwrap();
+        let second = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "format": "jpeg",
+                "previous_frame_sha256": sha.to_ascii_uppercase()
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(second["frame_sha256"], sha);
+        assert_eq!(second["unchanged"], true);
+        assert_eq!(second["artifact_skipped"], true);
+        assert_eq!(second["encoded_bytes"], 0);
+        assert_eq!(second["estimated_artifact_chunks"], 0);
+        assert_eq!(second["timings_ms"]["encode_ms"], 0);
+        assert!(second.get("smh_artifact_stage").is_none());
+        assert!(!tmp.join("capture.jpg").exists());
+
+        let forced = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "format": "jpeg",
+                "previous_frame_sha256": sha,
+                "skip_stage_if_unchanged": false
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(forced["unchanged"], true);
+        assert_eq!(forced["artifact_skipped"], false);
+        assert!(forced["encoded_bytes"].as_u64().unwrap() > 0);
+        assert!(forced.get("smh_artifact_stage").is_some());
+        assert!(tmp.join("capture.jpg").exists());
+
+        let diff_sha = "0".repeat(64);
+        let changed = handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "format": "jpeg",
+                "previous_frame_sha256": diff_sha
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(changed["unchanged"], false);
+        assert_eq!(changed["artifact_skipped"], false);
+        assert!(changed.get("smh_artifact_stage").is_some());
+
+        assert!(handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "previous_frame_sha256": "not-a-sha"
+            }),
+            Some(&tmp),
+        )
+        .is_err());
+        assert!(handle_op(
+            &backend,
+            "capture_screen",
+            &json!({
+                "target_type": "display",
+                "display_id": "DISPLAY1",
+                "skip_stage_if_unchanged": "yes"
+            }),
+            Some(&tmp),
+        )
+        .is_err());
+
+        let elem1 = handle_op(
+            &backend,
+            "capture_element",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" },
+                "format": "jpeg"
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        let elem_sha = elem1["frame_sha256"].as_str().unwrap().to_string();
+        assert_eq!(elem1["unchanged"], false);
+        assert_eq!(elem1["artifact_skipped"], false);
+        assert!(elem1.get("smh_artifact_stage").is_some());
+
+        let elem2 = handle_op(
+            &backend,
+            "capture_element",
+            &json!({
+                "hwnd": 1001,
+                "expected_pid": 4242,
+                "selector": { "role": "RadioButton", "name": "Option A", "automation_id": "opt_a" },
+                "format": "jpeg",
+                "previous_frame_sha256": elem_sha
+            }),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(elem2["unchanged"], true);
+        assert_eq!(elem2["artifact_skipped"], true);
+        assert_eq!(elem2["encoded_bytes"], 0);
+        assert!(elem2.get("smh_artifact_stage").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
