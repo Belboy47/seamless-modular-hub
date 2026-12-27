@@ -184,6 +184,33 @@ impl RawRgbImage {
         })
     }
 
+    /// Samples the top-left corner pixel RGB for border padding (falls back to white if empty).
+    pub fn sample_corner_rgb(&self) -> [u8; 3] {
+        if self.rgb.len() >= 3 { [self.rgb[0], self.rgb[1], self.rgb[2]] } else { [255, 255, 255] }
+    }
+
+    /// Adds a uniform `pad_px` border on all four sides using `border_rgb`.
+    pub fn pad_border_rgb(&self, pad_px: u32, border_rgb: [u8; 3]) -> Result<RawRgbImage, String> {
+        if pad_px == 0 { return Ok(self.clone()); }
+        let expected = (self.width as usize).checked_mul(self.height as usize).and_then(|p| p.checked_mul(3)).ok_or_else(|| "source image byte size overflow".to_string())?;
+        if self.rgb.len() != expected { return Err("source image RGB buffer length does not match dimensions".to_string()); }
+        let pad2 = pad_px.checked_mul(2).ok_or_else(|| "padding overflow".to_string())?;
+        let nw = self.width.checked_add(pad2).ok_or_else(|| "padded width overflow".to_string())?;
+        let nh = self.height.checked_add(pad2).ok_or_else(|| "padded height overflow".to_string())?;
+        let total_bytes = (nw as usize).checked_mul(nh as usize).and_then(|p| p.checked_mul(3)).ok_or_else(|| "padded byte size overflow".to_string())?;
+        let mut out = vec![0u8; total_bytes];
+        for px in out.as_chunks_mut::<3>().0 { *px = border_rgb; }
+        let src_row_bytes = (self.width as usize) * 3;
+        let dst_stride = (nw as usize) * 3;
+        let x_off = (pad_px as usize) * 3;
+        for y in 0..self.height as usize {
+            let s = y * src_row_bytes;
+            let d = (y + pad_px as usize) * dst_stride + x_off;
+            out[d..d + src_row_bytes].copy_from_slice(&self.rgb[s..s + src_row_bytes]);
+        }
+        Ok(RawRgbImage { width: nw, height: nh, rgb: out })
+    }
+
     #[cfg(test)]
     pub(crate) fn resize_exact_legacy_scalar_nearest(&self, nw: u32, nh: u32) -> RawRgbImage {
         let mut out = vec![0u8; (nw as usize) * (nh as usize) * 3];

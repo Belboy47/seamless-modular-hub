@@ -664,3 +664,41 @@ Fixture: Owner-drawn WinForms window (`SMH-STEP51-OCR-Fixture`, physical `820x37
 | `4K->1280 JPEG420` (full desktop) | Normal vs short-circuit | 0/7 (live chrome/clock) | 133.0 / 253.0 vs 132.1 / 142.8 | 9 | 8 | 125,644 / 4 | 1 |
 
 - Exact-pixel `frame_sha256` delivers clean 100% hit rates and zero false positives on bounded static crops/elements (`capture_element` / `crop_rect_px`), eliminating encoding, disk staging, and the entire follow-up image-fetch RPC. Full-monitor captures with live chrome/clock pixels miss cleanly and stage normally.
+
+---
+
+## SMH-LIVE-001-STEP-53A: Bounded Opt-In Native OCR Preprocessing & Corpus Audit (`plugins/windows-gui-read`)
+
+### 1. Pre-Implementation Research & Antigravity Corpus Audit (Read-Only)
+- **Established OCR Preprocessing References**:
+  - Microsoft Q&A (`https://learn.microsoft.com/en-us/answers/questions/692284/windows-media-ocr-wont-scan-anything-if-width-and`): documents `Windows.Media.Ocr` silently returning empty results when image width or height falls below ~40 px.
+  - Tesseract `ImproveQuality` documentation (`https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html`, Apache-2.0): recommends quiet-zone borders (~10-16 px) around tightly cropped text and rescaling tiny glyphs (~300 DPI / 20-32 px cap height).
+  - CJK spacing behavior in `Windows.Media.Ocr` (`https://github.com/KnifeLemon/Filee/blob/main/docs/ENGINES.md`, `https://note.com/mute_quince5942/n/n8bd0581a66fe?hl=en`): `OcrEngine` emits spaces between Japanese characters/tokens, requiring explicit caller-side normalization if desired (never silent in-plugin mutation).
+- **Read-Only Audit of Antigravity 60-Crop Synthetic Corpus (`scratch/smh-ocr-bench/corpus`)**:
+  - **Root cause of `0/60` raw native OCR**: Every crop (`60/60`) has height `16..27 px` (`under_40_h = 60/60`, `under_40_w = 4/60`, `w = 21..180 px`). All 60 PNGs are valid 8-bit RGBA (`alpha_min = 254`, `alpha_max = 255`); alpha/pixel format was **not** the failure cause. `Windows.Media.Ocr` silently returns 0 lines below its ~40 px minimum dimension.
+  - **Timing audit**: Antigravity's `bench_windows_ocr.ps1` invoked `Prepare-Image` (GDI+ `System.Drawing.Bitmap` load + 2x `HighQualityBicubic` + 16 px border + disk PNG save) **before** starting `$sw`, excluding preprocessing from its reported `9.18 ms` warm p50.
+
+### 2. Implementation (`plugins/windows-gui-read` only, zero new crates)
+- Reused existing `fast_image_resize` SIMD (`RawRgbImage::resize_exact_simd`) and added `RawRgbImage::sample_corner_rgb` + `RawRgbImage::pad_border_rgb` in `plugins/windows-gui-read/src/codec.rs`.
+- Added opt-in parameters to `ocr_read` (`plugins/windows-gui-read/src/ocr.rs`), preserving unchanged defaults (`preprocess_scale = 1.0`, `preprocess_padding_px = 0`, `preprocess_border = "corner"`) and verbatim OCR output (no silent string normalization):
+  - `preprocess_scale`: optional float in `1.0..=3.0` (uses caller-selected `resize_filter`).
+  - `preprocess_padding_px`: optional integer in `0..=64`.
+  - `preprocess_border`: optional `"corner"` (default, samples top-left pixel for light/dark themes), `"white"`, or `"black"`.
+  - Fail-closed dimension cap: rejects `scaled + 2*pad > effective_max_dim` (`<= 4096`).
+  - Truthful coordinate unmapping (`unmap_preprocessed_rect`): removes padding offset, clamps border bleed, divides by upscale ratio, and maps cleanly into original `bounds_image_px` and physical `bounds_screen_px` (including negative multi-monitor origins).
+  - Exposes `"preprocessing"` metadata and `"timings_ms.preprocess_ms"` in `ocr_read` responses.
+
+### 3. Benchmarks on 60-Crop Synthetic Corpus (`staging-opt` Rust `fast_image_resize` + `WinRtOcrBackend`)
+- **True cold first-call (decode + 2x CatmullRom + 16 px pad + WinRT OCR)**: **`13.66 ms`** (vs ~60-75 ms in PowerShell GDI+).
+- **Unsupported language bucket (`fa_pure`, `mixed_en_fa`, `edge_10` FA = 21 crops)**: `0/21` across all modes (`fa-IR` OCR language pack is not installed on this Windows host).
+
+| Mode (Rust `fast_image_resize` + `WinRtOcrBackend`) | All (60) Exact | Supported (39) Exact / CER | `en_tiny` (10) | `en_dense` (10) | `edge_sup` (9) | `ja_ui` Exact / Explicit JA-Norm (CER) | `prep` p50 (ms) | `ocr` p50 (ms) | Total p50 / p95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `raw` (1.0x, pad=0) | 0/60 | 0/39 (1.0000) | 0/10 | 0/10 | 0/9 | 0/10 / 0/10 (1.0000) | 0.00 | 2.80 | 2.86 / 3.29 |
+| `pad16_only` (1.0x, pad=16) | 15/60 | 15/39 (0.3296) | 8/10 | 1/10 | 6/9 | 0/10 / 4/10 (0.1170) | 0.01 | 5.57 | 5.63 / 26.10 |
+| `scale2x_only_catmull` (2.0x, pad=0) | 10/60 | 10/39 (0.5259) | 2/10 | 2/10 | 6/9 | 0/10 / 5/10 (0.0638) | 0.06 | 5.54 | 5.64 / 23.71 |
+| **`scale1.5_pad16_catmull`** | **19/60** | **19/39** (0.2537) | **10/10** | **5/10** | 4/9 | 0/10 / 7/10 (0.0638) | **0.05** | 5.40 | **5.49 / 23.72** |
+| **`scale2x_pad16_bilinear`** | 18/60 | 18/39 (0.2463) | 9/10 | 3/10 | **6/9** | 0/10 / 6/10 (0.0745) | **0.09** | 5.45 | 5.60 / 23.58 |
+| **`scale2x_pad16_catmull`** | 16/60 | 16/39 (**0.2037**) | 8/10 | 3/10 | 5/9 | 0/10 / **9/10 (0.0106)** | **0.09** | 5.43 | 5.59 / 23.52 |
+
+- In-memory Rust preprocessing adds only **`0.05-0.09 ms`** (vs 1.35-1.70 ms in GDI+ PowerShell) while lifting supported exact matches from `0/39` to `19/39` (`1.5x + 16px pad CatmullRom`, `10/10 en_tiny`, `5/10 en_dense`) and achieving `9/10` explicit JA-normalized (`CER 0.0106`) with lowest overall supported CER (`0.2037`) at `2.0x + 16px pad CatmullRom`.

@@ -34,6 +34,125 @@ pub const MIN_OCR_TIMEOUT_MS: u64 = 200;
 pub const HARD_OCR_TIMEOUT_MS: u64 = 10_000;
 pub const HARD_OCR_DIMENSION_PX: u32 = 4_096;
 pub const HARD_OCR_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+pub const HARD_OCR_PREPROCESS_SCALE_MIN: f64 = 1.0;
+pub const HARD_OCR_PREPROCESS_SCALE_MAX: f64 = 3.0;
+pub const HARD_OCR_PREPROCESS_PADDING_PX: u32 = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OcrBorderMode { Corner, White, Black }
+
+impl OcrBorderMode {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "corner" => Ok(Self::Corner),
+            "white" => Ok(Self::White),
+            "black" => Ok(Self::Black),
+            other => Err(format!("unsupported preprocess_border '{other}' (expected 'corner', 'white', or 'black')")),
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self { Self::Corner => "corner", Self::White => "white", Self::Black => "black" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OcrPreprocessConfig {
+    pub scale: f64,
+    pub padding_px: u32,
+    pub border: OcrBorderMode,
+}
+impl Default for OcrPreprocessConfig {
+    fn default() -> Self { Self { scale: 1.0, padding_px: 0, border: OcrBorderMode::Corner } }
+}
+impl OcrPreprocessConfig {
+    pub fn is_active(&self) -> bool { self.scale > 1.0 || self.padding_px > 0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OcrPreprocessTransform {
+    pub pad_px: f64,
+    pub up_x: f64,
+    pub up_y: f64,
+    pub scaled_w: f64,
+    pub scaled_h: f64,
+}
+
+pub(crate) fn unmap_preprocessed_rect(rect: &RectF, tf: &OcrPreprocessTransform) -> RectF {
+    let x0 = ((rect.x as f64) - tf.pad_px).clamp(0.0, tf.scaled_w);
+    let y0 = ((rect.y as f64) - tf.pad_px).clamp(0.0, tf.scaled_h);
+    let x1 = (((rect.x + rect.width.max(0.0)) as f64) - tf.pad_px).clamp(0.0, tf.scaled_w);
+    let y1 = (((rect.y + rect.height.max(0.0)) as f64) - tf.pad_px).clamp(0.0, tf.scaled_h);
+    let ux = if tf.up_x.is_finite() && tf.up_x > 0.0 { tf.up_x } else { 1.0 };
+    let uy = if tf.up_y.is_finite() && tf.up_y > 0.0 { tf.up_y } else { 1.0 };
+    RectF {
+        x: (x0 / ux) as f32,
+        y: (y0 / uy) as f32,
+        width: ((x1 - x0).max(0.0) / ux) as f32,
+        height: ((y1 - y0).max(0.0) / uy) as f32,
+    }
+}
+
+pub(crate) fn parse_ocr_preprocess_config(args: &Value) -> Result<OcrPreprocessConfig, String> {
+    let scale = match args.get("preprocess_scale") {
+        None | Some(Value::Null) => 1.0,
+        Some(v) => {
+            let s = v.as_f64().ok_or("preprocess_scale must be a finite number in 1.0..=3.0")?;
+            if !s.is_finite() || !(HARD_OCR_PREPROCESS_SCALE_MIN..=HARD_OCR_PREPROCESS_SCALE_MAX).contains(&s) {
+                return Err(format!("preprocess_scale must be within {HARD_OCR_PREPROCESS_SCALE_MIN}..={HARD_OCR_PREPROCESS_SCALE_MAX}"));
+            }
+            s
+        }
+    };
+    let padding_px = match args.get("preprocess_padding_px") {
+        None | Some(Value::Null) => 0u32,
+        Some(v) => {
+            let p = v.as_u64().ok_or("preprocess_padding_px must be an integer in 0..=64")?;
+            if p > HARD_OCR_PREPROCESS_PADDING_PX as u64 {
+                return Err(format!("preprocess_padding_px must be within 0..={HARD_OCR_PREPROCESS_PADDING_PX}"));
+            }
+            p as u32
+        }
+    };
+    let border = match args.get("preprocess_border") {
+        None | Some(Value::Null) => OcrBorderMode::Corner,
+        Some(Value::String(s)) => OcrBorderMode::parse(s)?,
+        _ => return Err("preprocess_border must be a string ('corner', 'white', or 'black')".into()),
+    };
+    Ok(OcrPreprocessConfig { scale, padding_px, border })
+}
+
+pub(crate) fn apply_ocr_preprocess(
+    img: RawRgbImage,
+    cfg: OcrPreprocessConfig,
+    filter: crate::codec::ResizeFilter,
+    max_dim: u32,
+) -> Result<(RawRgbImage, Option<OcrPreprocessTransform>), String> {
+    if !cfg.is_active() { return Ok((img, None)); }
+    let (pre_w, pre_h) = (img.width, img.height);
+    let scaled_w = if cfg.scale > 1.0 { ((pre_w as f64) * cfg.scale).round().max(1.0) as u32 } else { pre_w };
+    let scaled_h = if cfg.scale > 1.0 { ((pre_h as f64) * cfg.scale).round().max(1.0) as u32 } else { pre_h };
+    let pad2 = cfg.padding_px.checked_mul(2).ok_or_else(|| "preprocess_padding_px overflow".to_string())?;
+    let final_w = scaled_w.checked_add(pad2).ok_or_else(|| "preprocessed width overflow".to_string())?;
+    let final_h = scaled_h.checked_add(pad2).ok_or_else(|| "preprocessed height overflow".to_string())?;
+    if final_w > max_dim || final_h > max_dim {
+        return Err(format!("preprocessed OCR dimensions {final_w}x{final_h} (scale={}, padding_px={}) exceed max allowed dimension ({max_dim})", cfg.scale, cfg.padding_px));
+    }
+    let border_rgb = match cfg.border {
+        OcrBorderMode::Corner => img.sample_corner_rgb(),
+        OcrBorderMode::White => [255, 255, 255],
+        OcrBorderMode::Black => [0, 0, 0],
+    };
+    let scaled = if scaled_w != pre_w || scaled_h != pre_h { img.resize_exact_simd(scaled_w, scaled_h, filter)? } else { img };
+    let padded = if cfg.padding_px > 0 { scaled.pad_border_rgb(cfg.padding_px, border_rgb)? } else { scaled };
+    let tf = OcrPreprocessTransform {
+        pad_px: cfg.padding_px as f64,
+        up_x: (scaled_w as f64) / (pre_w as f64),
+        up_y: (scaled_h as f64) / (pre_h as f64),
+        scaled_w: scaled_w as f64,
+        scaled_h: scaled_h as f64,
+    };
+    Ok((padded, Some(tf)))
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OcrLanguageInfo {
@@ -1494,6 +1613,12 @@ pub(crate) fn handle_ocr_read_with_backend(
     }
     let downscale_ms = t_downscale.elapsed().as_millis() as u64;
 
+    let preprocess_cfg = parse_ocr_preprocess_config(args)?;
+    let (pre_preprocess_w, pre_preprocess_h) = (img.width, img.height);
+    let t_preprocess = Instant::now();
+    let (img, preprocess_tf) = apply_ocr_preprocess(img, preprocess_cfg, resize_filter, effective_max_dim)?;
+    let preprocess_ms = t_preprocess.elapsed().as_millis() as u64;
+
     let t_ocr = Instant::now();
     let raw = ocr.recognize_rgb(&img, requested_language.as_deref(), timeout_ms)?;
     let ocr_ms = t_ocr.elapsed().as_millis() as u64;
@@ -1524,29 +1649,33 @@ pub(crate) fn handle_ocr_read_with_backend(
         }
         full_text.push_str(&line_text);
 
-        let word_rects: Vec<RectF> = raw_line.words.iter().map(|w| w.bounds_img).collect();
+        let word_rects: Vec<RectF> = raw_line.words.iter().map(|w| match preprocess_tf {
+            Some(ref tf) => unmap_preprocessed_rect(&w.bounds_img, tf),
+            None => w.bounds_img,
+        }).collect();
         let line_bounds_img = union_rect_f(&word_rects);
         let line_bounds_screen = line_bounds_img.as_ref().map(|r| {
             map_ocr_rect_to_screen_px(r, (origin_x, origin_y), base_scale_x, base_scale_y)
         });
 
         let mut words_json = Vec::new();
-        for w in &raw_line.words {
+        for (idx, w) in raw_line.words.iter().enumerate() {
             if total_words >= max_words {
                 truncated = true;
                 break;
             }
             total_words += 1;
             if include_words {
+                let unmapped_bounds = word_rects[idx];
                 let wb_screen = map_ocr_rect_to_screen_px(
-                    &w.bounds_img,
+                    &unmapped_bounds,
                     (origin_x, origin_y),
                     base_scale_x,
                     base_scale_y,
                 );
                 words_json.push(json!({
                     "text": w.text,
-                    "bounds_image_px": w.bounds_img,
+                    "bounds_image_px": unmapped_bounds,
                     "bounds_screen_px": wb_screen,
                 }));
             }
@@ -1598,9 +1727,20 @@ pub(crate) fn handle_ocr_read_with_backend(
         "complete": !truncated,
         "truncated": truncated,
         "resize_filter": resize_filter.as_str(),
+        "preprocessing": {
+            "applied": preprocess_tf.is_some(),
+            "scale": preprocess_cfg.scale,
+            "padding_px": preprocess_cfg.padding_px,
+            "border": preprocess_cfg.border.as_str(),
+            "pre_width_px": pre_preprocess_w,
+            "pre_height_px": pre_preprocess_h,
+            "ocr_width_px": img.width,
+            "ocr_height_px": img.height,
+        },
         "timings_ms": {
             "capture_or_decode_ms": capture_or_decode_ms,
             "downscale_ms": downscale_ms,
+            "preprocess_ms": preprocess_ms,
             "ocr_ms": ocr_ms,
             "total_ms": t_total.elapsed().as_millis() as u64,
         },
@@ -1837,5 +1977,231 @@ mod tests {
         assert_eq!(res["local_only"], true);
         assert_eq!(res["confidence_supported"], false);
         assert!(res["max_image_dimension_px"].as_u64().unwrap() >= 1000);
+    }
+
+    #[test]
+    fn step53a_preprocess_coordinate_unmapping_and_bounds_fail_closed() {
+        let tf = OcrPreprocessTransform {
+            pad_px: 16.0,
+            up_x: 2.0,
+            up_y: 2.0,
+            scaled_w: 200.0,
+            scaled_h: 80.0,
+        };
+        let pre_rect = RectF { x: 36.0, y: 26.0, width: 60.0, height: 24.0 };
+        let unmapped = unmap_preprocessed_rect(&pre_rect, &tf);
+        assert!((unmapped.x - 10.0).abs() < 1e-4);
+        assert!((unmapped.y - 5.0).abs() < 1e-4);
+        assert!((unmapped.width - 30.0).abs() < 1e-4);
+        assert!((unmapped.height - 12.0).abs() < 1e-4);
+
+        let screen = map_ocr_rect_to_screen_px(&unmapped, (-1920, -100), 1.0, 1.0);
+        assert_eq!(screen.x, -1910);
+        assert_eq!(screen.y, -95);
+        assert_eq!(screen.width, 30);
+        assert_eq!(screen.height, 12);
+
+        let bleed = RectF { x: 4.0, y: 4.0, width: 240.0, height: 120.0 };
+        let clamped = unmap_preprocessed_rect(&bleed, &tf);
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+        assert!((clamped.width - 100.0).abs() < 1e-4);
+        assert!((clamped.height - 40.0).abs() < 1e-4);
+
+        assert!(parse_ocr_preprocess_config(&json!({ "preprocess_scale": 0.5 })).is_err());
+        assert!(parse_ocr_preprocess_config(&json!({ "preprocess_scale": 3.5 })).is_err());
+        assert!(parse_ocr_preprocess_config(&json!({ "preprocess_padding_px": 65 })).is_err());
+        assert!(parse_ocr_preprocess_config(&json!({ "preprocess_border": "red" })).is_err());
+
+        let img = RawRgbImage { width: 2000, height: 2000, rgb: vec![255u8; 2000 * 2000 * 3] };
+        let cfg = OcrPreprocessConfig { scale: 2.5, padding_px: 16, border: OcrBorderMode::Corner };
+        assert!(apply_ocr_preprocess(img, cfg, crate::codec::ResizeFilter::Bilinear, 4096).is_err());
+    }
+
+    #[test]
+    fn step53a_ocr_read_opt_in_preprocessing_preserves_default_and_maps_coords() {
+        let gui = MockGuiBackend;
+        let ocr = MockOcrBackend {
+            langs: vec![OcrLanguageInfo {
+                language_tag: "en-US".into(),
+                display_name: "English (United States)".into(),
+            }],
+            max_dim: 4096,
+            lines: vec![RawOcrLine {
+                text: "Save".into(),
+                words: vec![RawOcrWord {
+                    text: "Save".into(),
+                    bounds_img: RectF { x: 26.0, y: 24.0, width: 40.0, height: 20.0 },
+                }],
+            }],
+        };
+
+        let sample_img = RawRgbImage { width: 60, height: 20, rgb: vec![240u8; 60 * 20 * 3] };
+        let png_bytes = encode_png(&sample_img).unwrap();
+        let b64 = {
+            const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in png_bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+
+        let res_def = handle_ocr_read_with_backend(
+            &gui, &ocr,
+            &json!({ "target_type": "artifact", "image_png_base64": b64, "language": "en-US" }),
+            None,
+        ).unwrap();
+        assert_eq!(res_def["preprocessing"]["applied"], false);
+        assert_eq!(res_def["ocr_width_px"], 60);
+        assert_eq!(res_def["ocr_height_px"], 20);
+
+        let res_pre = handle_ocr_read_with_backend(
+            &gui, &ocr,
+            &json!({
+                "target_type": "artifact",
+                "image_png_base64": b64,
+                "language": "en-US",
+                "resize_filter": "catmull_rom",
+                "preprocess_scale": 2.0,
+                "preprocess_padding_px": 16,
+                "preprocess_border": "corner",
+                "coordinate_mapping": { "origin_screen_px": { "x": -100, "y": 50 }, "scale_x": 1.0, "scale_y": 1.0 }
+            }),
+            None,
+        ).unwrap();
+        assert_eq!(res_pre["preprocessing"]["applied"], true);
+        assert_eq!(res_pre["preprocessing"]["scale"], 2.0);
+        assert_eq!(res_pre["preprocessing"]["padding_px"], 16);
+        assert_eq!(res_pre["ocr_width_px"], 152);
+        assert_eq!(res_pre["ocr_height_px"], 72);
+        let wb = &res_pre["lines"][0]["words"][0]["bounds_screen_px"];
+        assert_eq!(wb["x"], -95);
+        assert_eq!(wb["y"], 54);
+        assert_eq!(wb["width"], 20);
+        assert_eq!(wb["height"], 10);
+    }
+
+    #[test]
+    #[ignore = "Manual STEP-53A native Rust fast_image_resize + WinRtOcrBackend corpus benchmark"]
+    fn bench_step53a_ocr_preprocessing_corpus() {
+        let corpus_dir = std::path::Path::new(
+            r"C:\Users\Tina\.gemini\antigravity\brain\0ee590eb-7e15-481d-87bb-62eb5e0e2425\scratch\smh-ocr-bench\corpus",
+        );
+        let manifest_raw = std::fs::read_to_string(corpus_dir.join("manifest.json")).unwrap();
+        let manifest: Vec<Value> = serde_json::from_str(&manifest_raw).unwrap();
+        let ocr = WinRtOcrBackend;
+
+        let configs: Vec<(&str, OcrPreprocessConfig, crate::codec::ResizeFilter)> = vec![
+            ("raw", OcrPreprocessConfig::default(), crate::codec::ResizeFilter::Bilinear),
+            ("pad16_only", OcrPreprocessConfig { scale: 1.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::Bilinear),
+            ("scale2x_only_catmull", OcrPreprocessConfig { scale: 2.0, padding_px: 0, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
+            ("scale1.5_pad16_catmull", OcrPreprocessConfig { scale: 1.5, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
+            ("scale2x_pad16_bilinear", OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::Bilinear),
+            ("scale2x_pad16_catmull", OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner }, crate::codec::ResizeFilter::CatmullRom),
+        ];
+
+        fn lev(a: &str, b: &str) -> usize {
+            let av: Vec<char> = a.chars().collect();
+            let bv: Vec<char> = b.chars().collect();
+            if av == bv { return 0; }
+            if av.is_empty() { return bv.len(); }
+            if bv.is_empty() { return av.len(); }
+            let mut prev: Vec<usize> = (0..=bv.len()).collect();
+            for (i, ca) in av.iter().enumerate() {
+                let mut curr = vec![i + 1];
+                for (j, cb) in bv.iter().enumerate() {
+                    let cost = usize::from(ca != cb);
+                    curr.push((curr[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost));
+                }
+                prev = curr;
+            }
+            prev[bv.len()]
+        }
+        fn pct(vals: &[f64], p: f64) -> f64 {
+            let mut s = vals.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let idx = ((s.len() - 1) as f64 * p / 100.0).round() as usize;
+            s[idx.min(s.len() - 1)]
+        }
+
+        let first_png = std::fs::read(corpus_dir.join(manifest[0]["file"].as_str().unwrap())).unwrap();
+        let t_cold = Instant::now();
+        let img0 = decode_png_bounded(&first_png).unwrap();
+        let (img0_p, _) = apply_ocr_preprocess(
+            img0,
+            OcrPreprocessConfig { scale: 2.0, padding_px: 16, border: OcrBorderMode::Corner },
+            crate::codec::ResizeFilter::CatmullRom,
+            4096,
+        ).unwrap();
+        let _ = ocr.recognize_rgb(&img0_p, Some("en-US"), 5000).unwrap();
+        println!("RUST_COLD_FIRST_CALL_2X_PAD16_MS={:.2}", t_cold.elapsed().as_secs_f64() * 1000.0);
+
+        for (name, cfg, filt) in configs {
+            let (mut exact_all, mut exact_sup, mut exact_en_tiny, mut exact_en_dense, mut exact_edge_sup, mut exact_ja_raw, mut exact_ja_norm) = (0, 0, 0, 0, 0, 0, 0);
+            let (mut edits_sup, mut chars_sup, mut edits_ja_norm, mut chars_ja_norm) = (0, 0, 0, 0);
+            let (mut prep_ms_v, mut ocr_ms_v, mut tot_ms_v) = (Vec::new(), Vec::new(), Vec::new());
+
+            for item in &manifest {
+                let png_bytes = std::fs::read(corpus_dir.join(item["file"].as_str().unwrap())).unwrap();
+                let lang = item["lang"].as_str().unwrap();
+                let bucket = item["bucket"].as_str().unwrap();
+                let truth = item["truth"].as_str().unwrap().trim();
+                let req_lang = if lang == "ja" { "ja" } else { "en-US" };
+
+                let t_tot = Instant::now();
+                let img = decode_png_bounded(&png_bytes).unwrap();
+                let t_p = Instant::now();
+                let (pre_img, _) = apply_ocr_preprocess(img, cfg, filt, 4096).unwrap();
+                let p_ms = t_p.elapsed().as_secs_f64() * 1000.0;
+                let t_o = Instant::now();
+                let res = ocr.recognize_rgb(&pre_img, Some(req_lang), 5000).unwrap();
+                let o_ms = t_o.elapsed().as_secs_f64() * 1000.0;
+                let tot_ms = t_tot.elapsed().as_secs_f64() * 1000.0;
+
+                prep_ms_v.push(p_ms);
+                ocr_ms_v.push(o_ms);
+                tot_ms_v.push(tot_ms);
+
+                let pred: String = res.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+                let pred_t = pred.trim();
+                let is_sup = !lang.starts_with("fa") && bucket != "mixed_en_fa";
+                if pred_t == truth {
+                    exact_all += 1;
+                    if is_sup { exact_sup += 1; }
+                    if bucket == "en_tiny_ui" { exact_en_tiny += 1; }
+                    if bucket == "en_dense_mono" { exact_en_dense += 1; }
+                    if bucket == "edge_contrast" && !lang.starts_with("fa") { exact_edge_sup += 1; }
+                    if bucket == "ja_ui" { exact_ja_raw += 1; }
+                }
+                if is_sup {
+                    edits_sup += lev(truth, pred_t);
+                    chars_sup += truth.chars().count().max(1);
+                }
+                if bucket == "ja_ui" {
+                    let tn: String = truth.chars().filter(|c| !c.is_whitespace()).collect();
+                    let pn: String = pred_t.chars().filter(|c| !c.is_whitespace()).collect();
+                    if tn == pn { exact_ja_norm += 1; }
+                    edits_ja_norm += lev(&tn, &pn);
+                    chars_ja_norm += tn.chars().count().max(1);
+                }
+            }
+            println!(
+                "MODE={name} all={exact_all}/60 sup={exact_sup}/39(cer={:.4}) en_tiny={exact_en_tiny}/10 en_dense={exact_en_dense}/10 edge_sup={exact_edge_sup}/9 ja_raw={exact_ja_raw}/10 ja_norm={exact_ja_norm}/10(cer={:.4}) prep_p50={:.2}ms ocr_p50={:.2}ms tot_p50={:.2}ms tot_p95={:.2}ms",
+                edits_sup as f64 / chars_sup.max(1) as f64,
+                edits_ja_norm as f64 / chars_ja_norm.max(1) as f64,
+                pct(&prep_ms_v, 50.0),
+                pct(&ocr_ms_v, 50.0),
+                pct(&tot_ms_v, 50.0),
+                pct(&tot_ms_v, 95.0),
+            );
+        }
     }
 }
