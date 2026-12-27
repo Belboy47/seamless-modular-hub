@@ -48,6 +48,10 @@ param(
     [ValidateRange(1000, 300000)]
     [int]$PluginTimeoutMs = 55000,
 
+    [Parameter(ParameterSetName = 'Start')]
+    [ValidateSet('debug', 'release', 'staging-opt')]
+    [string]$Profile = 'debug',
+
     [string]$KeyDir = (Join-Path $env:LOCALAPPDATA '.smh\keys'),
     [string]$StopFile = (Join-Path $env:TEMP 'smh-gui-stop.flag'),
     [string]$ExpiresFile = (Join-Path $env:TEMP 'smh-gui-expires.txt'),
@@ -151,10 +155,16 @@ if ($Desktop -and $NoGui) {
 
 $guiEnabled = -not $NoGui
 $guiScope = if ($Desktop) { 'desktop' } else { 'window' }
-$clientExe = Join-Path $repoRoot 'target\debug\smh-client.exe'
-$readExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-read.exe'
-$inputExe = Join-Path $repoRoot 'target\debug\smh-plugin-windows-gui-input.exe'
-$terminalExe = Join-Path $repoRoot 'target\debug\smh-plugin-terminal.exe'
+$profileDir = Join-Path (Join-Path $repoRoot 'target') $Profile
+$clientExe = Join-Path $profileDir 'smh-client.exe'
+$readExe = Join-Path $profileDir 'smh-plugin-windows-gui-read.exe'
+$inputExe = Join-Path $profileDir 'smh-plugin-windows-gui-input.exe'
+$terminalExe = Join-Path $profileDir 'smh-plugin-terminal.exe'
+$buildProfileFlag = switch ($Profile) {
+    'debug' { '' }
+    'release' { '--release ' }
+    'staging-opt' { '--profile staging-opt ' }
+}
 
 $requiredBins = [System.Collections.Generic.List[string]]::new()
 $requiredBins.Add($clientExe)
@@ -168,7 +178,7 @@ if ($Terminal) {
 
 foreach ($bin in $requiredBins) {
     if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
-        throw "Required binary missing: $bin (build with: cargo build -p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input -p smh-plugin-terminal)"
+        throw "Required binary missing: $bin (build with: cargo build ${buildProfileFlag}-p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input -p smh-plugin-terminal)"
     }
 }
 
@@ -393,7 +403,7 @@ try {
         $clientArgs.Add($plugName)
     }
 
-    Write-Host "Starting smh-client (persistent key dir: $KeyDir; plugins: $($enabledPluginNames -join ', '))..." -ForegroundColor Green
+    Write-Host "Starting smh-client (profile: $Profile; persistent key dir: $KeyDir; plugins: $($enabledPluginNames -join ', '))..." -ForegroundColor Green
     & $clientExe @clientArgs
 }
 finally {

@@ -522,11 +522,48 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+static NEXT_MCP_REQUEST_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_correlation_request_id() -> String {
+    let seq = NEXT_MCP_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("req_{ms}_{seq}")
+}
+
+fn attach_hub_timing(
+    mut result: Value,
+    request_id: &str,
+    hub_rpc_ms: u64,
+    hub_total_ms: u64,
+    client_timing: Option<Value>,
+) -> Value {
+    let timing_obj = json!({
+        "request_id": request_id,
+        "hub_rpc_ms": hub_rpc_ms,
+        "hub_total_ms": hub_total_ms,
+        "client": client_timing,
+        "unavailable_phases": [
+            "provider_model_wall_ms",
+            "provider_to_hub_network_ms"
+        ]
+    });
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("_smh_timing".to_string(), timing_obj);
+    }
+    result
+}
+
 #[derive(Deserialize)]
 struct DeviceRpcReply {
     ok: bool,
     result: Option<Value>,
     error: Option<String>,
+    #[serde(default)]
+    timing: Option<Value>,
 }
 
 fn invoke_device_rpc(
@@ -537,6 +574,8 @@ fn invoke_device_rpc(
     op: &str,
     args: Value,
 ) -> (u16, String) {
+    let t_hub_total = std::time::Instant::now();
+    let request_id = next_correlation_request_id();
     if !crate::valid_id(device) {
         return err_response(id, -32602, "Invalid device ID");
     }
@@ -609,16 +648,39 @@ fn invoke_device_rpc(
         }
     }
     let requester = auth.requester_binding();
-    match super::pair::call_device_plugin_op_for(device, plugin, Some(&requester), op, args) {
+    let t_hub_rpc = std::time::Instant::now();
+    match super::pair::call_device_plugin_op_with_request_id(
+        device,
+        plugin,
+        Some(&requester),
+        Some(&request_id),
+        op,
+        args,
+    ) {
         Ok(raw) => match serde_json::from_slice::<DeviceRpcReply>(&raw) {
             Ok(reply) if reply.ok => {
-                super::audit::record(&auth.name, op, device, "ok", "");
+                let hub_rpc_ms = t_hub_rpc.elapsed().as_millis() as u64;
+                let hub_total_ms = t_hub_total.elapsed().as_millis() as u64;
+                super::audit::record(
+                    &auth.name,
+                    op,
+                    device,
+                    "ok",
+                    &format!("request_id={request_id} hub_rpc_ms={hub_rpc_ms}"),
+                );
+                let enriched = attach_hub_timing(
+                    reply.result.unwrap_or(Value::Null),
+                    &request_id,
+                    hub_rpc_ms,
+                    hub_total_ms,
+                    reply.timing,
+                );
                 ok_response(
                     id,
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": reply.result.unwrap_or(Value::Null).to_string()
+                            "text": enriched.to_string()
                         }],
                         "isError": false
                     }),
@@ -1329,6 +1391,33 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_timing_attaches_correlation_and_unavailable_phases_without_mutating_non_objects() {
+        let rid1 = next_correlation_request_id();
+        let rid2 = next_correlation_request_id();
+        assert!(rid1.starts_with("req_"));
+        assert_ne!(rid1, rid2);
+
+        let obj = attach_hub_timing(
+            json!({ "ok": true }),
+            &rid1,
+            12,
+            15,
+            Some(json!({ "process_spawn_ms": 3, "plugin_exec_ms": 8 })),
+        );
+        assert_eq!(obj["_smh_timing"]["request_id"], rid1);
+        assert_eq!(obj["_smh_timing"]["hub_rpc_ms"], 12);
+        assert_eq!(obj["_smh_timing"]["hub_total_ms"], 15);
+        assert_eq!(obj["_smh_timing"]["client"]["process_spawn_ms"], 3);
+        let unavail = obj["_smh_timing"]["unavailable_phases"].as_array().unwrap();
+        assert!(unavail.iter().any(|v| v == "provider_model_wall_ms"));
+
+        let prim = attach_hub_timing(json!("raw"), &rid1, 1, 2, None);
+        assert_eq!(prim, json!("raw"));
+    }
+
+
 
     #[test]
     fn acl_parsing_and_matching() {

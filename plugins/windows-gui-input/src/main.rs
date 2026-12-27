@@ -1624,8 +1624,18 @@ fn main() {
             session_init.native_execution_allowed,
         ))
     };
+    let t_plugin = std::time::Instant::now();
+    let request_id = env::var("SMH_REQUEST_ID").ok().filter(|s| !s.trim().is_empty());
     let resp = match handle_op(backend.as_mut(), &LocalOperatorSession::from_env, op, &args) {
-        Ok(result) => json!({ "ok": true, "result": result }),
+        Ok(mut result) => {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("plugin_total_ms".to_string(), json!(t_plugin.elapsed().as_millis() as u64));
+                if let Some(ref rid) = request_id {
+                    obj.insert("request_id".to_string(), json!(rid));
+                }
+            }
+            json!({ "ok": true, "result": result })
+        }
         Err(error) => json!({ "ok": false, "error": error }),
     };
     let _ = writeln!(io::stdout(), "{resp}");

@@ -101,12 +101,72 @@ pub struct CapturedFrame {
     pub hwnd: Option<u64>,
 }
 
+pub fn validate_get_dibits_scanlines(lines: i32, expected_height: i32) -> Result<(), String> {
+    if expected_height <= 0 {
+        return Err(format!(
+            "invalid expected scanline height for GetDIBits: {expected_height}"
+        ));
+    }
+    if lines <= 0 {
+        return Err(format!(
+            "GetDIBits failed to read back captured pixels (returned {lines}, expected {expected_height} scanlines)"
+        ));
+    }
+    if lines != expected_height {
+        return Err(format!(
+            "GetDIBits partial scanline readback: got {lines} of {expected_height} scanlines"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_crop_within_bounds(crop: &RectPx, target_bounds: &RectPx) -> Result<(), String> {
+    if crop.width == 0 || crop.height == 0 {
+        return Err("crop_rect_px width and height must be positive".into());
+    }
+    let rel_x_i64 = (crop.x as i64) - (target_bounds.x as i64);
+    let rel_y_i64 = (crop.y as i64) - (target_bounds.y as i64);
+    let crop_right = (crop.x as i64)
+        .checked_add(crop.width as i64)
+        .ok_or_else(|| "crop_rect_px x + width overflow".to_string())?;
+    let crop_bottom = (crop.y as i64)
+        .checked_add(crop.height as i64)
+        .ok_or_else(|| "crop_rect_px y + height overflow".to_string())?;
+    let target_right = (target_bounds.x as i64)
+        .checked_add(target_bounds.width as i64)
+        .ok_or_else(|| "target_bounds_px x + width overflow".to_string())?;
+    let target_bottom = (target_bounds.y as i64)
+        .checked_add(target_bounds.height as i64)
+        .ok_or_else(|| "target_bounds_px y + height overflow".to_string())?;
+    if rel_x_i64 < 0 || rel_y_i64 < 0 || crop_right > target_right || crop_bottom > target_bottom {
+        return Err(format!(
+            "crop_rect_px ({},{} {}x{}) is outside target bounds ({},{} {}x{})",
+            crop.x, crop.y, crop.width, crop.height,
+            target_bounds.x, target_bounds.y, target_bounds.width, target_bounds.height
+        ));
+    }
+    Ok(())
+}
+
 pub trait GuiBackend {
     fn backend_kind(&self) -> &'static str;
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, String>;
     fn capture_display(&self, display_id: &str) -> Result<CapturedFrame, String>;
+    fn capture_display_region(
+        &self,
+        _display_id: &str,
+        _crop_rect: &RectPx,
+    ) -> Result<Option<CapturedFrame>, String> {
+        Ok(None)
+    }
     fn capture_desktop(&self) -> Result<CapturedFrame, String>;
+    fn capture_desktop_region(
+        &self,
+        _crop_rect: &RectPx,
+    ) -> Result<Option<CapturedFrame>, String> {
+        Ok(None)
+    }
     fn capture_window(&self, hwnd: u64) -> Result<CapturedFrame, String>;
     fn inspect_window_text(
         &self,
@@ -484,6 +544,78 @@ mod win_impl {
         1
     }
 
+    const HGDI_ERROR_PTR: *mut c_void = (-1isize) as *mut c_void;
+
+    fn is_gdi_select_error(obj: *mut c_void) -> bool {
+        obj.is_null() || obj == HGDI_ERROR_PTR
+    }
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ReleaseDC(ptr::null_mut(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedBitmapGuard {
+        mem_dc: HDC,
+        old_obj: *mut c_void,
+        restored: bool,
+    }
+
+    impl SelectedBitmapGuard {
+        fn restore(&mut self) -> Result<(), String> {
+            if self.restored {
+                return Ok(());
+            }
+            let res = unsafe { SelectObject(self.mem_dc, self.old_obj) };
+            self.restored = true;
+            if is_gdi_select_error(res) {
+                return Err(
+                    "SelectObject failed while deselecting bitmap before GetDIBits".to_string(),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SelectedBitmapGuard {
+        fn drop(&mut self) {
+            if !self.restored && !self.mem_dc.is_null() && !is_gdi_select_error(self.old_obj) {
+                unsafe {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                self.restored = true;
+            }
+        }
+    }
+
     fn capture_rect_gdi(src_hwnd: Option<HWND>, rect: &RectPx) -> Result<RawRgbImage, String> {
         let (_pixel_count, bgra_bytes, rgb_bytes) = validate_capture_bounds(rect)?;
         let width_i32 = i32::try_from(rect.width)
@@ -491,36 +623,47 @@ mod win_impl {
         let height_i32 = i32::try_from(rect.height)
             .map_err(|_| "capture target height overflows i32".to_string())?;
         unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
+            let screen_dc_raw = GetDC(ptr::null_mut());
+            if screen_dc_raw.is_null() {
                 return Err("GetDC(NULL) failed".to_string());
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
+            let screen_dc = ScreenDcGuard(screen_dc_raw);
+
+            let mem_dc_raw = CreateCompatibleDC(screen_dc.0);
+            if mem_dc_raw.is_null() {
                 return Err("CreateCompatibleDC failed".to_string());
             }
-            let bmp = CreateCompatibleBitmap(screen_dc, width_i32, height_i32);
-            if bmp.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
+            let mem_dc = MemDcGuard(mem_dc_raw);
+
+            let bmp_raw = CreateCompatibleBitmap(screen_dc.0, width_i32, height_i32);
+            if bmp_raw.is_null() {
                 return Err("CreateCompatibleBitmap failed".to_string());
             }
-            let old = SelectObject(mem_dc, bmp);
+            let bmp = BitmapGuard(bmp_raw);
+
+            let old_obj = SelectObject(mem_dc.0, bmp.0);
+            if is_gdi_select_error(old_obj) {
+                return Err("SelectObject failed when selecting capture bitmap".to_string());
+            }
+            let mut selected = SelectedBitmapGuard {
+                mem_dc: mem_dc.0,
+                old_obj,
+                restored: false,
+            };
 
             let ok = if let Some(hwnd) = src_hwnd {
                 // Fail closed on window-specific capture: never fall back to desktop
                 // BitBlt over the window rect, which could silently capture unrelated
                 // occluding windows or desktop content.
-                PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+                PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) != 0
             } else {
                 BitBlt(
-                    mem_dc,
+                    mem_dc.0,
                     0,
                     0,
                     width_i32,
                     height_i32,
-                    screen_dc,
+                    screen_dc.0,
                     rect.x,
                     rect.y,
                     SRCCOPY | CAPTUREBLT,
@@ -528,10 +671,6 @@ mod win_impl {
             };
 
             if !ok {
-                SelectObject(mem_dc, old);
-                DeleteObject(bmp);
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
                 return if src_hwnd.is_some() {
                     Err(
                         "window capture failed (PrintWindow returned false; desktop fallback is disabled to prevent capturing occluding windows)"
@@ -541,6 +680,10 @@ mod win_impl {
                     Err("display capture failed (BitBlt returned false)".to_string())
                 };
             }
+
+            // Microsoft GetDIBits contract: the bitmap identified by hbmp MUST NOT
+            // be selected into a device context when GetDIBits is called.
+            selected.restore()?;
 
             let mut bmi = BITMAPINFO {
                 bmi_header: BITMAPINFOHEADER {
@@ -560,23 +703,15 @@ mod win_impl {
             };
             let mut bgra = vec![0u8; bgra_bytes];
             let lines = GetDIBits(
-                mem_dc,
-                bmp,
+                mem_dc.0,
+                bmp.0,
                 0,
                 rect.height,
                 bgra.as_mut_ptr() as *mut c_void,
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if lines == 0 {
-                return Err("failed to read back captured pixels via GetDIBits".to_string());
-            }
+            validate_get_dibits_scanlines(lines, height_i32)?;
 
             let mut rgb = Vec::with_capacity(rgb_bytes);
             for px in bgra.as_chunks::<4>().0 {
@@ -646,6 +781,28 @@ mod win_impl {
             })
         }
 
+        fn capture_display_region(
+            &self,
+            display_id: &str,
+            crop_rect: &RectPx,
+        ) -> Result<Option<CapturedFrame>, String> {
+            let displays = self.list_displays()?;
+            let Some(d) = displays.into_iter().find(|d| d.id == display_id) else {
+                return Err(format!("unknown display_id: {display_id}"));
+            };
+            validate_crop_within_bounds(crop_rect, &d.bounds_px)?;
+            let image = capture_rect_gdi(None, crop_rect)?;
+            Ok(Some(CapturedFrame {
+                image,
+                target_bounds_px: d.bounds_px,
+                dpi_x: d.dpi_x,
+                dpi_y: d.dpi_y,
+                scale_factor: d.scale_factor,
+                display_id: Some(d.id),
+                hwnd: None,
+            }))
+        }
+
         fn capture_desktop(&self) -> Result<CapturedFrame, String> {
             set_per_monitor_dpi_aware();
             let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
@@ -680,6 +837,46 @@ mod win_impl {
                 display_id: None,
                 hwnd: None,
             })
+        }
+
+        fn capture_desktop_region(
+            &self,
+            crop_rect: &RectPx,
+        ) -> Result<Option<CapturedFrame>, String> {
+            set_per_monitor_dpi_aware();
+            let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if w <= 0 || h <= 0 {
+                return Err(format!(
+                    "virtual desktop has non-positive dimensions ({w}x{h})"
+                ));
+            }
+            let bounds_px = RectPx {
+                x,
+                y,
+                width: w as u32,
+                height: h as u32,
+            };
+            validate_crop_within_bounds(crop_rect, &bounds_px)?;
+            let image = capture_rect_gdi(None, crop_rect)?;
+            let displays = self.list_displays().unwrap_or_default();
+            let (dpi_x, dpi_y, scale_factor) = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .map(|d| (d.dpi_x, d.dpi_y, d.scale_factor))
+                .unwrap_or((96, 96, 1.0));
+            Ok(Some(CapturedFrame {
+                image,
+                target_bounds_px: bounds_px,
+                dpi_x,
+                dpi_y,
+                scale_factor,
+                display_id: None,
+                hwnd: None,
+            }))
         }
 
         fn capture_window(&self, hwnd_val: u64) -> Result<CapturedFrame, String> {

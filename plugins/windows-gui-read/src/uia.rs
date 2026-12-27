@@ -60,6 +60,14 @@ pub struct UiTextNode {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UiaPhaseTimings {
+    pub uia_init_ms: u64,
+    pub find_all_ms: u64,
+    pub traversal_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct InspectWindowStats {
     pub total_descendants: usize,
     pub returned_nodes: usize,
@@ -68,6 +76,8 @@ pub struct InspectWindowStats {
     pub truncated: bool,
     pub timed_out: bool,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_timings_ms: Option<UiaPhaseTimings>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,6 +301,7 @@ pub fn filter_and_bound_nodes(
         truncated,
         timed_out,
         elapsed_ms,
+        phase_timings_ms: None,
     };
     (nodes, stats)
 }
@@ -532,6 +543,8 @@ pub fn inspect_window_uia(
         Ok((arr, len.max(0)))
     };
 
+    let uia_init_ms = start.elapsed().as_millis() as u64;
+    let t_find = Instant::now();
     let (mut arr, mut count) = find_all(&root, &true_cond)?;
     if count <= 20 && Instant::now() + Duration::from_millis(80) < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -542,6 +555,8 @@ pub fn inspect_window_uia(
             }
         }
     }
+    let find_all_ms = t_find.elapsed().as_millis() as u64;
+    let t_traversal = Instant::now();
 
     let mut raw_nodes = Vec::with_capacity((count as usize).min(opts.max_nodes * 2));
     let mut state_probes: usize = 0;
@@ -713,8 +728,15 @@ pub fn inspect_window_uia(
         });
     }
 
+    let traversal_ms = t_traversal.elapsed().as_millis() as u64;
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let (nodes, stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
+    let (nodes, mut stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
+    stats.phase_timings_ms = Some(UiaPhaseTimings {
+        uia_init_ms,
+        find_all_ms,
+        traversal_ms,
+        total_ms: elapsed_ms,
+    });
     Ok(WindowTextInspection { window, stats, nodes })
 }
 

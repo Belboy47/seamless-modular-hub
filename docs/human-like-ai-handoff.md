@@ -129,3 +129,36 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
   - `uia_select`: Target-fenced single `IUIAutomationSelectionItemPattern::Select()` call. Reports `is_selected_before`, `is_selected_after`, `state_changed`, foreground before/after, and `independent_verification_required: true`. Never falls back to clicking or forcing focus.
   - Both preserve local operator consent, PID/HWND/class verification, password/offscreen/disabled fail-closed gates, operation deadlines, and optional non-interference preflight (`require_target_foreground`, `min_session_idle_ms`, top-level or nested `preflight: { ... }`).
 - **Reload requirement**: Adding `inspect_control_state`, `uia_toggle`, and `uia_select` updates plugin binaries, `plugin.json` manifests, and `scripts/start-stage-gui-input-session.ps1`; the local staging session and plugin host must be reloaded before remote MCP callers can invoke the new operations.
+
+
+## GUI Performance Foundation (STEP-48)
+
+### GDI Capture Contract Fix & Direct Display-Region Capture
+- **`capture_rect_gdi` (`plugins/windows-gui-read/src/win32.rs`)**:
+  - Wrapped GDI handles (`HDC`, memory `HDC`, `HBITMAP`, and selected object restoration) in RAII drop guards and checked `SelectObject` against both `NULL` and `HGDI_ERROR`.
+  - Fixed the Microsoft `GetDIBits` selected-bitmap contract: `bmp` is now explicitly deselected from `mem_dc` (`SelectObject(mem_dc, old)`) *before* calling `GetDIBits`.
+  - Enforced exact scanline readback (`lines == height`, via unit-tested `validate_get_dibits_scanlines`), failing closed on zero or partial scanlines.
+  - Preserved window-only `PrintWindow(PW_RENDERFULLCONTENT)` capture with zero implicit desktop fallback, per-monitor DPI awareness, and negative virtual-desktop coordinates.
+- **Direct Display/Desktop Region Capture**:
+  - Added `capture_display_region` / `capture_desktop_region` on `GuiBackend`. When `crop_rect_px` is supplied for `target_type: "display"` or `"desktop"`, bounds are validated up front (`validate_crop_within_bounds`) and `BitBlt` captures only the requested rectangle directly (`direct_region_capture: true`, `crop_ms: 0`). Window captures continue using `PrintWindow` + post-capture crop only.
+- **`CreateDIBSection` + `GdiFlush` Evaluation (Recorded Follow-Up)**:
+  - `CreateDIBSection` + `GdiFlush` can eliminate the `GetDIBits` copy on large uncropped 4K captures, but with `staging-opt` and direct region capture already bringing cropped display capture+encode to `15 ms` and `PrintWindow`+encode to `33 ms`, replacing `GetDIBits` is queued as a bounded follow-up alongside WGC/DXGI.
+
+### Opt-in Optimized Staging Profile (`staging-opt`)
+- Added `[profile.staging-opt]` in root `Cargo.toml` (`inherits = "release"`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 16`, `debug = false`). The default `debug` profile remains unchanged and usable.
+- Added opt-in `-Profile debug|release|staging-opt` (default `debug`) to `scripts/start-stage-gui-input-session.ps1`.
+- **Measured `windows-stage` Benchmark (`N = 7`, median / p95)**:
+  - `display_png_1280` (4K DISPLAY2 -> 1280px PNG): `debug` `835.1 / 968.9 ms` wall (`823 ms` plugin, `569 ms` encode) vs `staging-opt` `133.6 / 140.7 ms` wall (`120 ms` plugin, `28 ms` encode) ? **6.25? faster**.
+  - `display_crop_800x600_jpg420` (direct region `BitBlt`): `debug` `164.2 / 166.4 ms` wall (`152 ms` plugin) vs `staging-opt` `27.0 / 28.6 ms` wall (`15 ms` plugin: `11 ms` capture, `0 ms` crop, `4 ms` encode) ? **6.08? faster**.
+  - `window_printwindow_jpg420` (ChatGPT `PrintWindow`): `debug` `361.8 / 364.2 ms` wall (`350 ms` plugin) vs `staging-opt` `44.5 / 45.2 ms` wall (`33 ms` plugin: `22 ms` capture, `2 ms` scale, `7 ms` encode) ? **8.13? faster**.
+  - `uia_inspect_chatgpt_compact` (975 descendants, 103 returned): `debug` `402.2 / 468.6 ms` vs `staging-opt` `401.4 / 407.3 ms` (`uia_init_ms: 15`, `find_all_ms: 48`, `traversal_ms: 328`), confirming UIA is bound by cross-process COM IPC (queued for UIA caching in a later step).
+
+### Phase Timing & Request Correlation (No Raw Content)
+- **Hub (`server/src/dashboard/mcp.rs`, `pair.rs`)**: Generates opaque `request_id` (`req_<ms>_<seq>`), forwards it in device RPC, measures `hub_rpc_ms` and `hub_total_ms`, and attaches `_smh_timing` (including `client` timings and explicit `unavailable_phases: ["provider_model_wall_ms", "provider_to_hub_network_ms"]`) to JSON object responses.
+- **Client (`client/src/plugins/mod.rs`, `external.rs`)**: Forwards `SMH_REQUEST_ID` to external plugins, measures `process_spawn_ms`, `plugin_exec_ms`, `artifact_stage_ms`, `client_total_ms`, `artifact_bytes`, and `artifact_chunks` in `RpcResponse.timing`.
+- **Plugins (`windows_gui_read`, `windows_gui_input`)**: Report `plugin_total_ms`, optional `request_id`, capture stage timings (`capture_ms`, `crop_ms`, `downscale_ms`, `encode_ms`, `stage_write_ms`, `total_ms`, `direct_region_capture`, `capture_method`), and UIA `phase_timings_ms` (`uia_init_ms`, `find_all_ms`, `traversal_ms`, `total_ms`).
+
+### Reload Instructions
+- To activate the new hub/client/plugin instrumentation and/or `staging-opt` binaries:
+  1. Build optimized binaries: `cargo build --profile staging-opt --locked --offline -p smh-server -p smh-client -p smh-plugin-windows-gui-read -p smh-plugin-windows-gui-input -p smh-plugin-terminal` (or omit `--profile staging-opt` for `debug`).
+  2. Restart the local staging hub (`smh-server`) and relaunch the staging client session with `-Profile staging-opt` (or `-Profile debug`): `.\scripts\start-stage-gui-input-session.ps1 -Desktop -Terminal -Profile staging-opt`.

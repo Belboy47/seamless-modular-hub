@@ -278,6 +278,17 @@ pub fn call_device_plugin_op_for(
     op: &str,
     args: serde_json::Value,
 ) -> Result<Vec<u8>, String> {
+    call_device_plugin_op_with_request_id(name, plugin, requester, None, op, args)
+}
+
+pub fn call_device_plugin_op_with_request_id(
+    name: &str,
+    plugin: Option<&str>,
+    requester: Option<&str>,
+    request_id: Option<&str>,
+    op: &str,
+    args: serde_json::Value,
+) -> Result<Vec<u8>, String> {
     let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
     let mut body = serde_json::json!({
         "id": id,
@@ -289,6 +300,9 @@ pub fn call_device_plugin_op_for(
     }
     if let Some(req) = requester {
         body["requester"] = serde_json::Value::String(req.to_string());
+    }
+    if let Some(rid) = request_id {
+        body["request_id"] = serde_json::Value::String(rid.to_string());
     }
     let req_json = serde_json::to_vec(&body).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();

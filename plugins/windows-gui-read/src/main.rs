@@ -234,6 +234,7 @@ fn handle_capture(
 
     let t_total = std::time::Instant::now();
     let t_capture = std::time::Instant::now();
+    let mut direct_region_capture = false;
     let frame = match target_type {
         "display" => {
             let Some(display_id) = args
@@ -243,9 +244,29 @@ fn handle_capture(
             else {
                 return Err("target_type 'display' requires non-empty display_id".into());
             };
-            backend.capture_display(display_id)?
+            if let Some(ref crop) = crop_rect_px {
+                if let Some(region_frame) = backend.capture_display_region(display_id, crop)? {
+                    direct_region_capture = true;
+                    region_frame
+                } else {
+                    backend.capture_display(display_id)?
+                }
+            } else {
+                backend.capture_display(display_id)?
+            }
         }
-        "desktop" => backend.capture_desktop()?,
+        "desktop" => {
+            if let Some(ref crop) = crop_rect_px {
+                if let Some(region_frame) = backend.capture_desktop_region(crop)? {
+                    direct_region_capture = true;
+                    region_frame
+                } else {
+                    backend.capture_desktop()?
+                }
+            } else {
+                backend.capture_desktop()?
+            }
+        }
         "window" => {
             let Some(hwnd) = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h > 0) else {
                 return Err("target_type 'window' requires positive integer hwnd".into());
@@ -260,22 +281,38 @@ fn handle_capture(
     };
 
     let capture_ms = t_capture.elapsed().as_millis() as u64;
-    let source_width_px = frame.image.width;
-    let source_height_px = frame.image.height;
+    let source_width_px = if direct_region_capture {
+        frame.target_bounds_px.width
+    } else {
+        frame.image.width
+    };
+    let source_height_px = if direct_region_capture {
+        frame.target_bounds_px.height
+    } else {
+        frame.image.height
+    };
     let t_crop = std::time::Instant::now();
     let (cropped_img, origin_x, origin_y) = if let Some(ref crop) = crop_rect_px {
-        let (rx, ry, cw, ch) = translate_crop_rect_to_target(
-            crop,
-            &frame.target_bounds_px,
-            source_width_px,
-            source_height_px,
-        )?;
-        let cropped = frame.image.crop(rx, ry, cw, ch)?;
-        (cropped, crop.x, crop.y)
+        if direct_region_capture {
+            (frame.image, crop.x, crop.y)
+        } else {
+            let (rx, ry, cw, ch) = translate_crop_rect_to_target(
+                crop,
+                &frame.target_bounds_px,
+                source_width_px,
+                source_height_px,
+            )?;
+            let cropped = frame.image.crop(rx, ry, cw, ch)?;
+            (cropped, crop.x, crop.y)
+        }
     } else {
         (frame.image, frame.target_bounds_px.x, frame.target_bounds_px.y)
     };
-    let crop_ms = t_crop.elapsed().as_millis() as u64;
+    let crop_ms = if direct_region_capture {
+        0
+    } else {
+        t_crop.elapsed().as_millis() as u64
+    };
     let pre_scale_width_px = cropped_img.width;
     let pre_scale_height_px = cropped_img.height;
     let t_downscale = std::time::Instant::now();
@@ -300,8 +337,15 @@ fn handle_capture(
     }
 
     let filename = format!("capture.{ext}");
+    let t_stage_write = std::time::Instant::now();
     fs::write(stage_dir.join(&filename), &encoded)
         .map_err(|e| format!("failed to write staged capture: {e}"))?;
+    let stage_write_ms = t_stage_write.elapsed().as_millis() as u64;
+    let capture_method = if target_type == "window" {
+        "gdi_print_window"
+    } else {
+        "gdi_bitblt"
+    };
 
     Ok(json!({
         "backend": backend.backend_kind(),
@@ -331,11 +375,14 @@ fn handle_capture(
         "encoded_bytes": encoded.len(),
         "artifact_chunk_bytes": ARTIFACT_CHUNK_RAW_BYTES,
         "estimated_artifact_chunks": estimated_artifact_chunks,
+        "capture_method": capture_method,
+        "direct_region_capture": direct_region_capture,
         "timings_ms": {
             "capture_ms": capture_ms,
             "crop_ms": crop_ms,
             "downscale_ms": downscale_ms,
             "encode_ms": encode_ms,
+            "stage_write_ms": stage_write_ms,
             "total_ms": t_total.elapsed().as_millis() as u64
         },
         "smh_artifact_stage": {
@@ -821,8 +868,18 @@ fn main() {
     } else {
         Box::new(win32::RealWindowsBackend)
     };
+    let t_plugin = std::time::Instant::now();
+    let request_id = env::var("SMH_REQUEST_ID").ok().filter(|s| !s.trim().is_empty());
     let resp = match handle_op(backend.as_ref(), op, &args, stage_dir.as_deref()) {
-        Ok(result) => json!({ "ok": true, "result": result }),
+        Ok(mut result) => {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("plugin_total_ms".to_string(), json!(t_plugin.elapsed().as_millis() as u64));
+                if let Some(ref rid) = request_id {
+                    obj.insert("request_id".to_string(), json!(rid));
+                }
+            }
+            json!({ "ok": true, "result": result })
+        }
         Err(error) => json!({ "ok": false, "error": error }),
     };
     let _ = writeln!(io::stdout(), "{resp}");
@@ -1713,4 +1770,19 @@ mod tests {
             "selector": { "role": "CheckBox", "name": "Enable Sync" }
         }), None).is_err());
     }
+    #[test]
+    fn get_dibits_scanline_contract_and_crop_bounds_fail_closed() {
+        assert!(win32::validate_get_dibits_scanlines(1080, 1080).is_ok());
+        assert!(win32::validate_get_dibits_scanlines(0, 1080).is_err());
+        assert!(win32::validate_get_dibits_scanlines(-1, 1080).is_err());
+        assert!(win32::validate_get_dibits_scanlines(540, 1080).is_err());
+        assert!(win32::validate_get_dibits_scanlines(1080, 0).is_err());
+
+        let desk = win32::RectPx { x: -1920, y: 0, width: 5760, height: 2160 };
+        let valid_neg = win32::RectPx { x: -1920, y: 100, width: 640, height: 480 };
+        assert!(win32::validate_crop_within_bounds(&valid_neg, &desk).is_ok());
+        let oob_neg = win32::RectPx { x: -1921, y: 0, width: 640, height: 480 };
+        assert!(win32::validate_crop_within_bounds(&oob_neg, &desk).is_err());
+    }
+
 }

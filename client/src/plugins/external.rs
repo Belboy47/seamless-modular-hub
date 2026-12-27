@@ -102,6 +102,16 @@ pub trait PluginRuntime: Send {
     ) -> Result<Value, String> {
         self.call(op, args)
     }
+    fn call_with_context(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+        _request_id: Option<&str>,
+    ) -> Result<(Value, Option<u64>), String> {
+        self.call_with_staging(op, args, staging_dir)
+            .map(|v| (v, None))
+    }
 }
 
 pub struct StdioJsonRpcRuntime {
@@ -297,6 +307,19 @@ impl StdioJsonRpcRuntime {
         max_response_bytes: usize,
         staging_dir: Option<&Path>,
     ) -> Result<Value, String> {
+        self.call_with_limits_timed(op, args, timeout, max_response_bytes, staging_dir, None)
+            .map(|(v, _)| v)
+    }
+
+    fn call_with_limits_timed(
+        &self,
+        op: &str,
+        args: &Value,
+        timeout: Duration,
+        max_response_bytes: usize,
+        staging_dir: Option<&Path>,
+        request_id: Option<&str>,
+    ) -> Result<(Value, u64), String> {
         let deadline = Instant::now() + timeout;
         let program = &self.command[0];
         let resolved_program = resolve_program_path(&self.dir, program);
@@ -309,6 +332,12 @@ impl StdioJsonRpcRuntime {
         } else {
             cmd.env_remove("SMH_ARTIFACT_STAGING_DIR");
         }
+        if let Some(rid) = request_id.filter(|s| !s.trim().is_empty()) {
+            cmd.env("SMH_REQUEST_ID", rid);
+        } else {
+            cmd.env_remove("SMH_REQUEST_ID");
+        }
+        let t_spawn = Instant::now();
         let mut child = cmd
             .current_dir(&self.dir)
             .stdin(Stdio::piped())
@@ -316,6 +345,7 @@ impl StdioJsonRpcRuntime {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn plugin process ({program}): {e}"))?;
+        let spawn_ms = t_spawn.elapsed().as_millis() as u64;
 
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
@@ -402,7 +432,7 @@ impl StdioJsonRpcRuntime {
         let resp: Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("plugin returned invalid JSON: {e}"))?;
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+            Ok((resp.get("result").cloned().unwrap_or(Value::Null), spawn_ms))
         } else {
             let err = resp
                 .get("error")
@@ -435,6 +465,24 @@ impl PluginRuntime for StdioJsonRpcRuntime {
             MAX_PLUGIN_RESPONSE_BYTES,
             staging_dir,
         )
+    }
+
+    fn call_with_context(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+        request_id: Option<&str>,
+    ) -> Result<(Value, Option<u64>), String> {
+        self.call_with_limits_timed(
+            op,
+            args,
+            plugin_timeout(),
+            MAX_PLUGIN_RESPONSE_BYTES,
+            staging_dir,
+            request_id,
+        )
+        .map(|(v, spawn_ms)| (v, Some(spawn_ms)))
     }
 }
 
@@ -552,6 +600,17 @@ impl Plugin for ExternalPlugin {
         staging_dir: Option<&Path>,
     ) -> Result<Value, String> {
         self.runtime.call_with_staging(op, args, staging_dir)
+    }
+
+    fn invoke_with_context(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+        request_id: Option<&str>,
+    ) -> Result<(Value, Option<u64>), String> {
+        self.runtime
+            .call_with_context(op, args, staging_dir, request_id)
     }
 }
 

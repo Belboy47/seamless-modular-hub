@@ -1,3 +1,12 @@
 [workspace]
 members = ["server", "client", "crates/windows-uia-patterns", "plugins/windows-gui-read", "plugins/windows-gui-input", "plugins/terminal"]
 resolver = "2"
+
+# Opt-in optimized staging profile (debug remains default for fast dev iteration).
+# Build with: cargo build --profile staging-opt --locked --offline
+[profile.staging-opt]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = false

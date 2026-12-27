@@ -49,6 +49,17 @@ pub trait Plugin {
         self.invoke(op, args)
     }
 
+    fn invoke_with_context(
+        &self,
+        op: &str,
+        args: &Value,
+        staging_dir: Option<&Path>,
+        _request_id: Option<&str>,
+    ) -> Result<(Value, Option<u64>), String> {
+        self.invoke_with_staging(op, args, staging_dir)
+            .map(|v| (v, None))
+    }
+
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: self.name().to_string(),
@@ -143,6 +154,8 @@ struct RpcRequest {
     #[serde(default)]
     requester: Option<String>,
     #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
     args: Value,
     #[serde(default)]
     path: Option<String>,
@@ -156,6 +169,8 @@ struct RpcResponse {
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<Value>,
 }
 
 impl PluginRegistry {
@@ -254,6 +269,7 @@ impl PluginRegistry {
                     ok: false,
                     result: None,
                     error: Some("invalid request payload".into()),
+                    timing: None,
                 })
                 .unwrap();
             }
@@ -286,7 +302,32 @@ impl PluginRegistry {
             "read_artifact" => {
                 self.handle_read_artifact(req.plugin.as_deref(), req.requester.as_deref(), &args)
             }
-            op => self.dispatch(req.plugin.as_deref(), req.requester.as_deref(), op, &args),
+            op => {
+                let (res, timing) = self.dispatch_timed(
+                    req.plugin.as_deref(),
+                    req.requester.as_deref(),
+                    req.request_id.as_deref(),
+                    op,
+                    &args,
+                );
+                let resp = match res {
+                    Ok(result) => RpcResponse {
+                        id: req.id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                        timing,
+                    },
+                    Err(error) => RpcResponse {
+                        id: req.id,
+                        ok: false,
+                        result: None,
+                        error: Some(error),
+                        timing,
+                    },
+                };
+                return serde_json::to_vec(&resp).unwrap();
+            }
         };
         let resp = match outcome {
             Ok(result) => RpcResponse {
@@ -294,12 +335,14 @@ impl PluginRegistry {
                 ok: true,
                 result: Some(result),
                 error: None,
+                timing: None,
             },
             Err(error) => RpcResponse {
                 id: req.id,
                 ok: false,
                 result: None,
                 error: Some(error),
+                timing: None,
             },
         };
         serde_json::to_vec(&resp).unwrap()
@@ -389,12 +432,58 @@ impl PluginRegistry {
         Ok(result)
     }
 
-    fn dispatch(
+    fn dispatch_timed(
         &mut self,
         plugin_filter: Option<&str>,
         requester: Option<&str>,
+        request_id: Option<&str>,
         op: &str,
         args: &Value,
+    ) -> (Result<Value, String>, Option<Value>) {
+        let t_total = std::time::Instant::now();
+        let mut spawn_ms_opt: Option<u64> = None;
+        let mut plugin_exec_ms: u64 = 0;
+        let mut artifact_stage_ms: u64 = 0;
+        let result = self.dispatch_inner(
+            plugin_filter,
+            requester,
+            request_id,
+            op,
+            args,
+            &mut spawn_ms_opt,
+            &mut plugin_exec_ms,
+            &mut artifact_stage_ms,
+        );
+        let artifact_bytes = result
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("artifact"))
+            .and_then(|a| a.get("bytes"))
+            .and_then(Value::as_u64);
+        let artifact_chunks = artifact_bytes.map(|b| b.div_ceil(32_768).max(1));
+        let timing = json!({
+            "request_id": request_id,
+            "client_total_ms": t_total.elapsed().as_millis() as u64,
+            "process_spawn_ms": spawn_ms_opt,
+            "plugin_exec_ms": plugin_exec_ms,
+            "artifact_stage_ms": artifact_stage_ms,
+            "artifact_bytes": artifact_bytes,
+            "artifact_chunks": artifact_chunks
+        });
+        (result, Some(timing))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_inner(
+        &mut self,
+        plugin_filter: Option<&str>,
+        requester: Option<&str>,
+        request_id: Option<&str>,
+        op: &str,
+        args: &Value,
+        spawn_ms_out: &mut Option<u64>,
+        plugin_exec_ms_out: &mut u64,
+        artifact_stage_ms_out: &mut u64,
     ) -> Result<Value, String> {
         let idx = if let Some(target) = plugin_filter {
             let Some(pos) = self.plugins.iter().position(|e| e.plugin.name() == target) else {
@@ -435,20 +524,31 @@ impl PluginRegistry {
         };
         let staging_path = staging_guard.as_ref().map(|g| g.path());
         // Error isolation: a panicking plugin cannot crash the client daemon.
+        let t_exec = std::time::Instant::now();
         let res = catch_unwind(AssertUnwindSafe(|| {
             self.plugins[idx]
                 .plugin
-                .invoke_with_staging(op, args, staging_path)
+                .invoke_with_context(op, args, staging_path, request_id)
         }));
-        let inner = match res {
-            Ok(inner) => inner?,
+        let (inner, spawn_ms) = match res {
+            Ok(Ok((inner, spawn_ms))) => (inner, spawn_ms),
+            Ok(Err(e)) => {
+                *plugin_exec_ms_out = t_exec.elapsed().as_millis() as u64;
+                return Err(e);
+            }
             Err(_) => {
+                *plugin_exec_ms_out = t_exec.elapsed().as_millis() as u64;
                 let msg = format!("plugin '{plugin_name}' panicked during '{op}'");
                 self.plugins[idx].isolated_error = Some(msg.clone());
                 return Err(msg);
             }
         };
-        self.finalize_staged_artifact(plugin_name, requester, staging_path, inner)
+        *spawn_ms_out = spawn_ms;
+        *plugin_exec_ms_out = t_exec.elapsed().as_millis() as u64;
+        let t_stage = std::time::Instant::now();
+        let finalized = self.finalize_staged_artifact(plugin_name, requester, staging_path, inner);
+        *artifact_stage_ms_out = t_stage.elapsed().as_millis() as u64;
+        finalized
     }
 }
 
@@ -724,4 +824,22 @@ mod tests {
             .unwrap()
             .contains("disabled by hub policy"));
     }
+    #[test]
+    fn rpc_response_reports_client_phase_timing_and_request_correlation() {
+        let mut reg = PluginRegistry::new();
+        reg.register(Box::new(sysinfo::SysinfoPlugin::new()), true);
+        let req = serde_json::to_vec(&json!({
+            "id": 99,
+            "op": "device_info",
+            "request_id": "req_test_corr_1"
+        }))
+        .unwrap();
+        let resp: Value = serde_json::from_slice(&reg.handle_request(&req)).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["timing"]["request_id"], "req_test_corr_1");
+        assert!(resp["timing"]["client_total_ms"].is_u64());
+        assert!(resp["timing"]["plugin_exec_ms"].is_u64());
+        assert!(resp["timing"]["artifact_stage_ms"].is_u64());
+    }
+
 }
