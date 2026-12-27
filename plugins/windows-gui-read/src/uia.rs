@@ -41,6 +41,7 @@ pub struct InspectWindowOptions {
     pub name_contains: Option<String>,
     pub automation_id: Option<String>,
     pub root_selector: Option<UiaRootSelector>,
+    pub use_cache: bool,
 }
 
 impl InspectWindowOptions {
@@ -79,6 +80,7 @@ impl Default for InspectWindowOptions {
             name_contains: None,
             automation_id: None,
             root_selector: None,
+            use_cache: false,
         }
     }
 }
@@ -108,6 +110,8 @@ pub struct UiTextNode {
 #[derive(Debug, Clone, Serialize)]
 pub struct UiaPhaseTimings {
     pub uia_init_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_setup_ms: Option<u64>,
     pub find_all_ms: u64,
     pub traversal_ms: u64,
     pub total_ms: u64,
@@ -128,6 +132,12 @@ pub struct InspectWindowStats {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_timings_ms: Option<UiaPhaseTimings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_properties_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -386,6 +396,9 @@ pub fn filter_and_bound_nodes(
         scoped_root: None,
         elapsed_ms,
         phase_timings_ms: None,
+        cache_mode: None,
+        cache_fallback_reason: None,
+        cache_properties_count: None,
     };
     (nodes, stats)
 }
@@ -607,7 +620,7 @@ pub fn inspect_window_uia(
         let mut arr_raw: *mut c_void = ptr::null_mut();
         let hr = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, *mut *mut c_void) -> HRESULT =
-                std::mem::transmute(root.vtbl_fn(6));
+                std::mem::transmute(root.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_FIND_ALL));
             f(root.as_ptr(), TREE_SCOPE_DESCENDANTS, cond.as_ptr(), &mut arr_raw)
         };
         if hr < 0 {
@@ -618,7 +631,7 @@ pub fn inspect_window_uia(
         let mut len: i32 = 0;
         let hr_len = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
-                std::mem::transmute(arr.vtbl_fn(3));
+                std::mem::transmute(arr.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_ARRAY_LENGTH));
             f(arr.as_ptr(), &mut len)
         };
         if hr_len < 0 {
@@ -627,9 +640,114 @@ pub fn inspect_window_uia(
         Ok((arr, len.max(0)))
     };
 
+    let find_all_cached = |root: &ComPtr, cond: &ComPtr, cache_req: &ComPtr| -> Result<(ComPtr, i32), String> {
+        let mut arr_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(root.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_FIND_ALL_BUILD_CACHE));
+            f(root.as_ptr(), TREE_SCOPE_DESCENDANTS, cond.as_ptr(), cache_req.as_ptr(), &mut arr_raw)
+        };
+        if hr < 0 {
+            return Err(format!("FindAllBuildCache failed (HRESULT 0x{:08x})", hr as u32));
+        }
+        let arr = ComPtr::new(arr_raw)
+            .ok_or_else(|| "FindAllBuildCache returned null array".to_string())?;
+        let mut len: i32 = 0;
+        let hr_len = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                std::mem::transmute(arr.vtbl_fn(smh_windows_uia_patterns::VTBL_ELEM_ARRAY_LENGTH));
+            f(arr.as_ptr(), &mut len)
+        };
+        if hr_len < 0 {
+            return Err(format!("ElementArray::get_Length failed after FindAllBuildCache (HRESULT 0x{:08x})", hr_len as u32));
+        }
+        Ok((arr, len.max(0)))
+    };
+
+    let build_cache_request = |props: &[i32], patterns: &[i32]| -> Result<ComPtr, String> {
+        let mut req_raw: *mut c_void = ptr::null_mut();
+        let hr_cr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(uia.vtbl_fn(smh_windows_uia_patterns::VTBL_UIA_CREATE_CACHE_REQUEST));
+            f(uia.as_ptr(), &mut req_raw)
+        };
+        if hr_cr < 0 {
+            return Err(format!("CreateCacheRequest failed (HRESULT 0x{:08x})", hr_cr as u32));
+        }
+        let req = ComPtr::new(req_raw)
+            .ok_or_else(|| "CreateCacheRequest returned null".to_string())?;
+        let hr_mode = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT =
+                std::mem::transmute(req.vtbl_fn(smh_windows_uia_patterns::VTBL_CACHE_REQ_PUT_AUTOMATION_ELEMENT_MODE));
+            f(req.as_ptr(), smh_windows_uia_patterns::AUTOMATION_ELEMENT_MODE_FULL)
+        };
+        if hr_mode < 0 {
+            return Err(format!("put_AutomationElementMode(Full) failed (HRESULT 0x{:08x})", hr_mode as u32));
+        }
+        let add_prop: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT = unsafe {
+            std::mem::transmute(req.vtbl_fn(smh_windows_uia_patterns::VTBL_CACHE_REQ_ADD_PROPERTY))
+        };
+        for &pid in props {
+            let hr = unsafe { add_prop(req.as_ptr(), pid) };
+            if hr < 0 {
+                return Err(format!("CacheRequest::AddProperty({pid}) failed (HRESULT 0x{:08x})", hr as u32));
+            }
+        }
+        let add_pat: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT = unsafe {
+            std::mem::transmute(req.vtbl_fn(smh_windows_uia_patterns::VTBL_CACHE_REQ_ADD_PATTERN))
+        };
+        for &pat_id in patterns {
+            let hr = unsafe { add_pat(req.as_ptr(), pat_id) };
+            if hr < 0 {
+                return Err(format!("CacheRequest::AddPattern({pat_id}) failed (HRESULT 0x{:08x})", hr as u32));
+            }
+        }
+        Ok(req)
+    };
+
     let uia_init_ms = start.elapsed().as_millis() as u64;
+    let mut cache_setup_ms: Option<u64> = None;
+    let mut cache_fallback_reason: Option<String> = None;
+    let mut cache_properties_count: Option<usize> = None;
+    let mut main_cache_req: Option<ComPtr> = None;
+
+    if opts.use_cache {
+        let t_cache = Instant::now();
+        // Explicit minimal property set for this query; NEVER includes UIA_ValueValuePropertyId (30045)
+        // so raw password values are never prefetched into the cache.
+        let mut props = vec![
+            smh_windows_uia_patterns::UIA_CONTROL_TYPE_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_IS_OFFSCREEN_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_BOUNDING_RECTANGLE_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_IS_PASSWORD_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_NAME_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_IS_ENABLED_PROPERTY_ID,
+            smh_windows_uia_patterns::UIA_HAS_KEYBOARD_FOCUS_PROPERTY_ID,
+        ];
+        if opts.automation_id.is_some() || opts.include_refs {
+            props.push(smh_windows_uia_patterns::UIA_AUTOMATION_ID_PROPERTY_ID);
+        }
+        if opts.include_refs {
+            props.push(smh_windows_uia_patterns::UIA_RUNTIME_ID_PROPERTY_ID);
+        }
+        let mut patterns = Vec::new();
+        if opts.include_control_states {
+            patterns.push(smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID);
+            props.push(smh_windows_uia_patterns::UIA_TOGGLE_TOGGLE_STATE_PROPERTY_ID);
+            patterns.push(smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID);
+            props.push(smh_windows_uia_patterns::UIA_SELECTION_ITEM_IS_SELECTED_PROPERTY_ID);
+        }
+        cache_properties_count = Some(props.len());
+        match build_cache_request(&props, &patterns) {
+            Ok(req) => { main_cache_req = Some(req); }
+            Err(err) => { cache_fallback_reason = Some(err); }
+        }
+        cache_setup_ms = Some(t_cache.elapsed().as_millis() as u64);
+    }
+
     let t_find = Instant::now();
     let mut scoped_root_label: Option<String> = None;
+    let mut active_cached = false;
     let (mut arr, mut count) = if let Some(ref root_sel) = opts.root_selector {
         let (all_arr, all_count) = find_all(&root, &true_cond)?;
         let mut matched_root: Option<(ComPtr, String)> = None;
@@ -728,17 +846,25 @@ pub fn inspect_window_uia(
         }
         let (scoped_el, lbl) = matched_root.unwrap();
         scoped_root_label = Some(lbl);
-        find_all(&scoped_el, &true_cond)?
-    } else {
-        find_all(&root, &true_cond)?
-    };
-    if count <= 20 && Instant::now() + Duration::from_millis(80) < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-        if let Ok((retry_arr, retry_count)) = find_all(&root, &true_cond) {
-            if retry_count > count {
-                arr = retry_arr;
-                count = retry_count;
+        if let Some(ref req) = main_cache_req {
+            match find_all_cached(&scoped_el, &true_cond, req) {
+                Ok(pair) => { active_cached = true; pair }
+                Err(err) => { cache_fallback_reason = Some(err); find_all(&scoped_el, &true_cond)? }
             }
+        } else { find_all(&scoped_el, &true_cond)? }
+    } else if let Some(ref req) = main_cache_req {
+        match find_all_cached(&root, &true_cond, req) {
+            Ok(pair) => { active_cached = true; pair }
+            Err(err) => { cache_fallback_reason = Some(err); find_all(&root, &true_cond)? }
+        }
+    } else { find_all(&root, &true_cond)? };
+    if scoped_root_label.is_none() && count <= 20 && Instant::now() + Duration::from_millis(80) < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        let retry_res = if active_cached {
+            main_cache_req.as_ref().map_or_else(|| find_all(&root, &true_cond), |req| find_all_cached(&root, &true_cond, req))
+        } else { find_all(&root, &true_cond) };
+        if let Ok((retry_arr, retry_count)) = retry_res {
+            if retry_count > count { arr = retry_arr; count = retry_count; }
         }
     }
     let find_all_ms = t_find.elapsed().as_millis() as u64;
@@ -748,100 +874,79 @@ pub fn inspect_window_uia(
     let mut state_probes: usize = 0;
     let mut timed_out = false;
 
+    use smh_windows_uia_patterns as uia_pat;
+    let vtbl_ct = if active_cached { uia_pat::VTBL_ELEM_CACHED_CONTROL_TYPE } else { uia_pat::VTBL_ELEM_CURRENT_CONTROL_TYPE };
+    let vtbl_off = if active_cached { uia_pat::VTBL_ELEM_CACHED_IS_OFFSCREEN } else { uia_pat::VTBL_ELEM_CURRENT_IS_OFFSCREEN };
+    let vtbl_rect = if active_cached { uia_pat::VTBL_ELEM_CACHED_BOUNDING_RECTANGLE } else { uia_pat::VTBL_ELEM_CURRENT_BOUNDING_RECTANGLE };
+    let vtbl_pw = if active_cached { uia_pat::VTBL_ELEM_CACHED_IS_PASSWORD } else { uia_pat::VTBL_ELEM_CURRENT_IS_PASSWORD };
+    let vtbl_name = if active_cached { uia_pat::VTBL_ELEM_CACHED_NAME } else { uia_pat::VTBL_ELEM_CURRENT_NAME };
+    let vtbl_enabled = if active_cached { uia_pat::VTBL_ELEM_CACHED_IS_ENABLED } else { uia_pat::VTBL_ELEM_CURRENT_IS_ENABLED };
+    let vtbl_focus = if active_cached { uia_pat::VTBL_ELEM_CACHED_HAS_KEYBOARD_FOCUS } else { uia_pat::VTBL_ELEM_CURRENT_HAS_KEYBOARD_FOCUS };
+    let vtbl_aid = if active_cached { uia_pat::VTBL_ELEM_CACHED_AUTOMATION_ID } else { uia_pat::VTBL_ELEM_CURRENT_AUTOMATION_ID };
+
     for i in 0..count {
-        if i % 16 == 0 && Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
+        if i % 16 == 0 && Instant::now() >= deadline { timed_out = true; break; }
         let mut elem_raw: *mut c_void = ptr::null_mut();
         let hr_get = unsafe {
             let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
-                std::mem::transmute(arr.vtbl_fn(4));
+                std::mem::transmute(arr.vtbl_fn(uia_pat::VTBL_ELEM_ARRAY_GET_ELEMENT));
             f(arr.as_ptr(), i, &mut elem_raw)
         };
         if hr_get < 0 { continue; }
         let Some(elem) = ComPtr::new(elem_raw) else { continue; };
 
-        // When role or interactive_only filter is active, check ControlType first
-        // (1 COM call instead of 8+) to skip non-matching descendants cheaply.
-        if opts.interactive_only || !opts.roles.is_empty() {
-            let mut fast_ct: i32 = 0;
-            unsafe {
-                let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(21));
-                let _ = f(elem.as_ptr(), &mut fast_ct);
-            }
-            if !opts.role_matches(control_type_name(fast_ct)) {
-                continue;
-            }
+        let mut ctrl_type: i32 = 0;
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_ct));
+            let _ = f(elem.as_ptr(), &mut ctrl_type);
         }
+        let role_str = control_type_name(ctrl_type);
+        if (opts.interactive_only || !opts.roles.is_empty()) && !opts.role_matches(role_str) { continue; }
 
         let mut is_offscreen: BOOL = 1;
         let hr_off: HRESULT = unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(38));
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_off));
             f(elem.as_ptr(), &mut is_offscreen)
         };
         let offscreen_hidden = is_offscreen_probe_hidden(hr_off, is_offscreen);
 
         let mut rect = RECT::default();
         let hr_rect = unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(43));
+            let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_rect));
             f(elem.as_ptr(), &mut rect)
         };
         let (width, height) = if hr_rect >= 0 {
             (rect.right.saturating_sub(rect.left).max(0) as u32, rect.bottom.saturating_sub(rect.top).max(0) as u32)
-        } else {
-            (0, 0)
-        };
-
-        if !opts.include_offscreen && (offscreen_hidden || width == 0 || height == 0) {
-            continue;
-        }
+        } else { (0, 0) };
+        if !opts.include_offscreen && (offscreen_hidden || width == 0 || height == 0) { continue; }
 
         let mut is_password: BOOL = 0;
         let hr_pw: HRESULT = unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(35));
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_pw));
             f(elem.as_ptr(), &mut is_password)
         };
-
-        let mut ctrl_type: i32 = 0;
-        unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(21));
-            let _ = f(elem.as_ptr(), &mut ctrl_type);
-        }
-        let role = control_type_name(ctrl_type).to_string();
-
+        let role = role_str.to_string();
         if is_password_probe_redacted(hr_pw, is_password) {
             raw_nodes.push(RawUiNode {
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
-                automation_id: None,
-                runtime_id: None,
-                toggle_state: None, is_selected: None,
+                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None,
             });
             continue;
         }
 
         let mut name_bstr: BSTR = ptr::null_mut();
         let name = unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(23));
+            let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_name));
             if f(elem.as_ptr(), &mut name_bstr) >= 0 { bstr_to_string_and_free(name_bstr) } else { String::new() }
         };
-
         if is_password_like_control(&role, &name, false) {
             raw_nodes.push(RawUiNode {
                 role, name: String::new(), value: None,
                 bounds_px: RectPx { x: rect.left, y: rect.top, width, height },
                 enabled: false, focused: false, is_offscreen: offscreen_hidden, is_password: true,
-                automation_id: None,
-                runtime_id: None,
-                toggle_state: None, is_selected: None,
+                automation_id: None, runtime_id: None, toggle_state: None, is_selected: None,
             });
             continue;
         }
@@ -850,7 +955,7 @@ pub fn inspect_window_uia(
             let mut pat_raw: *mut c_void = ptr::null_mut();
             let hr_pat = unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT =
-                    std::mem::transmute(elem.vtbl_fn(14));
+                    std::mem::transmute(elem.vtbl_fn(uia_pat::VTBL_ELEM_GET_CURRENT_PATTERN_AS));
                 f(elem.as_ptr(), UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, &mut pat_raw)
             };
             if hr_pat >= 0 {
@@ -858,7 +963,7 @@ pub fn inspect_window_uia(
                     let mut val_bstr: BSTR = ptr::null_mut();
                     let hr_val = unsafe {
                         let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
-                            std::mem::transmute(pat.vtbl_fn(4));
+                            std::mem::transmute(pat.vtbl_fn(uia_pat::VTBL_VALUE_PATTERN_CURRENT_VALUE));
                         f(pat.as_ptr(), &mut val_bstr)
                     };
                     if hr_val >= 0 {
@@ -871,57 +976,47 @@ pub fn inspect_window_uia(
 
         let mut is_enabled: BOOL = 1;
         unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(28));
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_enabled));
             let _ = f(elem.as_ptr(), &mut is_enabled);
         }
-
         let mut has_focus: BOOL = 0;
         unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-                std::mem::transmute(elem.vtbl_fn(26));
+            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_focus));
             let _ = f(elem.as_ptr(), &mut has_focus);
         }
 
         let (toggle_state, is_selected) = if opts.include_control_states
             && state_probes < MAX_OPTIONAL_STATE_PROBES
-            && smh_windows_uia_patterns::is_stateful_control_role(&role)
+            && uia_pat::is_stateful_control_role(&role)
         {
             state_probes += 1;
             let ts = unsafe {
-                let (_hr, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
-                    elem.as_ptr(),
-                    smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID,
-                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN,
-                );
-                if let Some(pat) = pat_opt {
-                    let res = smh_windows_uia_patterns::read_toggle_state(pat)
-                        .ok()
-                        .map(|s| s.as_str().to_string());
-                    smh_windows_uia_patterns::release_com_ptr(pat);
-                    res
+                let (_hr, pat_opt) = if active_cached {
+                    uia_pat::query_cached_pattern_on_element(elem.as_ptr(), uia_pat::UIA_TOGGLE_PATTERN_ID, &uia_pat::IID_IUI_AUTOMATION_TOGGLE_PATTERN)
                 } else {
-                    None
-                }
+                    uia_pat::query_pattern_on_element(elem.as_ptr(), uia_pat::UIA_TOGGLE_PATTERN_ID, &uia_pat::IID_IUI_AUTOMATION_TOGGLE_PATTERN)
+                };
+                if let Some(pat) = pat_opt {
+                    let res = if active_cached { uia_pat::read_cached_toggle_state(pat) } else { uia_pat::read_toggle_state(pat) }
+                        .ok().map(|s| s.as_str().to_string());
+                    uia_pat::release_com_ptr(pat);
+                    res
+                } else { None }
             };
             let sel = unsafe {
-                let (_hr, pat_opt) = smh_windows_uia_patterns::query_pattern_on_element(
-                    elem.as_ptr(),
-                    smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID,
-                    &smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN,
-                );
-                if let Some(pat) = pat_opt {
-                    let res = smh_windows_uia_patterns::read_is_selected(pat).ok();
-                    smh_windows_uia_patterns::release_com_ptr(pat);
-                    res
+                let (_hr, pat_opt) = if active_cached {
+                    uia_pat::query_cached_pattern_on_element(elem.as_ptr(), uia_pat::UIA_SELECTION_ITEM_PATTERN_ID, &uia_pat::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN)
                 } else {
-                    None
-                }
+                    uia_pat::query_pattern_on_element(elem.as_ptr(), uia_pat::UIA_SELECTION_ITEM_PATTERN_ID, &uia_pat::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN)
+                };
+                if let Some(pat) = pat_opt {
+                    let res = if active_cached { uia_pat::read_cached_is_selected(pat) } else { uia_pat::read_is_selected(pat) }.ok();
+                    uia_pat::release_com_ptr(pat);
+                    res
+                } else { None }
             };
             (ts, sel)
-        } else {
-            (None, None)
-        };
+        } else { (None, None) };
 
         raw_nodes.push(RawUiNode {
             role, name, value,
@@ -931,20 +1026,22 @@ pub fn inspect_window_uia(
             automation_id: if opts.automation_id.is_some() || opts.include_refs {
                 let mut aid_bstr: BSTR = ptr::null_mut();
                 unsafe {
-                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT =
-                        std::mem::transmute(elem.vtbl_fn(29));
+                    let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT = std::mem::transmute(elem.vtbl_fn(vtbl_aid));
                     let _ = f(elem.as_ptr(), &mut aid_bstr);
                 }
                 let s = bstr_to_string_and_free(aid_bstr);
                 if s.is_empty() { None } else { Some(s) }
-            } else {
-                None
-            },
+            } else { None },
             runtime_id: if opts.include_refs {
-                unsafe { smh_windows_uia_patterns::snapshots::read_uia_runtime_id(elem.as_ptr()) }
-            } else {
-                None
-            },
+                unsafe {
+                    if active_cached {
+                        uia_pat::snapshots::read_uia_cached_runtime_id(elem.as_ptr())
+                            .or_else(|| uia_pat::snapshots::read_uia_runtime_id(elem.as_ptr()))
+                    } else {
+                        uia_pat::snapshots::read_uia_runtime_id(elem.as_ptr())
+                    }
+                }
+            } else { None },
             toggle_state, is_selected,
         });
     }
@@ -953,12 +1050,12 @@ pub fn inspect_window_uia(
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let (nodes, mut stats) = filter_and_bound_nodes(raw_nodes, opts, count as usize, timed_out, elapsed_ms);
     stats.scoped_root = scoped_root_label;
-    stats.phase_timings_ms = Some(UiaPhaseTimings {
-        uia_init_ms,
-        find_all_ms,
-        traversal_ms,
-        total_ms: elapsed_ms,
-    });
+    stats.phase_timings_ms = Some(UiaPhaseTimings { uia_init_ms, cache_setup_ms, find_all_ms, traversal_ms, total_ms: elapsed_ms });
+    if opts.use_cache {
+        stats.cache_mode = Some(if active_cached { "request_local".to_string() } else { "fallback_uncached".to_string() });
+        stats.cache_fallback_reason = cache_fallback_reason;
+        stats.cache_properties_count = cache_properties_count;
+    }
     Ok(WindowTextInspection { window, stats, nodes })
 }
 

@@ -307,3 +307,54 @@ Both `windows_gui_read` and `windows_gui_input` share the internal zero-dependen
 
 ### Queued Follow-Ups (Not Dropped)
 - `find_element` / `capture_element` (new plugin ops requiring manifest + client reload), UIA caching, OCR, WGC/DXGI.
+
+## STEP-50A: Request-Local UIA Cache Read Optimization & SDK Vtable Audit
+
+### Research, Licenses, and Own-vs-Reuse Judgment
+- **Microsoft UIA Caching & SDK references**:
+  - `IUIAutomationCacheRequest`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationcacherequest`
+  - `IUIAutomation::CreateCacheRequest`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-createcacherequest`
+  - `IUIAutomationElement::FindAllBuildCache`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-findallbuildcache`
+  - `IUIAutomationElement::BuildUpdatedCache`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-buildupdatedcache`
+  - `IUIAutomationElement` cached getters & `AutomationElementMode`: `https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationelement`
+  - Local authoritative Windows SDK header verified: `C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um\UIAutomationClient.h`.
+- **Ecosystem comparison & licenses**:
+  - `microsoft/windows-rs` (`windows` crate, **MIT OR Apache-2.0**, `https://github.com/microsoft/windows-rs`): auto-generated typed COM/WinRT bindings including `IUIAutomationCacheRequest` and `FindAllBuildCache`, but adds heavy offline lockfile/crate surface.
+  - `leexgone/uiautomation-rs` (**Apache-2.0**, `https://github.com/leexgone/uiautomation-rs`): higher-level Rust wrapper over `windows-rs` UIA; still pulls `windows` crate and wraps tree walkers/matchers rather than SMH's strict fail-closed password/offscreen HRESULT checks.
+  - `pywinauto/pywinauto` (**BSD-3-Clause**, `https://github.com/pywinauto/pywinauto`): Python `comtypes` UIA backend with element attribute caching; not usable in native Rust plugins.
+  - `microsoft/winappCli` (**MIT**, `https://github.com/microsoft/winappCli`): C#/.NET CLI with scoped `winapp ui inspect` commands; external CLI/runtime, not embeddable in SMH's passive offline Rust plugins.
+- **Own vs. reuse**: Keep zero new crates (`--locked --offline`) and implement a small, SDK-verified request-local `IUIAutomationCacheRequest` + `FindAllBuildCache` path directly in `crates/windows-uia-patterns` + `plugins/windows-gui-read`.
+
+### Windows SDK 10.0.26100.0 COM Vtable Audit
+- Audited all hand-written COM vtable indices across `plugins/windows-gui-read/src/uia.rs`, `crates/windows-uia-patterns/src/lib.rs`, and `plugins/windows-gui-input/src/uia.rs` against `UIAutomationClient.h` (`10.0.26100.0`):
+  - `plugins/windows-gui-read/src/uia.rs` & `crates/windows-uia-patterns/src/lib.rs`: **100% match**; shared typed constants (`VTBL_UIA_*`, `VTBL_CACHE_REQ_*`, `VTBL_ELEM_CURRENT_*`, `VTBL_ELEM_CACHED_*`, `VTBL_TEXT_PATTERN_DOCUMENT_RANGE=7`, `VTBL_TEXT_RANGE_GET_TEXT=12`, `UIA_*_PROPERTY_ID`) exported from `crates/windows-uia-patterns/src/lib.rs` and asserted in unit tests (including `size_of::<VariantRaw>() == 24` on 64-bit Windows).
+  - **Latent finding in `plugins/windows-gui-input/src/uia.rs` (untouched per STEP-50A no-mutation-changes constraint)**: read-only helper `observe_value_fresh_native` lines 1293 & 1301 call `tp.vtbl_fn(8)` (`get_SupportedTextSelection`) instead of `7` (`get_DocumentRange`) and `range.vtbl_fn(6)` (`ExpandToEnclosingUnit`) instead of `12` (`GetText`) in its `TextPattern` fallback branch. Queued for a targeted follow-up fix using the shared constants now exported in `crates/windows-uia-patterns/src/lib.rs`.
+
+### Opt-In Request-Local Cache Implementation (`windows_gui_read` -> `inspect_window_text` only)
+- **Parameter**: Optional `use_cache: bool` (default `false` — preserves exact default JSON and zero overhead when omitted; rejects non-boolean values).
+- **Minimal explicit property set**: Prefetches only `ControlType`, `IsOffscreen`, `BoundingRectangle`, `IsPassword`, `Name`, `IsEnabled`, `HasKeyboardFocus` (7 base properties), plus `AutomationId` when `automation_id` or `include_refs`, `RuntimeId` (`GetCachedPropertyValueEx` `VT_ARRAY|VT_I4`) when `include_refs`, and `TogglePattern`/`SelectionItemPattern` + cached state properties when `include_control_states`.
+- **Password safety**: `UIA_ValueValuePropertyId` (30045) and `UIA_ValuePatternId` (10002) are **never** added to `IUIAutomationCacheRequest`. Using `AutomationElementMode_Full` (1), `ValuePattern` is read fresh and targeted **only** after both `is_password_probe_redacted(hr_pw, is_password)` and `is_password_like_control` pass.
+- **Lifecycle & fallback**: Strictly request-local (all COM pointers released before returning; no persistent cache; no changes to mutations or `verify_control_value`). On `CreateCacheRequest`/`FindAllBuildCache` provider error, explicitly falls back to uncached `FindAll` with `stats.cache_mode = "fallback_uncached"` and `stats.cache_fallback_reason`.
+
+### Paired Live Benchmark (`N=7` interleaved, `staging-opt`, `windows-stage`, 42/42 exact equivalence, 0 errors)
+| Case (window, descendants -> returned) | Uncached `plugin_total_ms` med / p95 | Cached `plugin_total_ms` med / p95 | Uncached `traversal_ms` med | Cached `traversal_ms` med | Speedup (plugin med) | Spawn overhead med (`wall - plugin`) | `uia_init_ms` med |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ChatGPT unscoped (594 -> 80) | 340 / 344 ms | 185 / 191 ms | 290 ms | 3 ms | **1.84x** | 12.3–12.5 ms | 15–16 ms |
+| ChatGPT interactive (594 -> 80) | 235 / 238 ms | 181 / 183 ms | 185 ms | 2 ms | **1.30x** | 11.9–12.1 ms | 15 ms |
+| ChatGPT scoped Edit/Button (594 -> 75) | 232 / 243 ms | 180 / 184 ms | 182 ms | 2 ms | **1.29x** | 12.1–12.2 ms | 15–16 ms |
+| ChatGPT refs+delta `unchanged` (594 -> 75) | 247 / 275 ms | 190 / 192 ms | 193 ms | 2 ms | **1.30x** | 12.3–12.6 ms | 16 ms |
+| PowerShell unscoped (22 -> 14) | 48 / 70 ms | 38 / 42 ms | 14 ms | 0 ms | **1.26x** | 12.6–12.8 ms | 16 ms |
+| PowerShell refs+delta `unchanged` (22 -> 14) | 53 / 54 ms | 44 / 51 ms | 15 ms | 0 ms | **1.20x** | 12.7–12.9 ms | 16 ms |
+
+- **Honest timing separation**: Measurements above are native plugin/OS timings only; external LLM/provider round-trip latency is separate and unchanged.
+
+### Persistent Worker Decision (Data-Driven — Do Not Implement Yet)
+- **Decision: DEFER persistent worker.** Measured per-RPC subprocess spawn overhead is **12–13 ms** median and COM/UIA init is **15–16 ms** median (**~28 ms combined**).
+- On rich Chromium/Electron trees (ChatGPT), ~28 ms is only ~14% of the 190–203 ms cached wall time; the dominant remaining cost is cross-process provider `FindAllBuildCache` (~158–163 ms across 594 descendants). On small native windows (PowerShell), total cached wall time is already ~51–56 ms.
+- Adding a long-lived worker would introduce STA/COM lifecycle, hang/crash supervision, and consent-isolation complexity for <=28 ms gain. Keep passive per-RPC execution; if further scoped UIA speedup is needed later, evaluate server-side UIA `ControlType` `PropertyCondition`/`OrCondition` filtering in `FindAllBuildCache` first.
+
+### Validation & Queued Items
+- `cargo test --workspace --locked --offline`: **137/137 passed** (0 failed).
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: **0 warnings**.
+- Rebuilt `debug` + `staging-opt` for `smh-plugin-windows-gui-read` (per-RPC, no live restart required).
+- **Queued (not dropped)**: fix latent `observe_value_fresh_native` `TextPattern` vtable slots (8->7, 6->12) in `windows-gui-input`, additional controls, `find_element`/`capture_element`, OCR, WGC/DXGI.

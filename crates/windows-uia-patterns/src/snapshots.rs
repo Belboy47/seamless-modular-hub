@@ -694,6 +694,102 @@ pub unsafe fn read_uia_runtime_id(elem_ptr: *mut std::ffi::c_void) -> Option<Vec
     Some(out)
 }
 
+/// Minimal Win32 `VARIANT` layout (24 bytes on 64-bit Windows, 16 bytes on 32-bit Windows)
+/// for reading cached `SAFEARRAY` of `i32` (`VT_ARRAY | VT_I4` = `0x2003`).
+#[cfg(windows)]
+#[repr(C)]
+pub struct VariantRaw {
+    pub vt: u16,
+    pub w_reserved1: u16,
+    pub w_reserved2: u16,
+    pub w_reserved3: u16,
+    pub data0: *mut std::ffi::c_void,
+    pub data1: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+const VT_ARRAY_I4: u16 = 0x2000 | 3;
+
+/// Reads a cached UIA runtime ID via `IUIAutomationElement::GetCachedPropertyValueEx` (vtable slot 13)
+/// for `UIA_RuntimeIdPropertyId` (30000). Returns `None` if unavailable or not `VT_ARRAY | VT_I4`.
+///
+/// # Safety
+/// `elem_ptr` must be a valid non-null `IUIAutomationElement*` COM pointer with a populated cache.
+#[cfg(windows)]
+pub unsafe fn read_uia_cached_runtime_id(elem_ptr: *mut std::ffi::c_void) -> Option<Vec<i32>> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct ComObj {
+        vtbl: *const *const c_void,
+    }
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn VariantInit(pvarg: *mut VariantRaw);
+        fn VariantClear(pvarg: *mut VariantRaw) -> i32;
+        fn SafeArrayGetLBound(psa: *mut c_void, n_dim: u32, lbound: *mut i32) -> i32;
+        fn SafeArrayGetUBound(psa: *mut c_void, n_dim: u32, ubound: *mut i32) -> i32;
+        fn SafeArrayAccessData(psa: *mut c_void, ppv_data: *mut *mut c_void) -> i32;
+        fn SafeArrayUnaccessData(psa: *mut c_void) -> i32;
+    }
+
+    if elem_ptr.is_null() {
+        return None;
+    }
+
+    let mut var = VariantRaw {
+        vt: 0,
+        w_reserved1: 0,
+        w_reserved2: 0,
+        w_reserved3: 0,
+        data0: ptr::null_mut(),
+        data1: ptr::null_mut(),
+    };
+    VariantInit(&mut var);
+
+    struct VarGuard(*mut VariantRaw);
+    impl Drop for VarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VariantClear(self.0);
+            }
+        }
+    }
+    let _guard = VarGuard(&mut var as *mut VariantRaw);
+
+    let vtbl = (*(elem_ptr as *const ComObj)).vtbl;
+    let get_cached_prop_ex: unsafe extern "system" fn(
+        *mut c_void,
+        i32,
+        i32,
+        *mut VariantRaw,
+    ) -> i32 = std::mem::transmute(*vtbl.add(crate::VTBL_ELEM_GET_CACHED_PROPERTY_VALUE_EX));
+    let hr = get_cached_prop_ex(elem_ptr, crate::UIA_RUNTIME_ID_PROPERTY_ID, 1, &mut var);
+    if hr < 0 || var.vt != VT_ARRAY_I4 || var.data0.is_null() {
+        return None;
+    }
+
+    let psa = var.data0;
+    let mut lb: i32 = 0;
+    let mut ub: i32 = -1;
+    if SafeArrayGetLBound(psa, 1, &mut lb) < 0 || SafeArrayGetUBound(psa, 1, &mut ub) < 0 {
+        return None;
+    }
+    let count = (ub as i64) - (lb as i64) + 1;
+    if count <= 0 || count > 32 {
+        return None;
+    }
+    let mut data_ptr: *mut c_void = ptr::null_mut();
+    if SafeArrayAccessData(psa, &mut data_ptr) < 0 || data_ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(data_ptr as *const i32, count as usize);
+    let out = slice.to_vec();
+    let _ = SafeArrayUnaccessData(psa);
+    Some(out)
+}
 /// Best-effort Win32 window class name lookup for snapshot binding verification.
 #[cfg(windows)]
 pub fn query_window_class_name(hwnd: u64) -> Option<String> {

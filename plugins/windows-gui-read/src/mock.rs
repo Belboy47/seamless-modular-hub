@@ -513,6 +513,14 @@ impl GuiBackend for MockGuiBackend {
         let (nodes, mut stats) =
             filter_and_bound_nodes(scoped_nodes, opts, total_descendants, false, 1);
         stats.scoped_root = scoped_root_label;
+        if opts.use_cache {
+            let mut prop_count = 7usize;
+            if opts.automation_id.is_some() || opts.include_refs { prop_count += 1; }
+            if opts.include_refs { prop_count += 1; }
+            if opts.include_control_states { prop_count += 2; }
+            stats.cache_mode = Some("request_local".to_string());
+            stats.cache_properties_count = Some(prop_count);
+        }
         Ok(WindowTextInspection {
             window: w,
             stats,

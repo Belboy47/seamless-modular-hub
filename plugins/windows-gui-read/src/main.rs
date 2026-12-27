@@ -671,6 +671,10 @@ fn handle_inspect_window_text(
         }
     };
 
+    let use_cache = match args.get("use_cache") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| "use_cache must be a boolean".to_string())?,
+    };
     let opts = uia::InspectWindowOptions {
         expected_pid,
         max_nodes,
@@ -685,6 +689,7 @@ fn handle_inspect_window_text(
         name_contains,
         automation_id,
         root_selector,
+        use_cache,
     };
 
     let result = backend.inspect_window_text(hwnd, &opts)?;
@@ -2621,6 +2626,54 @@ mod tests {
         .expect("reflow verify_control_value");
         assert_eq!(v_ok["exact_match"], true);
         assert_eq!(v_ok["resolved_ref"]["re_resolved_fresh"], true);
+
+        std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn request_local_cache_opt_in_parity_redaction_and_delta_compatibility() {
+        let _env_guard = SNAPSHOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = mock::MockGuiBackend;
+        let tmp_dir = std::env::temp_dir().join(format!("smh_read_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::set_var("SMH_UIA_SNAPSHOT_DIR", &tmp_dir);
+
+        let uncached = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "json", "include_refs": true, "include_control_states": true}),
+            None,
+        ).expect("uncached");
+        assert!(uncached["stats"].get("cache_mode").is_none());
+        let sid1 = uncached["snapshot_id"].as_str().unwrap().to_string();
+
+        let cached_full = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "json", "include_refs": true, "include_control_states": true, "use_cache": true}),
+            None,
+        ).expect("cached_full");
+        assert_eq!(cached_full["stats"]["cache_mode"], "request_local");
+        assert_eq!(cached_full["stats"]["cache_properties_count"], 11);
+        assert_eq!(cached_full["stats"]["redacted_password_nodes"], uncached["stats"]["redacted_password_nodes"]);
+        assert_eq!(cached_full["nodes"], uncached["nodes"]);
+
+        let cached_delta = handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "expected_pid": 4242, "format": "json", "include_control_states": true, "previous_snapshot_id": sid1, "use_cache": true}),
+            None,
+        ).expect("cached_delta");
+        assert_eq!(cached_delta["snapshot_mode"], "unchanged");
+        assert_eq!(cached_delta["stats"]["cache_mode"], "request_local");
+
+        assert!(handle_op(
+            &backend,
+            "inspect_window_text",
+            &json!({"hwnd": 1001, "use_cache": "yes"}),
+            None,
+        ).is_err());
 
         std::env::remove_var("SMH_UIA_SNAPSHOT_DIR");
         let _ = std::fs::remove_dir_all(&tmp_dir);
