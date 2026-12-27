@@ -1197,7 +1197,7 @@ mod win_impl {
             };
             let session_idle_ms = if GetLastInputInfo(&mut lii) != 0 {
                 let now_tick = GetTickCount();
-                Some(compute_wrapping_tick_idle_ms(now_tick, lii.dw_time))
+                compute_wrapping_tick_idle_ms(now_tick, lii.dw_time)
             } else {
                 None
             };

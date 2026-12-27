@@ -1141,13 +1141,23 @@ fn parse_uia_selector(args: &Value) -> Result<crate::uia::UiaControlSelector, St
     Ok(selector)
 }
 
-fn parse_non_interference_preflight(args: &Value) -> Result<NonInterferencePreflight, String> {
-    let require_target_foreground = match args.get("require_target_foreground") {
+fn parse_preflight_fields_from_map(
+    source: &serde_json::Map<String, Value>,
+    reject_unknown_keys: bool,
+) -> Result<NonInterferencePreflight, String> {
+    if reject_unknown_keys {
+        for key in source.keys() {
+            if key != "require_target_foreground" && key != "min_session_idle_ms" {
+                return Err(format!("unknown field '{key}' inside 'preflight'"));
+            }
+        }
+    }
+    let require_target_foreground = match source.get("require_target_foreground") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("'require_target_foreground' must be a boolean".to_string()),
     };
-    let min_session_idle_ms = match args.get("min_session_idle_ms") {
+    let min_session_idle_ms = match source.get("min_session_idle_ms") {
         None | Some(Value::Null) => None,
         Some(v) => {
             let ms = v.as_u64().ok_or_else(|| {
@@ -1165,6 +1175,29 @@ fn parse_non_interference_preflight(args: &Value) -> Result<NonInterferencePrefl
         require_target_foreground,
         min_session_idle_ms,
     })
+}
+
+fn parse_non_interference_preflight(args: &Value) -> Result<NonInterferencePreflight, String> {
+    let top_map = args
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    let has_top_fg = matches!(top_map.get("require_target_foreground"), Some(v) if !v.is_null());
+    let has_top_idle = matches!(top_map.get("min_session_idle_ms"), Some(v) if !v.is_null());
+    let has_top_any = has_top_fg || has_top_idle;
+
+    match top_map.get("preflight") {
+        None | Some(Value::Null) => parse_preflight_fields_from_map(top_map, false),
+        Some(Value::Object(nested)) => {
+            if has_top_any {
+                return Err(
+                    "specify non-interference preflight fields either top-level or inside 'preflight', not both"
+                        .to_string(),
+                );
+            }
+            parse_preflight_fields_from_map(nested, true)
+        }
+        Some(_) => Err("'preflight' must be a JSON object".to_string()),
+    }
 }
 
 fn handle_uia_set_value(
@@ -3380,12 +3413,26 @@ mod tests {
 
     #[test]
     fn uia_non_interference_preflight_and_wrapping_tick_idle() {
-        use crate::backend::{compute_wrapping_tick_idle_ms, SessionActivityStatus};
+        use crate::backend::{
+            compute_wrapping_tick_idle_ms, SessionActivityStatus, MAX_UNAMBIGUOUS_TICK_IDLE_MS,
+        };
 
-        // 32-bit GetTickCount wraparound handling (~49.7 day wrap).
-        assert_eq!(compute_wrapping_tick_idle_ms(5_000, 3_500), 1_500);
-        assert_eq!(compute_wrapping_tick_idle_ms(100, u32::MAX - 400), 501);
-        assert_eq!(compute_wrapping_tick_idle_ms(0, u32::MAX), 1);
+        // 32-bit GetTickCount wraparound handling (~49.7 day wrap) with conservative future/ambiguous tick guard.
+        assert_eq!(compute_wrapping_tick_idle_ms(5_000, 3_500), Some(1_500));
+        assert_eq!(compute_wrapping_tick_idle_ms(100, u32::MAX - 400), Some(501));
+        assert_eq!(compute_wrapping_tick_idle_ms(0, u32::MAX), Some(1));
+        assert_eq!(
+            compute_wrapping_tick_idle_ms(MAX_UNAMBIGUOUS_TICK_IDLE_MS, 0),
+            Some(MAX_UNAMBIGUOUS_TICK_IDLE_MS as u64)
+        );
+        // Future/non-monotonic or ambiguous (>= 0x8000_0000 ms) tick must return None (unknown), never ~49.7d idle.
+        assert_eq!(compute_wrapping_tick_idle_ms(1_000, 1_001), None);
+        assert_eq!(compute_wrapping_tick_idle_ms(1_000, 1_500), None);
+        assert_eq!(compute_wrapping_tick_idle_ms(u32::MAX, 0), None);
+        assert_eq!(
+            compute_wrapping_tick_idle_ms(MAX_UNAMBIGUOUS_TICK_IDLE_MS.wrapping_add(1), 0),
+            None
+        );
 
         let mut backend = MockInputBackend::new(false, None);
         let desk_sess = || desktop_consented_session();
@@ -3529,29 +3576,102 @@ mod tests {
         assert_eq!(ok_preflight["mutated"], true);
         assert_eq!(ok_preflight["invoked"], true);
 
-        // Invalid preflight bounds rejected cleanly.
-        assert!(handle_op(
+        // Nested preflight: { ... } enforces the exact same guards (never silently ignored).
+        let _ = handle_op(
+            &mut backend,
+            &desk_sess,
+            "focus_window",
+            &json!({ "hwnd": 1001, "expected_pid": 4242 }),
+        )
+        .unwrap();
+        let events_before_nested = backend.events.len();
+        let nested_denied_fg = handle_op(
             &mut backend,
             &desk_sess,
             "uia_set_value",
             &json!({
                 "target": { "hwnd": 1002, "expected_pid": 4343 },
                 "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
-                "value": "x",
-                "min_session_idle_ms": 0
+                "value": "blocked nested",
+                "preflight": { "require_target_foreground": true }
             }),
         )
-        .is_err());
-        assert!(handle_op(
+        .unwrap();
+        assert_eq!(nested_denied_fg["denied"], true);
+        assert_eq!(nested_denied_fg["mutated"], false);
+        assert_eq!(nested_denied_fg["denial"]["reason"], "target_not_foreground");
+        assert_eq!(nested_denied_fg["denial"]["stage"], "preflight");
+        assert_eq!(backend.events.len(), events_before_nested);
+
+        backend.session_idle_ms = Some(250);
+        let nested_denied_idle = handle_op(
             &mut backend,
             &desk_sess,
             "uia_invoke",
             &json!({
                 "target": { "hwnd": 1002, "expected_pid": 4343 },
                 "selector": { "role": "Button", "name": "Submit", "automation_id": "submit_btn" },
-                "min_session_idle_ms": 600_001
+                "preflight": { "min_session_idle_ms": 2000 }
             }),
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(nested_denied_idle["denied"], true);
+        assert_eq!(nested_denied_idle["invoked"], false);
+        assert_eq!(nested_denied_idle["denial"]["reason"], "session_idle_below_minimum");
+        assert_eq!(backend.events.len(), events_before_nested);
+        backend.session_idle_ms = Some(5_000);
+
+        // Reject mixed top-level + nested preflight, unknown keys inside preflight, non-object preflight, and invalid bounds/types.
+        for bad_args in [
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "require_target_foreground": false,
+                "preflight": { "require_target_foreground": true }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "min_session_idle_ms": 1000,
+                "preflight": { "require_target_foreground": true }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "preflight": { "require_foreground": true }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "preflight": true
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "preflight": { "require_target_foreground": "yes" }
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "min_session_idle_ms": 0
+            }),
+            json!({
+                "target": { "hwnd": 1002, "expected_pid": 4343 },
+                "selector": { "role": "Edit", "name": "Draft Input", "automation_id": "draft_box" },
+                "value": "x",
+                "preflight": { "min_session_idle_ms": 600_001 }
+            }),
+        ] {
+            assert!(
+                handle_op(&mut backend, &desk_sess, "uia_set_value", &bad_args).is_err(),
+                "expected error for bad_args={bad_args}"
+            );
+        }
     }
 }

@@ -75,10 +75,23 @@ impl HoldTracker {
 /// Maximum caller-requested `min_session_idle_ms` for non-interference preflight (10 minutes).
 pub const MAX_PREFLIGHT_IDLE_MS: u64 = 600_000;
 
+/// Half of the 32-bit `GetTickCount()` range (`0x7FFF_FFFF` ms, ~24.855 days).
+/// Any wrapping difference above this threshold is ambiguous between a >24.855-day idle
+/// and a non-monotonic/future `LASTINPUTINFO::dwTime` (e.g., raw-input/desktop thread gap
+/// or `SendInput` custom tick), so we conservatively return `None` (unknown).
+pub const MAX_UNAMBIGUOUS_TICK_IDLE_MS: u32 = i32::MAX as u32;
+
 /// Computes elapsed idle milliseconds from 32-bit wrapping `GetTickCount()` and `LASTINPUTINFO::dwTime`.
-/// Uses wrapping subtraction so 49.7-day rollover (`u32::MAX -> 0`) does not underflow.
-pub fn compute_wrapping_tick_idle_ms(now_tick: u32, last_input_tick: u32) -> u64 {
-    now_tick.wrapping_sub(last_input_tick) as u64
+/// Uses wrapping subtraction across the 49.7-day rollover (`u32::MAX -> 0`), but conservatively
+/// returns `None` whenever the wrapping delta exceeds `MAX_UNAMBIGUOUS_TICK_IDLE_MS` (`>= 0x8000_0000`)
+/// so a future/non-monotonic or injected tick can never be mistaken for a huge idle duration.
+pub fn compute_wrapping_tick_idle_ms(now_tick: u32, last_input_tick: u32) -> Option<u64> {
+    let delta = now_tick.wrapping_sub(last_input_tick);
+    if delta > MAX_UNAMBIGUOUS_TICK_IDLE_MS {
+        None
+    } else {
+        Some(delta as u64)
+    }
 }
 
 /// Read-only foreground and session idle status.
