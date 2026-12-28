@@ -98,11 +98,123 @@ fn parse_exclude_names(obj: &Map<String, Value>) -> Result<Vec<String>, String> 
 }
 
 fn name_is_excluded(name: &str, exclude_names: &[String]) -> bool {
-    let trimmed = name.trim();
-    exclude_names
-        .iter()
-        .any(|ex| trimmed.eq_ignore_ascii_case(ex.trim()))
+    let trimmed = name.trim().to_ascii_lowercase();
+    exclude_names.iter().any(|ex| {
+        let e = ex.trim().to_ascii_lowercase();
+        if e.is_empty() {
+            return false;
+        }
+        if trimmed == e {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix(&e) {
+            matches!(rest.chars().next(), Some(' ' | '(' | ':' | '-' | '/' | '\u{00a0}'))
+        } else {
+            false
+        }
+    })
 }
+// Opt-in short local named-mutex transaction guard (never held across LLM calls;
+// OS auto-releases handle on process exit and next waiter gets WAIT_ABANDONED).
+#[cfg(windows)]
+mod tx_mutex {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    type Handle = *mut core::ffi::c_void;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    extern "system" {
+        fn CreateMutexW(attrs: *const core::ffi::c_void, initial_owner: i32, name: *const u16) -> Handle;
+        fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
+        fn ReleaseMutex(handle: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct TxMutexGuard {
+        handle: Handle,
+        owned: bool,
+        pub abandoned_recovered: bool,
+    }
+
+    impl TxMutexGuard {
+        pub fn acquire(name: &str, timeout_ms: u32) -> Result<Self, &'static str> {
+            let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+            let h = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+            if h.is_null() {
+                return Err("tx_mutex_create_failed");
+            }
+            let wait = unsafe { WaitForSingleObject(h, timeout_ms) };
+            match wait {
+                WAIT_OBJECT_0 => Ok(Self { handle: h, owned: true, abandoned_recovered: false }),
+                WAIT_ABANDONED => Ok(Self { handle: h, owned: true, abandoned_recovered: true }),
+                WAIT_TIMEOUT => {
+                    unsafe { CloseHandle(h) };
+                    Err("tx_mutex_busy")
+                }
+                _ => {
+                    unsafe { CloseHandle(h) };
+                    Err("tx_mutex_wait_failed")
+                }
+            }
+        }
+    }
+
+    impl Drop for TxMutexGuard {
+        fn drop(&mut self) {
+            if self.owned {
+                unsafe { ReleaseMutex(self.handle) };
+            }
+            if !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod tx_mutex {
+    pub struct TxMutexGuard {
+        pub abandoned_recovered: bool,
+    }
+    impl TxMutexGuard {
+        pub fn acquire(_name: &str, _timeout_ms: u32) -> Result<Self, &'static str> {
+            Ok(Self { abandoned_recovered: false })
+        }
+    }
+}
+
+fn parse_allowed_names(obj: &Map<String, Value>) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = obj.get("allowed_names") else {
+        return Ok(None);
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "'allowed_names' must be an array of strings".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "'allowed_names' entries must be strings".to_string())?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(Some(out))
+}
+
+fn name_is_allowed(name: &str, allowed_names: Option<&[String]>) -> bool {
+    let Some(list) = allowed_names else {
+        return true;
+    };
+    let trimmed = name.trim();
+    list.iter().any(|a| trimmed.eq_ignore_ascii_case(a.trim()))
+}
+
 
 fn parse_selector(obj: &Map<String, Value>, key: &str, ctx: &str) -> Result<UiaControlSelector, String> {
     let raw = obj
@@ -183,6 +295,7 @@ fn matching_ready_node<'a>(
     nodes: &'a [UiaObservedNode],
     selector: &UiaControlSelector,
     exclude_names: &[String],
+    allowed_names: Option<&[String]>,
     require_enabled: bool,
 ) -> Result<Option<&'a UiaObservedNode>, String> {
     let mut matches: Vec<&UiaObservedNode> = Vec::new();
@@ -195,6 +308,13 @@ fn matching_ready_node<'a>(
                 continue;
             }
         }
+        let node_name = n.name.as_deref().unwrap_or("");
+        if name_is_excluded(node_name, exclude_names) {
+            continue;
+        }
+        if !name_is_allowed(node_name, allowed_names) {
+            continue;
+        }
         matches.push(n);
     }
     if matches.len() > 1 {
@@ -206,10 +326,6 @@ fn matching_ready_node<'a>(
     let Some(node) = matches.first().copied() else {
         return Ok(None);
     };
-    let node_name = node.name.as_deref().unwrap_or("");
-    if name_is_excluded(node_name, exclude_names) {
-        return Ok(None);
-    }
     if require_enabled && !node.is_enabled {
         return Ok(None);
     }
@@ -349,6 +465,63 @@ pub fn handle_guarded_batch(
             delay_ms,
         });
     }
+
+    let use_tx_mutex = args.get("use_tx_mutex").and_then(Value::as_bool).unwrap_or(false);
+    let tx_mutex_timeout_ms = args
+        .get("tx_mutex_timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(2_000)
+        .clamp(50, 5_000) as u32;
+    let fail_on_abandoned = args
+        .get("fail_on_abandoned")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let observe_on_failure = args
+        .get("observe_on_failure")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let _tx_guard = if use_tx_mutex {
+        let mname = format!("Local\\smh_gui_tx_{}_{}", target.hwnd, target.expected_pid);
+        match tx_mutex::TxMutexGuard::acquire(&mname, tx_mutex_timeout_ms) {
+            Ok(g) => {
+                if g.abandoned_recovered && fail_on_abandoned {
+                    return Ok(build_failure(
+                        backend,
+                        &target,
+                        "tx_abandoned",
+                        started,
+                        validated.len(),
+                        vec![],
+                        0,
+                        &validated[0].op,
+                        false,
+                        false,
+                        "previous transaction mutex owner exited abnormally (WAIT_ABANDONED); failing closed".to_string(),
+                        None,
+                    ));
+                }
+                Some(g)
+            }
+            Err(code) => {
+                return Ok(build_failure(
+                    backend,
+                    &target,
+                    if code == "tx_mutex_busy" { "tx_busy" } else { "session_denied" },
+                    started,
+                    validated.len(),
+                    vec![],
+                    0,
+                    &validated[0].op,
+                    false,
+                    false,
+                    format!("failed to acquire local transaction mutex ({code})"),
+                    None,
+                ));
+            }
+        }
+    } else {
+        None
+    };
 
     let batch_deadline = started + Duration::from_millis(max_total_ms);
     if let Err(err) = check_session_and_target(backend, session_loader, &target, &window_guard, false) {
@@ -534,6 +707,7 @@ pub fn handle_guarded_batch(
             "wait_control_ready" => {
                 let selector = parse_selector(&step.args, "selector", &ctx)?;
                 let exclude_names = parse_exclude_names(&step.args)?;
+                let allowed_names = parse_allowed_names(&step.args)?;
                 let require_enabled = step
                     .args
                     .get("require_enabled")
@@ -560,7 +734,7 @@ pub fn handle_guarded_batch(
                             timeout_ms: obs_timeout,
                         },
                     );
-                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, require_enabled) {
+                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, allowed_names.as_deref(), require_enabled) {
                         Ok(Some(node)) => {
                             break Ok((
                                 json!({
@@ -674,6 +848,12 @@ pub fn handle_guarded_batch(
             "uia_invoke_guarded" => {
                 let selector = parse_selector(&step.args, "selector", &ctx)?;
                 let exclude_names = parse_exclude_names(&step.args)?;
+                let allowed_names = parse_allowed_names(&step.args)?;
+                if selector.name.as_deref().unwrap_or("").trim().is_empty()
+                    && allowed_names.as_deref().is_none_or(|a| a.is_empty())
+                {
+                    return Err(format!("{ctx} requires explicit selector.name or non-empty allowed_names"));
+                }
                 let require_enabled = step
                     .args
                     .get("require_enabled")
@@ -716,7 +896,7 @@ pub fn handle_guarded_batch(
                             timeout_ms: obs_timeout,
                         },
                     );
-                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, require_enabled) {
+                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, allowed_names.as_deref(), require_enabled) {
                         Ok(Some(node)) => break Ok(node.clone()),
                         Ok(None) => {}
                         Err(e) => {
@@ -768,6 +948,25 @@ pub fn handle_guarded_batch(
                     if !(obs.status == "ok"
                         && value_matches(obs.exact_match, obs.normalized_lf_match, normalize_lf))
                     {
+                        let fail_obs = if observe_on_failure {
+                            let wobs = backend.observe_uia_window_summary_fresh(
+                                &target,
+                                &UiaInvokeObserveOpts {
+                                    max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+                                    max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+                                    interactive_only: false,
+                                    roles: vec![],
+                                    name_contains: None,
+                                    timeout_ms: 1_500,
+                                },
+                            );
+                            Some(json!({
+                                "draft": serde_json::to_value(&obs).unwrap_or_else(|_| json!({})),
+                                "window": serde_json::to_value(&wobs).unwrap_or_else(|_| json!({}))
+                            }))
+                        } else {
+                            Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({})))
+                        };
                         return Ok(build_failure(
                             backend,
                             &target,
@@ -783,7 +982,7 @@ pub fn handle_guarded_batch(
                                 "{ctx} refused: draft mismatch right before invoke (status={}, exact_match={}, normalized_lf_match={})",
                                 obs.status, obs.exact_match, obs.normalized_lf_match
                             ),
-                            Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({}))),
+                            fail_obs,
                         ));
                     }
                 }
@@ -806,7 +1005,9 @@ pub fn handle_guarded_batch(
                 }
 
                 let ready_name = ready_node.name.as_deref().unwrap_or("");
-                if name_is_excluded(ready_name, &exclude_names) {
+                if name_is_excluded(ready_name, &exclude_names)
+                    || !name_is_allowed(ready_name, allowed_names.as_deref())
+                {
                     return Ok(build_failure(
                         backend,
                         &target,
@@ -942,6 +1143,22 @@ pub fn handle_guarded_batch(
                 }
             }
             Err((err, status)) => {
+                let fail_obs = if observe_on_failure && (mutated || submission_attempted) {
+                    let obs = backend.observe_uia_window_summary_fresh(
+                        &target,
+                        &UiaInvokeObserveOpts {
+                            max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+                            max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+                            interactive_only: false,
+                            roles: vec![],
+                            name_contains: None,
+                            timeout_ms: 1_500,
+                        },
+                    );
+                    Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({})))
+                } else {
+                    last_observation
+                };
                 return Ok(build_failure(
                     backend,
                     &target,
@@ -954,7 +1171,7 @@ pub fn handle_guarded_batch(
                     mutated,
                     submission_attempted,
                     err,
-                    last_observation,
+                    fail_obs,
                 ));
             }
         }
@@ -1023,5 +1240,24 @@ mod tests {
         assert!(name_is_excluded("CANCEL", &excl));
         assert!(!name_is_excluded("Send", &excl));
         assert!(!name_is_excluded("Queue", &excl));
+        assert!(name_is_excluded("Stop generating", &excl));
+        assert!(name_is_excluded("Stop (Esc)", &excl));
+        assert!(name_is_excluded("Cancel request", &excl));
+        assert!(name_is_excluded("Steer: now", &excl));
+        assert!(!name_is_excluded("Stopgap", &excl));
+        assert!(name_is_allowed("Send", Some(&["Send".to_string(), "Queue".to_string()])));
+        assert!(!name_is_allowed("Stop", Some(&["Send".to_string(), "Queue".to_string()])));
+        assert!(!name_is_allowed("Send now", Some(&["Send".to_string()])));
+    }
+
+    #[test]
+    fn guarded_batch_invoke_requires_name_or_allowed_names() {
+        let mut backend = MockInputBackend::new(false, None);
+        let req = json!({
+            "target": { "hwnd": 100, "expected_pid": 4242 },
+            "steps": [{ "op": "uia_invoke_guarded", "selector": { "role": "Button" } }]
+        });
+        let res = handle_guarded_batch(&mut backend, &mock_session, &req);
+        assert!(res.is_err() || res.unwrap().get("status").and_then(Value::as_str) != Some("completed"));
     }
 }
