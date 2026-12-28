@@ -90,6 +90,20 @@ fn retryable(kind: io::ErrorKind) -> bool {
     )
 }
 
+fn record_rpc_response_sent(
+    ping_sent: &mut Option<std::time::Instant>,
+    last_ping: &mut std::time::Instant,
+    now: std::time::Instant,
+) {
+    // Flushing a valid RESP proves outbound link liveness and refreshes the hub's
+    // idle timer; clear any pre-CALL heartbeat deadline so a slow synchronous
+    // plugin call does not immediately self-disconnect on return.
+    if ping_sent.is_some() {
+        *ping_sent = None;
+    }
+    *last_ping = now;
+}
+
 fn delay(attempt: u32, seed: u64) -> Duration {
     let ceiling = 1000u64 << attempt.min(5);
     Duration::from_millis(ceiling / 2 + seed % (ceiling / 2 + 1))
@@ -374,6 +388,7 @@ fn session_io<S: ClientStream>(
                 stream.write_all(&(resp.len() as u32).to_be_bytes())?;
                 stream.write_all(&resp)?;
                 stream.flush()?;
+                record_rpc_response_sent(&mut ping_sent, &mut last_ping, std::time::Instant::now());
                 stream.set_read_timeout_opt(Some(Duration::from_millis(200)))?;
             } else {
                 return Err(io::Error::new(
@@ -688,6 +703,17 @@ mod tests {
         assert_eq!(addr.port(), 7878);
         assert!(addr.ip().is_loopback());
         assert_eq!(host.as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn slow_rpc_response_clears_stale_ping_deadline() {
+        let base = std::time::Instant::now();
+        let mut ping_sent = Some(base);
+        let mut last_ping = base;
+        let after_slow_call = base + IO_TIMEOUT + Duration::from_secs(2);
+        record_rpc_response_sent(&mut ping_sent, &mut last_ping, after_slow_call);
+        assert!(ping_sent.is_none());
+        assert_eq!(last_ping, after_slow_call);
     }
 
     #[test]

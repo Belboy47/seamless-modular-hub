@@ -2,7 +2,7 @@ use super::DEVICES;
 use rusqlite::Connection;
 use std::{
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Mutex, OnceLock},
 };
 use tiny_http::Server;
@@ -39,11 +39,40 @@ pub fn remember(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+const DEFAULT_DASHBOARD_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8787);
+
+fn parse_dashboard_addr(raw: Option<&str>) -> io::Result<SocketAddrV4> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_DASHBOARD_ADDR);
+    };
+    let addr: SocketAddrV4 = raw.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid SMH_DASHBOARD_ADDR (expected IPv4 127.0.0.1:<port>)",
+        )
+    })?;
+    if *addr.ip() != Ipv4Addr::LOCALHOST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SMH_DASHBOARD_ADDR must bind IPv4 loopback 127.0.0.1 only",
+        ));
+    }
+    Ok(addr)
+}
+
 pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAddr>)> {
     let admin = admin::Admin::load()?;
     let (admin_user, admin_password) = admin.credentials();
-    let host = "127.0.0.1:8787";
-    let server = Server::http(host).map_err(io::Error::other)?;
+    let requested = parse_dashboard_addr(std::env::var("SMH_DASHBOARD_ADDR").ok().as_deref())?;
+    let server = Server::http(requested).map_err(io::Error::other)?;
+    let bound = match server.server_addr().to_ip() {
+        Some(SocketAddr::V4(v4)) if *v4.ip() == Ipv4Addr::LOCALHOST => v4,
+        _ => {
+            return Err(io::Error::other(
+                "dashboard failed to bind IPv4 loopback 127.0.0.1",
+            ));
+        }
+    };
     let db = Connection::open("smh.sqlite3").map_err(io::Error::other)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS paired(name TEXT PRIMARY KEY NOT NULL,pub BLOB NOT NULL)")
         .map_err(io::Error::other)?;
@@ -129,8 +158,9 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
     } else {
         None
     };
-    admin.start_workers(server)?;
-    eprintln!("Dashboard http://{host}/");
+    admin.start_workers(server, bound)?;
+    println!("DASHBOARD_LISTENING {bound}");
+    eprintln!("Dashboard http://{bound}/");
     Ok((fingerprint, public_bound))
 }
 
@@ -177,4 +207,46 @@ fn page() -> String {
         .replace("@rows", &rows)
         .replace("@tokens", &token_rows)
         .replace("@audit", &audit_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_addr_defaults_to_loopback_8787() {
+        assert_eq!(parse_dashboard_addr(None).unwrap(), DEFAULT_DASHBOARD_ADDR);
+    }
+
+    #[test]
+    fn dashboard_addr_accepts_ipv4_loopback_only() {
+        assert_eq!(
+            parse_dashboard_addr(Some("127.0.0.1:0")).unwrap(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
+        );
+        assert_eq!(
+            parse_dashboard_addr(Some("127.0.0.1:18787")).unwrap(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18787)
+        );
+    }
+
+    #[test]
+    fn dashboard_addr_rejects_non_loopback_and_invalid() {
+        for bad in [
+            "",
+            "0.0.0.0:8787",
+            "[::1]:8787",
+            "[::]:8787",
+            "192.168.1.5:8787",
+            "localhost:8787",
+            "127.0.0.2:8787",
+            "127.0.0.1:notaport",
+            "127.0.0.1",
+        ] {
+            assert!(
+                parse_dashboard_addr(Some(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
 }

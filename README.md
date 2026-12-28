@@ -17,6 +17,15 @@ A useful first experience would be connecting a laptop, asking an assistant to l
 
 The server and client can exchange a greeting on the same machine. See [local prototype](docs/local-prototype.md) for build, test and run instructions.
 
+## Windows GUI Plugins (Default-Disabled, Opt-In)
+
+SMH includes two separately consented external Windows GUI plugins:
+
+- [`windows_gui_read`](docs/windows-gui-read-plugin.md): 12 read-only operations (display/window enumeration, bounded capture, MCP image materialization, UIA/element inspection, and OCR). Use `SMH_WINDOWS_GUI_MOCK=1` for synthetic mock testing.
+- [`windows_gui_input`](docs/windows-gui-input-plugin.md): 21 operations for separately consented mouse/keyboard, desktop-scoped clipboard, UIA pattern actions, and `guarded_batch`. Use `SMH_WINDOWS_GUI_INPUT_MOCK=1` for synthetic mock testing; live native `SendInput` remains gated off by default.
+
+Authorization defaults to deny with no wildcard ACL bypass: **3 layers** for `windows_gui_read` (local device opt-in, hub plugin policy, explicit integration/OAuth device+plugin ACL) and **4 layers** for `windows_gui_input` (adding local operator session consent & visible stop controls). Current verification covers optimized mock E2E suites only (`12/12` read ops, `21/21` input ops); live native benign-window acceptance remains pending operator supervision.
+
 ## Development
 
 We will build the server and client in Rust. Protocols, message formats, hosting integrations and plugin interfaces remain open to experimentation. See the [roadmap](ROADMAP.md).

@@ -101,6 +101,10 @@ pub fn desired_enabled(device: &str, plugin: &str) -> io::Result<bool> {
     desired_enabled_in(&db, device, plugin)
 }
 
+fn desired_enabled_or_default(res: io::Result<bool>, plugin: &str) -> bool {
+    res.unwrap_or_else(|_| !requires_explicit_opt_in(plugin))
+}
+
 fn desired_enabled_in(db: &Connection, device: &str, plugin: &str) -> io::Result<bool> {
     let mut stmt = db
         .prepare("SELECT enabled FROM device_plugins WHERE device=?1 AND plugin=?2")
@@ -278,7 +282,7 @@ pub fn spawn_sync(device: String) {
                     mark_offline(&device);
                     break;
                 }
-                let desired = desired_enabled(&device, &plugin).unwrap_or(true);
+                let desired = desired_enabled_or_default(desired_enabled(&device, &plugin), &plugin);
                 sync_one(&device, &plugin, desired);
             }
         });
@@ -354,7 +358,7 @@ pub fn controls(device: &str) -> String {
     }
     let mut out = String::new();
     for plugin in device_plugins_for(device) {
-        let desired = desired_enabled(device, &plugin).unwrap_or(true);
+        let desired = desired_enabled_or_default(desired_enabled(device, &plugin), &plugin);
         let rt = runtime_state(device, &plugin);
         let badge = sync_badge(desired, &rt);
         let actual = match rt.actual_enabled {
@@ -432,5 +436,17 @@ mod tests {
         assert!(!is_valid_plugin("bad plugin"));
         assert!(!is_valid_plugin("../escape"));
         assert!(!is_valid_plugin(&"a".repeat(49)));
+    }
+
+    #[test]
+    fn db_error_fails_closed_for_explicit_opt_in_plugins() {
+        let err = || Err(io::Error::other("simulated db failure"));
+        assert!(!desired_enabled_or_default(err(), "windows_gui_read"));
+        assert!(!desired_enabled_or_default(err(), "windows_gui_input"));
+        assert!(!desired_enabled_or_default(err(), "gui_custom"));
+        assert!(desired_enabled_or_default(err(), "files"));
+        assert!(desired_enabled_or_default(err(), "sysinfo"));
+        assert!(desired_enabled_or_default(Ok(true), "windows_gui_read"));
+        assert!(!desired_enabled_or_default(Ok(false), "files"));
     }
 }

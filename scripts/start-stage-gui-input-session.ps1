@@ -52,8 +52,8 @@ param(
     [string]$TerminalRoot = '',
 
     [Parameter(ParameterSetName = 'Start')]
-    [ValidateRange(1000, 300000)]
-    [int]$PluginTimeoutMs = 55000,
+    [ValidateRange(1000, 50000)]
+    [int]$PluginTimeoutMs = 50000,
 
     [Parameter(ParameterSetName = 'Start')]
     [ValidateSet('debug', 'release', 'staging-opt')]
@@ -428,6 +428,16 @@ $keyStatus = if (Test-Path -LiteralPath $keyPath -PathType Leaf) {
 }
 
 $expUtc = [DateTimeOffset]::UtcNow.AddSeconds($TtlSeconds)
+# Align effective plugin timeout strictly below hub MAX_RPC_TIMEOUT_MS (55000 ms) with 5000 ms margin.
+$hasExplicitPluginTimeout = $PSBoundParameters.ContainsKey('PluginTimeoutMs')
+$effectivePluginTimeoutMs = if ($hasExplicitPluginTimeout) {
+    $PluginTimeoutMs
+} elseif ($Terminal) {
+    50000
+} else {
+    35000
+}
+$expectedHubRpcTimeoutMs = [Math]::Min(55000, $effectivePluginTimeoutMs + 5000)
 
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Yellow
@@ -455,8 +465,9 @@ if ($guiEnabled) {
 }
 if ($Terminal) {
     Write-Host " Terminal     : ENABLED (run_command + background jobs in '$resolvedTerminalRoot' under local user privileges; canonical cwd guard is NOT a sandbox)" -ForegroundColor Magenta
-    Write-Host " PluginTimeout: $PluginTimeoutMs ms (run_command max: 50000 ms; use start_job/job_status/read_job_output/cancel_job for long builds)"
+    Write-Host " TermLimits   : run_command max 50000 ms; request <= 45000 ms at default timeout for reap margin; use start_job for longer operations"
 }
+Write-Host " PluginTimeout: $effectivePluginTimeoutMs ms (requires hub SMH_RPC_TIMEOUT_MS>=$expectedHubRpcTimeoutMs; set operation deadline below plugin timeout; server IDLE=60000 ms)" -ForegroundColor Cyan
 Write-Host "------------------------------------------------------------------"
 if ($guiEnabled -and $Timed) {
     Write-Host " RENEW (timed mode only, while running):" -ForegroundColor Green
@@ -592,8 +603,10 @@ try {
         # Transient process-only terminal opt-in vars (never persisted to registry/disk)
         $env:SMH_TERMINAL_ENABLE = '1'
         $env:SMH_TERMINAL_ROOT = $resolvedTerminalRoot
-        $env:SMH_PLUGIN_TIMEOUT_MS = [string]$PluginTimeoutMs
     }
+
+    # Always export aligned client plugin timeout (cleaned up in finally via $consentVars).
+    $env:SMH_PLUGIN_TIMEOUT_MS = [string]$effectivePluginTimeoutMs
 
     $env:SMH_KEY_DIR = $KeyDir
 

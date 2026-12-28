@@ -1,4 +1,4 @@
-﻿use std::thread;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -24,6 +24,8 @@ pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 3_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_OBSERVE_MAX_NODES: usize = 40;
 pub const DEFAULT_OBSERVE_MAX_CHARS: usize = 4_000;
+const FAIL_OBSERVE_MAX_TIMEOUT_MS: u64 = 1_500;
+const FAIL_OBSERVE_MIN_TIMEOUT_MS: u64 = 1;
 
 const DEFAULT_EXCLUDE_NAMES: &[&str] = &["Stop", "Steer", "Cancel"];
 
@@ -72,21 +74,27 @@ fn batch_uses_session_global_input(steps: &[GuardedStep]) -> bool {
     steps.iter().any(|s| SESSION_GLOBAL_OPS.contains(&s.op.as_str()))
 }
 
-#[cfg(windows)]
 mod clipboard_seq {
-    extern "system" {
-        fn GetClipboardSequenceNumber() -> u32;
+    use crate::backend::InputBackend;
+
+    pub fn normalize(raw: u32) -> Option<u32> {
+        if raw == 0 { None } else { Some(raw) }
     }
 
-    pub fn current() -> Option<u32> {
-        Some(unsafe { GetClipboardSequenceNumber() })
+    pub fn current_for(backend: &dyn InputBackend) -> Option<u32> {
+        if backend.is_mock() {
+            None
+        } else {
+            crate::win32::current_clipboard_seq().and_then(normalize)
+        }
     }
-}
 
-#[cfg(not(windows))]
-mod clipboard_seq {
-    pub fn current() -> Option<u32> {
-        None
+    pub fn last_set_for(backend: &dyn InputBackend) -> Option<u32> {
+        if backend.is_mock() {
+            None
+        } else {
+            crate::win32::last_set_clipboard_seq().and_then(normalize)
+        }
     }
 }
 
@@ -346,6 +354,40 @@ fn remaining_ms(batch_deadline: Instant) -> Result<u64, String> {
     Ok(batch_deadline.duration_since(now).as_millis() as u64)
 }
 
+/// Computes a bounded timeout for post-failure window observation without
+/// passing `0 ms` (including sub-millisecond `as_millis()` truncation) or
+/// overrunning `batch_deadline`.
+fn fail_observe_timeout_ms(batch_deadline: Instant) -> Option<u64> {
+    bounded_fail_observe_timeout(remaining_ms(batch_deadline).ok()?)
+}
+
+fn bounded_fail_observe_timeout(remaining_ms: u64) -> Option<u64> {
+    if remaining_ms < FAIL_OBSERVE_MIN_TIMEOUT_MS {
+        return None;
+    }
+    Some(remaining_ms.min(FAIL_OBSERVE_MAX_TIMEOUT_MS))
+}
+
+fn fail_observe_window_opt(
+    backend: &dyn InputBackend,
+    target: &TargetWindowSpec,
+    batch_deadline: Instant,
+) -> Option<Value> {
+    let timeout_ms = fail_observe_timeout_ms(batch_deadline)?;
+    let wobs = backend.observe_uia_window_summary_fresh(
+        target,
+        &UiaInvokeObserveOpts {
+            max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+            max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+            interactive_only: false,
+            roles: vec![],
+            name_contains: None,
+            timeout_ms,
+        },
+    );
+    Some(serde_json::to_value(&wobs).unwrap_or_else(|_| json!({})))
+}
+
 fn value_matches(obs_exact: bool, obs_lf: bool, normalize_lf: bool) -> bool {
     if normalize_lf {
         obs_exact || obs_lf
@@ -432,6 +474,22 @@ fn build_failure(
         out["observation"] = obs;
     }
     out
+}
+
+fn attach_tx_meta(
+    out: &mut Value,
+    scope: TxMutexScope,
+    mutex_name: Option<&str>,
+    abandoned_recovered: bool,
+    uses_session_global_input: bool,
+) {
+    out["uses_session_global_input"] = json!(uses_session_global_input);
+    out["tx_mutex_scope"] = json!(scope.as_str());
+    out["tx_mutex_acquired"] = json!(mutex_name.is_some());
+    if let Some(mname) = mutex_name {
+        out["tx_mutex_name"] = json!(mname);
+        out["tx_abandoned_recovered"] = json!(abandoned_recovered);
+    }
 }
 
 pub fn handle_guarded_batch(
@@ -545,6 +603,12 @@ pub fn handle_guarded_batch(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let uses_session_global_input = batch_uses_session_global_input(&validated);
+    if use_tx_mutex && tx_mutex_scope == TxMutexScope::Target && uses_session_global_input {
+        return Err(
+            "guarded_batch tx_mutex_scope='target' is not permitted for session-global ops (focus_window, set_clipboard_text, key_press, mouse_click); use 'session'"
+                .to_string(),
+        );
+    }
     let mut tx_abandoned_recovered = false;
     let tx_mutex_name = if use_tx_mutex {
         Some(tx_mutex_scope.mutex_name(&target))
@@ -603,6 +667,7 @@ pub fn handle_guarded_batch(
                 );
                 fail["tx_mutex_scope"] = json!(tx_mutex_scope.as_str());
                 fail["tx_mutex_name"] = json!(mname);
+                fail["tx_mutex_acquired"] = json!(false);
                 fail["uses_session_global_input"] = json!(uses_session_global_input);
                 return Ok(fail);
             }
@@ -613,7 +678,7 @@ pub fn handle_guarded_batch(
 
     let batch_deadline = started + Duration::from_millis(max_total_ms);
     if let Err(err) = check_session_and_target(backend, session_loader, &target, &window_guard, false) {
-        return Ok(build_failure(
+        let mut fail = build_failure(
             backend,
             &target,
             "session_denied",
@@ -626,7 +691,15 @@ pub fn handle_guarded_batch(
             false,
             err,
             None,
-        ));
+        );
+        attach_tx_meta(
+            &mut fail,
+            tx_mutex_scope,
+            tx_mutex_name.as_deref(),
+            tx_abandoned_recovered,
+            uses_session_global_input,
+        );
+        return Ok(fail);
     }
 
     let total_steps = validated.len();
@@ -635,6 +708,7 @@ pub fn handle_guarded_batch(
     let mut submission_attempted = false;
     let mut last_observation: Option<Value> = None;
     let mut expected_clipboard_seq: Option<u32> = None;
+    let mut clipboard_set_in_batch = false;
 
     for (idx, step) in validated.into_iter().enumerate() {
         let step_started = Instant::now();
@@ -648,7 +722,7 @@ pub fn handle_guarded_batch(
             } else {
                 "timed_out"
             };
-            return Ok(build_failure(
+            let mut fail = build_failure(
                 backend,
                 &target,
                 status,
@@ -661,7 +735,15 @@ pub fn handle_guarded_batch(
                 submission_attempted,
                 err,
                 last_observation,
-            ));
+            );
+            attach_tx_meta(
+                &mut fail,
+                tx_mutex_scope,
+                tx_mutex_name.as_deref(),
+                tx_abandoned_recovered,
+                uses_session_global_input,
+            );
+            return Ok(fail);
         }
 
         let req_fg = step
@@ -679,7 +761,7 @@ pub fn handle_guarded_batch(
             } else {
                 "failed_before_mutation"
             };
-            return Ok(build_failure(
+            let mut fail = build_failure(
                 backend,
                 &target,
                 status,
@@ -692,7 +774,15 @@ pub fn handle_guarded_batch(
                 submission_attempted,
                 err,
                 last_observation,
-            ));
+            );
+            attach_tx_meta(
+                &mut fail,
+                tx_mutex_scope,
+                tx_mutex_name.as_deref(),
+                tx_abandoned_recovered,
+                uses_session_global_input,
+            );
+            return Ok(fail);
         }
         let step_outcome: Result<(Value, u32), (String, &'static str)> = match step.op.as_str() {
             "assert_window" => {
@@ -750,7 +840,22 @@ pub fn handle_guarded_batch(
                     if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
                         break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
                     }
-                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let rem = match remaining_ms(batch_deadline) {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            break Err((
+                                e,
+                                if submission_attempted {
+                                    "uncertain_mutation"
+                                } else if mutated {
+                                    "partial_failure"
+                                } else {
+                                    "timed_out"
+                                },
+                            ));
+                        }
+                    };
+                    let obs_timeout = rem.clamp(100, 3_000);
                     let obs = backend.observe_uia_control_value_fresh(
                         &target,
                         &selector,
@@ -811,7 +916,16 @@ pub fn handle_guarded_batch(
                     if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
                         break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
                     }
-                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let rem = match remaining_ms(batch_deadline) {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            break Err((
+                                e,
+                                if mutated { "partial_failure" } else { "timed_out" },
+                            ));
+                        }
+                    };
+                    let obs_timeout = rem.clamp(100, 3_000);
                     let obs = backend.observe_uia_window_summary_fresh(
                         &target,
                         &UiaInvokeObserveOpts {
@@ -856,103 +970,105 @@ pub fn handle_guarded_batch(
                 }
             }
             "focus_window" => {
-                let mut merged = step.args.clone();
-                merged.insert("hwnd".to_string(), json!(target.hwnd));
-                merged.insert("expected_pid".to_string(), json!(target.expected_pid));
-                match handle_focus_window(backend, session_loader, &Value::Object(merged)) {
-                    Ok(res) => {
-                        mutated = true;
-                        Ok((res, 1))
+                if let Err(e) = remaining_ms(batch_deadline) {
+                    Err((e, if mutated { "partial_failure" } else { "timed_out" }))
+                } else {
+                    let mut merged = step.args.clone();
+                    merged.insert("hwnd".to_string(), json!(target.hwnd));
+                    merged.insert("expected_pid".to_string(), json!(target.expected_pid));
+                    match handle_focus_window(backend, session_loader, &Value::Object(merged)) {
+                        Ok(res) => {
+                            mutated = true;
+                            Ok((res, 1))
+                        }
+                        Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                     }
-                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                 }
             }
             "set_clipboard_text" => {
-                match handle_set_clipboard_text(backend, session_loader, &Value::Object(step.args.clone())) {
-                    Ok(mut res) => {
-                        mutated = true;
-                        expected_clipboard_seq = clipboard_seq::current();
-                        if let Some(seq) = expected_clipboard_seq {
-                            res["clipboard_seq"] = json!(seq);
+                if let Err(e) = remaining_ms(batch_deadline) {
+                    Err((e, if mutated { "partial_failure" } else { "timed_out" }))
+                } else {
+                    match handle_set_clipboard_text(backend, session_loader, &Value::Object(step.args.clone())) {
+                        Ok(mut res) => {
+                            mutated = true;
+                            clipboard_set_in_batch = true;
+                            expected_clipboard_seq = clipboard_seq::last_set_for(backend);
+                            if let Some(seq) = expected_clipboard_seq {
+                                res["clipboard_seq"] = json!(seq);
+                            }
+                            Ok((res, 1))
                         }
-                        Ok((res, 1))
+                        Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                     }
-                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                 }
             }
             "uia_set_value" => {
-                let mut merged = step.args.clone();
-                merged.insert("target".to_string(), target_val.clone());
-                match handle_uia_set_value(backend, session_loader, &Value::Object(merged)) {
-                    Ok(res) => {
-                        mutated = true;
-                        Ok((res, 1))
+                if let Err(e) = remaining_ms(batch_deadline) {
+                    Err((e, if mutated { "partial_failure" } else { "timed_out" }))
+                } else {
+                    let mut merged = step.args.clone();
+                    merged.insert("target".to_string(), target_val.clone());
+                    match handle_uia_set_value(backend, session_loader, &Value::Object(merged)) {
+                        Ok(res) => {
+                            mutated = true;
+                            Ok((res, 1))
+                        }
+                        Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                     }
-                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                 }
             }
             "mouse_click" => {
-                let mut merged = step.args.clone();
-                merged.insert("target".to_string(), target_val.clone());
-                match handle_mouse_click(backend, session_loader, &Value::Object(merged)) {
-                    Ok(res) => {
-                        mutated = true;
-                        Ok((res, 1))
+                if let Err(e) = remaining_ms(batch_deadline) {
+                    Err((e, if mutated { "partial_failure" } else { "timed_out" }))
+                } else {
+                    let mut merged = step.args.clone();
+                    merged.insert("target".to_string(), target_val.clone());
+                    match handle_mouse_click(backend, session_loader, &Value::Object(merged)) {
+                        Ok(res) => {
+                            mutated = true;
+                            Ok((res, 1))
+                        }
+                        Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                     }
-                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
                 }
             }
             "key_press" => {
+                if let Err(e) = remaining_ms(batch_deadline) {
+                    Err((e, if mutated { "partial_failure" } else { "timed_out" }))
+                } else {
                 let verify_clip_seq = step
                     .args
                     .get("verify_clipboard_seq")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                if verify_clip_seq {
-                    if let (Some(exp_seq), Some(cur_seq)) = (expected_clipboard_seq, clipboard_seq::current()) {
-                        if cur_seq != exp_seq {
-                            let fail_obs = if observe_on_failure {
-                                let wobs = backend.observe_uia_window_summary_fresh(
-                                    &target,
-                                    &UiaInvokeObserveOpts {
-                                        max_nodes: DEFAULT_OBSERVE_MAX_NODES,
-                                        max_chars: DEFAULT_OBSERVE_MAX_CHARS,
-                                        interactive_only: false,
-                                        roles: vec![],
-                                        name_contains: None,
-                                        timeout_ms: 1_500,
-                                    },
-                                );
-                                Some(serde_json::to_value(&wobs).unwrap_or_else(|_| json!({})))
-                            } else {
-                                last_observation
-                            };
-                            return Ok(build_failure(
-                                backend,
-                                &target,
-                                if mutated { "partial_failure" } else { "failed_before_mutation" },
-                                started,
-                                total_steps,
-                                completed_steps,
-                                idx,
-                                &step.op,
-                                mutated,
-                                submission_attempted,
-                                format!("clipboard sequence changed before key_press (expected={exp_seq}, actual={cur_seq})"),
-                                fail_obs,
-                            ));
-                        }
-                    }
-                }
-                if let Some(expected_clip) = step.args.get("expected_clipboard_text").and_then(Value::as_str) {
-                    let clip_err = match backend.get_clipboard_text() {
-                        Ok(Some(actual)) if actual == expected_clip => None,
-                        Ok(Some(_)) => Some("clipboard text changed before key_press".to_string()),
-                        Ok(None) => Some("clipboard is empty before key_press".to_string()),
-                        Err(e) => Some(format!("clipboard check failed before key_press: {e}")),
+                if verify_clip_seq && clipboard_set_in_batch && !backend.is_mock() {
+                    let seq_err = match (expected_clipboard_seq, clipboard_seq::current_for(backend)) {
+                        (Some(exp_seq), Some(cur_seq)) if cur_seq == exp_seq => None,
+                        (Some(exp_seq), Some(cur_seq)) => Some((
+                            format!("clipboard sequence changed before key_press (expected={exp_seq}, actual={cur_seq})"),
+                            Some(exp_seq),
+                            Some(cur_seq),
+                        )),
+                        (Some(exp_seq), None) => Some((
+                            format!("clipboard sequence unavailable (0/no-access) before key_press (expected={exp_seq})"),
+                            Some(exp_seq),
+                            None,
+                        )),
+                        (None, cur_seq) => Some((
+                            "clipboard sequence unavailable (0/no-access) after set_clipboard_text".to_string(),
+                            None,
+                            cur_seq,
+                        )),
                     };
-                    if let Some(msg) = clip_err {
-                        return Ok(build_failure(
+                    if let Some((msg, exp_opt, cur_opt)) = seq_err {
+                        let fail_obs = if observe_on_failure {
+                            fail_observe_window_opt(backend, &target, batch_deadline)
+                                .or(last_observation)
+                        } else {
+                            last_observation
+                        };
+                        let mut fail = build_failure(
                             backend,
                             &target,
                             if mutated { "partial_failure" } else { "failed_before_mutation" },
@@ -964,8 +1080,60 @@ pub fn handle_guarded_batch(
                             mutated,
                             submission_attempted,
                             msg,
-                            last_observation,
-                        ));
+                            fail_obs,
+                        );
+                        if let Some(exp_seq) = exp_opt {
+                            fail["clipboard_seq_expected"] = json!(exp_seq);
+                        }
+                        if let Some(cur_seq) = cur_opt {
+                            fail["clipboard_seq_actual"] = json!(cur_seq);
+                        }
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
+                    }
+                }
+                if let Some(expected_clip) = step.args.get("expected_clipboard_text").and_then(Value::as_str) {
+                    let clip_err = match backend.get_clipboard_text() {
+                        Ok(Some(actual)) if actual == expected_clip => None,
+                        Ok(Some(_)) => Some("clipboard text changed before key_press".to_string()),
+                        Ok(None) => Some("clipboard is empty before key_press".to_string()),
+                        Err(e) => Some(format!("clipboard check failed before key_press: {e}")),
+                    };
+                    if let Some(msg) = clip_err {
+                        let fail_obs = if observe_on_failure {
+                            fail_observe_window_opt(backend, &target, batch_deadline)
+                                .or(last_observation)
+                        } else {
+                            last_observation
+                        };
+                        let mut fail = build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            msg,
+                            fail_obs,
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
                     }
                 }
                 let mut merged = step.args.clone();
@@ -978,6 +1146,7 @@ pub fn handle_guarded_batch(
                         Ok((res, 1))
                     }
                     Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
                 }
             }
             "uia_invoke_guarded" => {
@@ -1019,7 +1188,16 @@ pub fn handle_guarded_batch(
                     if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
                         break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
                     }
-                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let rem = match remaining_ms(batch_deadline) {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            break Err((
+                                e,
+                                if mutated { "partial_failure" } else { "timed_out" },
+                            ));
+                        }
+                    };
+                    let obs_timeout = rem.clamp(100, 3_000);
                     let obs = backend.observe_uia_window_summary_fresh(
                         &target,
                         &UiaInvokeObserveOpts {
@@ -1055,7 +1233,7 @@ pub fn handle_guarded_batch(
                 let ready_node = match ready_node {
                     Ok(n) => n,
                     Err((e, st)) => {
-                        return Ok(build_failure(
+                        let mut fail = build_failure(
                             backend,
                             &target,
                             st,
@@ -1068,12 +1246,47 @@ pub fn handle_guarded_batch(
                             submission_attempted,
                             e,
                             last_observation,
-                        ));
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
                     }
                 };
 
                 if let (Some(dsel), Some(dval)) = (verify_draft_sel.as_ref(), verify_draft_val) {
-                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let rem = match remaining_ms(batch_deadline) {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            let mut fail = build_failure(
+                                backend,
+                                &target,
+                                if mutated { "partial_failure" } else { "timed_out" },
+                                started,
+                                total_steps,
+                                completed_steps,
+                                idx,
+                                &step.op,
+                                mutated,
+                                submission_attempted,
+                                e,
+                                last_observation,
+                            );
+                            attach_tx_meta(
+                                &mut fail,
+                                tx_mutex_scope,
+                                tx_mutex_name.as_deref(),
+                                tx_abandoned_recovered,
+                                uses_session_global_input,
+                            );
+                            return Ok(fail);
+                        }
+                    };
+                    let obs_timeout = rem.clamp(100, 3_000);
                     let obs = backend.observe_uia_control_value_fresh(
                         &target,
                         dsel,
@@ -1084,25 +1297,18 @@ pub fn handle_guarded_batch(
                         && value_matches(obs.exact_match, obs.normalized_lf_match, normalize_lf))
                     {
                         let fail_obs = if observe_on_failure {
-                            let wobs = backend.observe_uia_window_summary_fresh(
-                                &target,
-                                &UiaInvokeObserveOpts {
-                                    max_nodes: DEFAULT_OBSERVE_MAX_NODES,
-                                    max_chars: DEFAULT_OBSERVE_MAX_CHARS,
-                                    interactive_only: false,
-                                    roles: vec![],
-                                    name_contains: None,
-                                    timeout_ms: 1_500,
-                                },
-                            );
-                            Some(json!({
-                                "draft": serde_json::to_value(&obs).unwrap_or_else(|_| json!({})),
-                                "window": serde_json::to_value(&wobs).unwrap_or_else(|_| json!({}))
-                            }))
+                            let draft_val = serde_json::to_value(&obs).unwrap_or_else(|_| json!({}));
+                            match fail_observe_window_opt(backend, &target, batch_deadline) {
+                                Some(wval) => Some(json!({
+                                    "draft": draft_val,
+                                    "window": wval
+                                })),
+                                None => Some(draft_val),
+                            }
                         } else {
                             Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({})))
                         };
-                        return Ok(build_failure(
+                        let mut fail = build_failure(
                             backend,
                             &target,
                             if mutated { "partial_failure" } else { "failed_before_mutation" },
@@ -1118,12 +1324,20 @@ pub fn handle_guarded_batch(
                                 obs.status, obs.exact_match, obs.normalized_lf_match
                             ),
                             fail_obs,
-                        ));
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
                     }
                 }
 
                 if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
-                    return Ok(build_failure(
+                    let mut fail = build_failure(
                         backend,
                         &target,
                         if mutated { "partial_failure" } else { "failed_before_mutation" },
@@ -1136,14 +1350,22 @@ pub fn handle_guarded_batch(
                         submission_attempted,
                         e,
                         last_observation,
-                    ));
+                    );
+                    attach_tx_meta(
+                        &mut fail,
+                        tx_mutex_scope,
+                        tx_mutex_name.as_deref(),
+                        tx_abandoned_recovered,
+                        uses_session_global_input,
+                    );
+                    return Ok(fail);
                 }
 
                 let ready_name = ready_node.name.as_deref().unwrap_or("");
                 if name_is_excluded(ready_name, &exclude_names)
                     || !name_is_allowed(ready_name, allowed_names.as_deref())
                 {
-                    return Ok(build_failure(
+                    let mut fail = build_failure(
                         backend,
                         &target,
                         if mutated { "partial_failure" } else { "failed_before_mutation" },
@@ -1156,7 +1378,15 @@ pub fn handle_guarded_batch(
                         submission_attempted,
                         format!("{ctx} refused excluded control '{ready_name}'"),
                         last_observation,
-                    ));
+                    );
+                    attach_tx_meta(
+                        &mut fail,
+                        tx_mutex_scope,
+                        tx_mutex_name.as_deref(),
+                        tx_abandoned_recovered,
+                        uses_session_global_input,
+                    );
+                    return Ok(fail);
                 }
 
                 let invoke_sel = UiaControlSelector {
@@ -1166,14 +1396,44 @@ pub fn handle_guarded_batch(
                     expected_bounds_px: selector.expected_bounds_px,
                     expected_runtime_id: selector.expected_runtime_id.clone(),
                 };
-                let preflight = NonInterferencePreflight::default();
+                let preflight = NonInterferencePreflight {
+                    require_target_foreground: req_fg,
+                    ..NonInterferencePreflight::default()
+                };
                 let require_native = !backend.is_mock() || session_loader().native_execution_allowed;
                 let recheck = || -> Result<(), String> {
                     let s = session_loader();
                     s.check_authorized_for_target(&target, require_native)?;
                     Ok(())
                 };
-                let inv_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                let inv_rem = match remaining_ms(batch_deadline) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        let mut fail = build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "timed_out" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            false,
+                            e,
+                            last_observation,
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
+                    }
+                };
+                let inv_timeout = inv_rem.clamp(100, 5_000);
                 submission_attempted = true;
                 match backend.uia_invoke(&target, &invoke_sel, inv_timeout, &preflight, &recheck) {
                     Ok(UiaPreflightOutcome::Executed((_vt, was_fg, outcome))) => {
@@ -1223,7 +1483,34 @@ pub fn handle_guarded_batch(
                     .get("interactive_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let obs_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                let obs_rem = match remaining_ms(batch_deadline) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        let mut fail = build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "timed_out" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            e,
+                            last_observation,
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
+                    }
+                };
+                let obs_timeout = obs_rem.clamp(100, 5_000);
                 let obs = backend.observe_uia_window_summary_fresh(
                     &target,
                     &UiaInvokeObserveOpts {
@@ -1246,7 +1533,34 @@ pub fn handle_guarded_batch(
                     .get("expected_value")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let obs_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                let obs_rem = match remaining_ms(batch_deadline) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        let mut fail = build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "timed_out" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            e,
+                            last_observation,
+                        );
+                        attach_tx_meta(
+                            &mut fail,
+                            tx_mutex_scope,
+                            tx_mutex_name.as_deref(),
+                            tx_abandoned_recovered,
+                            uses_session_global_input,
+                        );
+                        return Ok(fail);
+                    }
+                };
+                let obs_timeout = obs_rem.clamp(100, 5_000);
                 let obs = backend.observe_uia_control_value_fresh(
                     &target,
                     &selector,
@@ -1279,22 +1593,12 @@ pub fn handle_guarded_batch(
             }
             Err((err, status)) => {
                 let fail_obs = if observe_on_failure && (mutated || submission_attempted) {
-                    let obs = backend.observe_uia_window_summary_fresh(
-                        &target,
-                        &UiaInvokeObserveOpts {
-                            max_nodes: DEFAULT_OBSERVE_MAX_NODES,
-                            max_chars: DEFAULT_OBSERVE_MAX_CHARS,
-                            interactive_only: false,
-                            roles: vec![],
-                            name_contains: None,
-                            timeout_ms: 1_500,
-                        },
-                    );
-                    Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({})))
+                    fail_observe_window_opt(backend, &target, batch_deadline)
+                        .or(last_observation)
                 } else {
                     last_observation
                 };
-                return Ok(build_failure(
+                let mut fail = build_failure(
                     backend,
                     &target,
                     status,
@@ -1307,7 +1611,15 @@ pub fn handle_guarded_batch(
                     submission_attempted,
                     err,
                     fail_obs,
-                ));
+                );
+                attach_tx_meta(
+                    &mut fail,
+                    tx_mutex_scope,
+                    tx_mutex_name.as_deref(),
+                    tx_abandoned_recovered,
+                    uses_session_global_input,
+                );
+                return Ok(fail);
             }
         }
     }
@@ -1326,13 +1638,14 @@ pub fn handle_guarded_batch(
         "total_steps": total_steps,
         "completed_count": completed_steps.len(),
         "completed_steps": completed_steps,
-        "uses_session_global_input": uses_session_global_input
     });
-    if let Some(ref mname) = tx_mutex_name {
-        out["tx_mutex_scope"] = json!(tx_mutex_scope.as_str());
-        out["tx_mutex_name"] = json!(mname);
-        out["tx_abandoned_recovered"] = json!(tx_abandoned_recovered);
-    }
+    attach_tx_meta(
+        &mut out,
+        tx_mutex_scope,
+        tx_mutex_name.as_deref(),
+        tx_abandoned_recovered,
+        uses_session_global_input,
+    );
     if let Some(obs) = last_observation {
         out["observation"] = obs;
     }
@@ -1471,5 +1784,107 @@ mod tests {
         .unwrap();
         let recovered = tx_mutex::TxMutexGuard::acquire(&ab_name, 100).expect("acquire abandoned");
         assert!(recovered.abandoned_recovered);
+    }
+
+    #[test]
+    fn tx_mutex_target_scope_rejected_for_global_ops() {
+        let mut backend = MockInputBackend::new(false, None);
+        for op in SESSION_GLOBAL_OPS {
+            let req = json!({
+                "target": { "hwnd": 1001, "expected_pid": 4242 },
+                "use_tx_mutex": true,
+                "tx_mutex_scope": "target",
+                "steps": [{ "op": op }]
+            });
+            let err = handle_guarded_batch(&mut backend, &mock_session, &req).unwrap_err();
+            assert!(err.contains("not permitted for session-global ops"), "unexpected err for {op}: {err}");
+        }
+    }
+
+    #[test]
+    fn clipboard_seq_zero_sentinel_maps_to_none() {
+        assert_eq!(clipboard_seq::normalize(0), None);
+        assert_eq!(clipboard_seq::normalize(1), Some(1));
+        assert_eq!(clipboard_seq::normalize(u32::MAX), Some(u32::MAX));
+    }
+
+    #[test]
+    fn guarded_batch_failure_attaches_tx_mutex_meta() {
+        let mut backend = MockInputBackend::new(false, None);
+        let sess = || {
+            LocalOperatorSession::from_raw(
+                Some("1"),
+                None,
+                None,
+                Some("1001"),
+                Some("4242"),
+                Some("2000"),
+                None,
+                1000,
+            )
+        };
+        let req = json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "target_title_exact": "Wrong Title",
+            "use_tx_mutex": true,
+            "tx_mutex_scope": "target",
+            "steps": [{ "op": "assert_window" }]
+        });
+        let res = handle_guarded_batch(&mut backend, &sess, &req).unwrap();
+        assert_eq!(res["status"], "session_denied");
+        assert_eq!(res["mutated"], false);
+        assert_eq!(res["tx_mutex_scope"], "target");
+        assert_eq!(res["tx_mutex_acquired"], true);
+        assert_eq!(res["tx_mutex_name"], "Local\\smh_gui_tx_1001_4242");
+        assert_eq!(res["uses_session_global_input"], false);
+
+        // When use_tx_mutex is omitted (false), early session_denied reports the
+        // resolved scope truthfully without claiming a mutex was acquired.
+        let req_no_mutex = json!({
+            "target": { "hwnd": 1001, "expected_pid": 4242 },
+            "target_title_exact": "Definitely Wrong Title",
+            "steps": [{ "op": "assert_window" }]
+        });
+        let res_no_mutex = handle_guarded_batch(&mut backend, &sess, &req_no_mutex).unwrap();
+        assert_eq!(res_no_mutex["status"], "session_denied");
+        assert_eq!(res_no_mutex["mutated"], false);
+        assert_eq!(res_no_mutex["tx_mutex_scope"], "session");
+        assert_eq!(res_no_mutex["tx_mutex_acquired"], false);
+        assert!(res_no_mutex.get("tx_mutex_name").is_none());
+        assert_eq!(res_no_mutex["uses_session_global_input"], false);
+    }
+
+    #[test]
+    fn bounded_fail_observe_timeout_respects_remaining_budget() {
+        assert_eq!(bounded_fail_observe_timeout(0), None);
+        assert_eq!(bounded_fail_observe_timeout(1), Some(1));
+        assert_eq!(bounded_fail_observe_timeout(250), Some(250));
+        assert_eq!(bounded_fail_observe_timeout(1_500), Some(1_500));
+        assert_eq!(bounded_fail_observe_timeout(10_000), Some(1_500));
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert_eq!(fail_observe_timeout_ms(expired), None);
+    }
+
+    #[test]
+    fn fail_observation_skips_expired_budget_and_keeps_prior_observation() {
+        let backend = MockInputBackend::new(false, None);
+        let target = TargetWindowSpec {
+            hwnd: 1001,
+            expected_pid: 4242,
+            expected_title: None,
+            expected_class: None,
+            expected_bounds_px: None,
+        };
+        let expired = Instant::now() - Duration::from_millis(5);
+        let prior = Some(json!({"status": "ok", "source": "prior_step"}));
+        let fresh = fail_observe_window_opt(&backend, &target, expired);
+        assert!(fresh.is_none());
+        assert_eq!(fresh.or(prior.clone()), prior);
+    }
+
+    #[test]
+    fn remaining_ms_errors_on_expired_deadline() {
+        let past = Instant::now() - Duration::from_millis(1);
+        assert!(remaining_ms(past).is_err());
     }
 }

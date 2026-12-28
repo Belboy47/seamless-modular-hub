@@ -17,14 +17,28 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 55_000;
 
+fn parse_rpc_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)))
+        .unwrap_or(RPC_TIMEOUT)
+}
+
 /// Returns the hub-side RPC timeout (defaults to `RPC_TIMEOUT` = 5s; optional
 /// `SMH_RPC_TIMEOUT_MS` allows extending up to 55s, safely below the 60s `IDLE` cap).
 pub fn rpc_timeout() -> Duration {
-    std::env::var("SMH_RPC_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|ms| Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)))
-        .unwrap_or(RPC_TIMEOUT)
+    parse_rpc_timeout(std::env::var("SMH_RPC_TIMEOUT_MS").ok().as_deref())
+}
+
+fn classify_rpc_wait_error(err: std::sync::mpsc::RecvTimeoutError, timeout: Duration) -> String {
+    match err {
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            "device disconnected after request was sent (delivery state unknown; verify target state before retrying)".to_string()
+        }
+        std::sync::mpsc::RecvTimeoutError::Timeout => format!(
+            "hub rpc timed out after {} ms (plugin may still be executing; delivery state unknown — verify target state before retrying)",
+            timeout.as_millis()
+        ),
+    }
 }
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -323,10 +337,11 @@ pub fn call_device_plugin_op_with_request_id(
             None => return Err("device is offline or not paired".to_string()),
         }
     }
-    match rx.recv_timeout(rpc_timeout()) {
+    let timeout = rpc_timeout();
+    match rx.recv_timeout(timeout) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("device disconnected or timed out".to_string()),
+        Err(e) => Err(classify_rpc_wait_error(e, timeout)),
     }
 }
 
@@ -363,4 +378,43 @@ fn expired_requests_cannot_be_reviewed() {
         start: Instant::now() - Duration::from_secs(301),
     };
     assert!(!request.valid());
+}
+
+#[test]
+fn classifies_rpc_disconnect_vs_timeout_honestly() {
+    let disc = classify_rpc_wait_error(
+        std::sync::mpsc::RecvTimeoutError::Disconnected,
+        Duration::from_secs(5),
+    );
+    let tout = classify_rpc_wait_error(
+        std::sync::mpsc::RecvTimeoutError::Timeout,
+        Duration::from_secs(5),
+    );
+    assert_ne!(disc, tout);
+    assert!(disc.contains("disconnected"));
+    assert!(disc.contains("delivery state unknown"));
+    assert!(tout.contains("timed out"));
+    assert!(tout.contains("5000 ms"));
+    assert!(tout.contains("may still be executing"));
+    assert!(tout.contains("delivery state unknown"));
+}
+
+#[test]
+fn parses_and_clamps_rpc_timeout_hierarchy() {
+    assert_eq!(parse_rpc_timeout(None), RPC_TIMEOUT);
+    assert_eq!(parse_rpc_timeout(Some("bad")), RPC_TIMEOUT);
+    assert_eq!(
+        parse_rpc_timeout(Some("10")),
+        Duration::from_millis(MIN_RPC_TIMEOUT_MS)
+    );
+    assert_eq!(
+        parse_rpc_timeout(Some("999999")),
+        Duration::from_millis(MAX_RPC_TIMEOUT_MS)
+    );
+    assert_eq!(
+        parse_rpc_timeout(Some(" 35000 ")),
+        Duration::from_millis(35_000)
+    );
+    // Hub max RPC timeout must stay strictly below the server IDLE cap (60s).
+    const { assert!(MAX_RPC_TIMEOUT_MS < 60_000) };
 }

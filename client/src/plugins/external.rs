@@ -18,6 +18,13 @@ pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 256 * 1024;
 const REAP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+fn format_plugin_timeout_error(program: &str, timeout: Duration) -> String {
+    format!(
+        "plugin process ({program}) timed out after {} ms (delivery state unknown; child termination requested, verify target state before retrying)",
+        timeout.as_millis()
+    )
+}
+
 fn plugin_timeout() -> Duration {
     env::var("SMH_PLUGIN_TIMEOUT_MS")
         .ok()
@@ -401,10 +408,7 @@ impl StdioJsonRpcRuntime {
             }
             Err(_) => {
                 reap_child(&mut child);
-                return Err(format!(
-                    "plugin process ({program}) timed out after {} ms",
-                    timeout.as_millis()
-                ));
+                return Err(format_plugin_timeout_error(program, timeout));
             }
         };
 
@@ -412,10 +416,7 @@ impl StdioJsonRpcRuntime {
             Ok(Some(status)) => status,
             Ok(None) => {
                 reap_child(&mut child);
-                return Err(format!(
-                    "plugin process ({program}) timed out after {} ms",
-                    timeout.as_millis()
-                ));
+                return Err(format_plugin_timeout_error(program, timeout));
             }
             Err(e) => {
                 reap_child(&mut child);
@@ -674,9 +675,10 @@ mod tests {
         let res = rt.call_with_timeout("hang", &json!({}), Duration::from_millis(200));
         let elapsed = start.elapsed();
         assert!(res.is_err(), "expected timeout error, got {res:?}");
+        let err = res.unwrap_err();
         assert!(
-            res.unwrap_err().contains("timed out"),
-            "expected timeout message"
+            err.contains("timed out") && err.contains("delivery state unknown"),
+            "expected honest timeout+unknown-delivery message, got: {err}"
         );
         assert!(
             elapsed < Duration::from_secs(3),
@@ -696,9 +698,10 @@ mod tests {
         let res = rt.call_with_timeout("reply_hang", &json!({}), Duration::from_millis(250));
         let elapsed = start.elapsed();
         assert!(res.is_err(), "expected timeout error, got {res:?}");
+        let err = res.unwrap_err();
         assert!(
-            res.unwrap_err().contains("timed out"),
-            "expected timeout message"
+            err.contains("timed out") && err.contains("delivery state unknown"),
+            "expected honest timeout+unknown-delivery message, got: {err}"
         );
         assert!(
             elapsed < Duration::from_secs(3),
@@ -721,9 +724,10 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert!(res.is_err(), "expected timeout error, got {res:?}");
+        let err = res.unwrap_err();
         assert!(
-            res.unwrap_err().contains("timed out"),
-            "expected timeout message"
+            err.contains("timed out") && err.contains("delivery state unknown"),
+            "expected honest timeout+unknown-delivery message, got: {err}"
         );
         assert!(
             elapsed < Duration::from_secs(3),

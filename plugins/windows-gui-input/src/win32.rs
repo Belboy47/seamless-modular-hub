@@ -249,6 +249,19 @@ impl InputBackend for RealWindowsInputBackend {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn current_clipboard_seq() -> Option<u32> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn last_set_clipboard_seq() -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) use win_impl::{current_clipboard_seq, last_set_clipboard_seq};
+
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 mod win_impl {
@@ -256,6 +269,21 @@ mod win_impl {
     use std::ffi::{c_char, c_void};
     use std::mem::{size_of, zeroed};
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Stores the clipboard sequence number captured inside the clipboard lock
+    // right after SetClipboardData succeeds (0 means unset or no-access sentinel).
+    static LAST_SET_CLIPBOARD_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    pub(crate) fn current_clipboard_seq() -> Option<u32> {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq == 0 { None } else { Some(seq) }
+    }
+
+    pub(crate) fn last_set_clipboard_seq() -> Option<u32> {
+        let seq = LAST_SET_CLIPBOARD_SEQ.load(Ordering::Acquire);
+        if seq == 0 { None } else { Some(seq) }
+    }
 
     type BOOL = i32;
     type DWORD = u32;
@@ -405,6 +433,7 @@ mod win_impl {
         fn EmptyClipboard() -> BOOL;
         fn SetClipboardData(u_format: UINT, h_mem: HANDLE) -> HANDLE;
         fn GetClipboardData(u_format: UINT) -> HANDLE;
+        fn GetClipboardSequenceNumber() -> DWORD;
         fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
         fn CreateWindowExW(
             dw_ex_style: DWORD,
@@ -1101,6 +1130,7 @@ mod win_impl {
         }
 
         fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+            LAST_SET_CLIPBOARD_SEQ.store(0, Ordering::Release);
             if !self.native_execution_allowed {
                 return Err(NATIVE_GATE_MSG.to_string());
             }
@@ -1132,6 +1162,9 @@ mod win_impl {
                     }
                     // Ownership of HGLOBAL transferred to Windows on success; do not GlobalFree.
                     mem.disarm();
+                    // Capture sequence number while still holding the clipboard lock.
+                    let seq = GetClipboardSequenceNumber();
+                    LAST_SET_CLIPBOARD_SEQ.store(seq, Ordering::Release);
                 }
             }
             drop(owner);

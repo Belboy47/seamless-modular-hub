@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
+    net::SocketAddrV4,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,6 +18,8 @@ struct AdminState {
 pub struct Admin {
     user: String,
     password: String,
+    expected_host: String,
+    expected_origin: String,
     state: Mutex<AdminState>,
 }
 
@@ -41,6 +44,8 @@ impl Admin {
         Ok(Self {
             user,
             password,
+            expected_host: "127.0.0.1:8787".into(),
+            expected_origin: format!("{}://127.0.0.1:8787", "http"),
             state: Mutex::new(AdminState {
                 session: None,
                 failures: vec![],
@@ -67,7 +72,7 @@ impl Admin {
 
     fn handle(&self, r: &mut Request) -> io::Result<(u16, String, Option<String>, bool)> {
         let empty = |code| (code, String::new(), None, false);
-        if header(r, "Host") != Some("127.0.0.1:8787") {
+        if header(r, "Host") != Some(self.expected_host.as_str()) {
             return Ok(empty(404));
         }
         if r.method() == &Method::Post && r.url() == "/mcp" {
@@ -174,7 +179,7 @@ impl Admin {
                 login(200, "")
             });
         }
-        if r.method() != &Method::Post || header(r, "Origin") != Some("http://127.0.0.1:8787") {
+        if r.method() != &Method::Post || header(r, "Origin") != Some(self.expected_origin.as_str()) {
             return Ok(empty(403));
         }
         if r.url() == "/logout" && self.signed_in(r) {
@@ -328,7 +333,9 @@ impl Admin {
         Ok((303, String::new(), Some(cookie), false))
     }
 
-    pub fn start_workers(self, server: Server) -> io::Result<()> {
+    pub fn start_workers(mut self, server: Server, bound: SocketAddrV4) -> io::Result<()> {
+        self.expected_host = bound.to_string();
+        self.expected_origin = format!("{}://{bound}", "http");
         let admin = Arc::new(self);
         let server = Arc::new(server);
         for i in 0..HTTP_WORKERS {

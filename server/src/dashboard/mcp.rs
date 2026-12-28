@@ -1388,154 +1388,6 @@ pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hub_timing_attaches_correlation_and_unavailable_phases_without_mutating_non_objects() {
-        let rid1 = next_correlation_request_id();
-        let rid2 = next_correlation_request_id();
-        assert!(rid1.starts_with("req_"));
-        assert_ne!(rid1, rid2);
-
-        let obj = attach_hub_timing(
-            json!({ "ok": true }),
-            &rid1,
-            12,
-            15,
-            Some(json!({ "process_spawn_ms": 3, "plugin_exec_ms": 8 })),
-        );
-        assert_eq!(obj["_smh_timing"]["request_id"], rid1);
-        assert_eq!(obj["_smh_timing"]["hub_rpc_ms"], 12);
-        assert_eq!(obj["_smh_timing"]["hub_total_ms"], 15);
-        assert_eq!(obj["_smh_timing"]["client"]["process_spawn_ms"], 3);
-        let unavail = obj["_smh_timing"]["unavailable_phases"].as_array().unwrap();
-        assert!(unavail.iter().any(|v| v == "provider_model_wall_ms"));
-
-        let prim = attach_hub_timing(json!("raw"), &rid1, 1, 2, None);
-        assert_eq!(prim, json!("raw"));
-    }
-
-
-
-    #[test]
-    fn acl_parsing_and_matching() {
-        assert_eq!(parse_device_acl(""), Some(vec![]));
-        assert_eq!(parse_device_acl("*"), Some(vec![]));
-        assert_eq!(
-            parse_device_acl("dev-a, dev-b, dev-a"),
-            Some(vec!["dev-a".to_string(), "dev-b".to_string()])
-        );
-        assert_eq!(parse_device_acl("bad/id"), None);
-
-        assert_eq!(parse_plugin_acl(""), Some(vec![]));
-        assert_eq!(parse_plugin_acl("*"), Some(vec![]));
-        assert_eq!(
-            parse_plugin_acl("sysinfo, files, demo_echo"),
-            Some(vec![
-                "sysinfo".to_string(),
-                "files".to_string(),
-                "demo_echo".to_string()
-            ])
-        );
-        assert_eq!(parse_plugin_acl("bad/plugin"), None);
-
-        assert_eq!(parse_agent_acl(""), Some(vec![]));
-        assert_eq!(parse_agent_acl("*"), Some(vec!["*".to_string()]));
-        assert_eq!(
-            parse_agent_acl("agent-a, agent-b, agent-a"),
-            Some(vec!["agent-a".to_string(), "agent-b".to_string()])
-        );
-        assert_eq!(parse_agent_acl("bad/agent"), None);
-
-        let info = IntegrationInfo {
-            name: "bot".into(),
-            credential_id: "0123456789abcdef".into(),
-            allowed_devices: vec!["dev-a".into()],
-            allowed_plugins: vec!["sysinfo".into()],
-            allowed_agents: vec!["agent-a".into()],
-        };
-        assert!(info.allows_device("dev-a"));
-        assert!(!info.allows_device("dev-b"));
-        assert!(info.allows_plugin("sysinfo"));
-        assert!(!info.allows_plugin("files"));
-        assert!(!info.allows_plugin("windows_gui_read"));
-        assert!(info.allows_agent("agent-a"));
-        assert!(!info.allows_agent("agent-b"));
-        assert_eq!(info.requester_binding(), "bot:0123456789abcdef");
-
-        // Legacy wildcard (empty allowed_plugins) still allows non-GUI plugins,
-        // but MUST NOT implicitly grant explicit-opt-in GUI plugins.
-        let default_deny = IntegrationInfo {
-            name: "unscoped".into(),
-            credential_id: "fedcba9876543210".into(),
-            allowed_devices: vec![],
-            allowed_plugins: vec![],
-            allowed_agents: vec![],
-        };
-        assert!(default_deny.allows_plugin("sysinfo"));
-        assert!(default_deny.allows_plugin("files"));
-        assert!(!default_deny.allows_plugin("windows_gui_read"));
-        assert!(!default_deny.allows_plugin("windows_gui_input"));
-        assert!(!default_deny.allows_agent("agent-a"));
-        assert!(!default_deny.allows_all_agents());
-
-        let gui_opted_in = IntegrationInfo {
-            name: "gui-bot".into(),
-            credential_id: "aaaaaaaaaaaaaaaa".into(),
-            allowed_devices: vec!["dev-a".into()],
-            allowed_plugins: vec!["windows_gui_read".into()],
-            allowed_agents: vec![],
-        };
-        assert!(gui_opted_in.allows_plugin("windows_gui_read"));
-        assert!(gui_opted_in.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
-        assert!(!gui_opted_in.allows_device_for_plugin("dev-b", Some("windows_gui_read")));
-        assert!(!gui_opted_in.allows_plugin("windows_gui_input"));
-
-        // Explicit plugin + empty legacy device wildcard MUST NOT grant GUI access,
-        // while preserving legacy wildcard behavior for non-GUI plugins.
-        let gui_wild_dev = IntegrationInfo {
-            name: "gui-wild-dev".into(),
-            credential_id: "bbbbbbbbbbbbbbbb".into(),
-            allowed_devices: vec![],
-            allowed_plugins: vec!["windows_gui_read".into(), "sysinfo".into()],
-            allowed_agents: vec![],
-        };
-        assert!(gui_wild_dev.allows_plugin("windows_gui_read"));
-        assert!(!gui_wild_dev.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
-        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", Some("sysinfo")));
-        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", None));
-    }
-
-    #[test]
-    fn image_materialization_helpers_fail_closed_on_bad_mime_magic_or_b64() {
-        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
-        let jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
-        let webp = b"RIFF\x10\x00\x00\x00WEBP";
-        assert!(is_allowed_image_mime("image/png"));
-        assert!(is_allowed_image_mime("image/jpeg"));
-        assert!(is_allowed_image_mime("image/webp"));
-        assert!(!is_allowed_image_mime("application/octet-stream"));
-        assert!(!is_allowed_image_mime("image/svg+xml"));
-
-        assert!(valid_image_magic("image/png", png));
-        assert!(!valid_image_magic("image/png", jpg));
-        assert!(valid_image_magic("image/jpeg", jpg));
-        assert!(!valid_image_magic("image/jpeg", png));
-        assert!(valid_image_magic("image/webp", webp));
-        assert!(!valid_image_magic(
-            "image/webp",
-            b"RIFF\x00\x00\x00\x00WAVE"
-        ));
-
-        let encoded = encode_base64(png);
-        assert_eq!(decode_base64(&encoded).unwrap(), png);
-        assert!(decode_base64("not!valid@b64").is_err());
-        assert!(decode_base64("abc").is_err());
-    }
-}
-
 fn valid_artifact_id(id: &str) -> bool {
     id.len() == 28
         && id.starts_with("art_")
@@ -1954,4 +1806,152 @@ fn materialize_plugin_image(
         id,
         "artifact exceeded maximum chunk count for MCP image materialization",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_timing_attaches_correlation_and_unavailable_phases_without_mutating_non_objects() {
+        let rid1 = next_correlation_request_id();
+        let rid2 = next_correlation_request_id();
+        assert!(rid1.starts_with("req_"));
+        assert_ne!(rid1, rid2);
+
+        let obj = attach_hub_timing(
+            json!({ "ok": true }),
+            &rid1,
+            12,
+            15,
+            Some(json!({ "process_spawn_ms": 3, "plugin_exec_ms": 8 })),
+        );
+        assert_eq!(obj["_smh_timing"]["request_id"], rid1);
+        assert_eq!(obj["_smh_timing"]["hub_rpc_ms"], 12);
+        assert_eq!(obj["_smh_timing"]["hub_total_ms"], 15);
+        assert_eq!(obj["_smh_timing"]["client"]["process_spawn_ms"], 3);
+        let unavail = obj["_smh_timing"]["unavailable_phases"].as_array().unwrap();
+        assert!(unavail.iter().any(|v| v == "provider_model_wall_ms"));
+
+        let prim = attach_hub_timing(json!("raw"), &rid1, 1, 2, None);
+        assert_eq!(prim, json!("raw"));
+    }
+
+
+
+    #[test]
+    fn acl_parsing_and_matching() {
+        assert_eq!(parse_device_acl(""), Some(vec![]));
+        assert_eq!(parse_device_acl("*"), Some(vec![]));
+        assert_eq!(
+            parse_device_acl("dev-a, dev-b, dev-a"),
+            Some(vec!["dev-a".to_string(), "dev-b".to_string()])
+        );
+        assert_eq!(parse_device_acl("bad/id"), None);
+
+        assert_eq!(parse_plugin_acl(""), Some(vec![]));
+        assert_eq!(parse_plugin_acl("*"), Some(vec![]));
+        assert_eq!(
+            parse_plugin_acl("sysinfo, files, demo_echo"),
+            Some(vec![
+                "sysinfo".to_string(),
+                "files".to_string(),
+                "demo_echo".to_string()
+            ])
+        );
+        assert_eq!(parse_plugin_acl("bad/plugin"), None);
+
+        assert_eq!(parse_agent_acl(""), Some(vec![]));
+        assert_eq!(parse_agent_acl("*"), Some(vec!["*".to_string()]));
+        assert_eq!(
+            parse_agent_acl("agent-a, agent-b, agent-a"),
+            Some(vec!["agent-a".to_string(), "agent-b".to_string()])
+        );
+        assert_eq!(parse_agent_acl("bad/agent"), None);
+
+        let info = IntegrationInfo {
+            name: "bot".into(),
+            credential_id: "0123456789abcdef".into(),
+            allowed_devices: vec!["dev-a".into()],
+            allowed_plugins: vec!["sysinfo".into()],
+            allowed_agents: vec!["agent-a".into()],
+        };
+        assert!(info.allows_device("dev-a"));
+        assert!(!info.allows_device("dev-b"));
+        assert!(info.allows_plugin("sysinfo"));
+        assert!(!info.allows_plugin("files"));
+        assert!(!info.allows_plugin("windows_gui_read"));
+        assert!(info.allows_agent("agent-a"));
+        assert!(!info.allows_agent("agent-b"));
+        assert_eq!(info.requester_binding(), "bot:0123456789abcdef");
+
+        // Legacy wildcard (empty allowed_plugins) still allows non-GUI plugins,
+        // but MUST NOT implicitly grant explicit-opt-in GUI plugins.
+        let default_deny = IntegrationInfo {
+            name: "unscoped".into(),
+            credential_id: "fedcba9876543210".into(),
+            allowed_devices: vec![],
+            allowed_plugins: vec![],
+            allowed_agents: vec![],
+        };
+        assert!(default_deny.allows_plugin("sysinfo"));
+        assert!(default_deny.allows_plugin("files"));
+        assert!(!default_deny.allows_plugin("windows_gui_read"));
+        assert!(!default_deny.allows_plugin("windows_gui_input"));
+        assert!(!default_deny.allows_agent("agent-a"));
+        assert!(!default_deny.allows_all_agents());
+
+        let gui_opted_in = IntegrationInfo {
+            name: "gui-bot".into(),
+            credential_id: "aaaaaaaaaaaaaaaa".into(),
+            allowed_devices: vec!["dev-a".into()],
+            allowed_plugins: vec!["windows_gui_read".into()],
+            allowed_agents: vec![],
+        };
+        assert!(gui_opted_in.allows_plugin("windows_gui_read"));
+        assert!(gui_opted_in.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
+        assert!(!gui_opted_in.allows_device_for_plugin("dev-b", Some("windows_gui_read")));
+        assert!(!gui_opted_in.allows_plugin("windows_gui_input"));
+
+        // Explicit plugin + empty legacy device wildcard MUST NOT grant GUI access,
+        // while preserving legacy wildcard behavior for non-GUI plugins.
+        let gui_wild_dev = IntegrationInfo {
+            name: "gui-wild-dev".into(),
+            credential_id: "bbbbbbbbbbbbbbbb".into(),
+            allowed_devices: vec![],
+            allowed_plugins: vec!["windows_gui_read".into(), "sysinfo".into()],
+            allowed_agents: vec![],
+        };
+        assert!(gui_wild_dev.allows_plugin("windows_gui_read"));
+        assert!(!gui_wild_dev.allows_device_for_plugin("dev-a", Some("windows_gui_read")));
+        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", Some("sysinfo")));
+        assert!(gui_wild_dev.allows_device_for_plugin("dev-a", None));
+    }
+
+    #[test]
+    fn image_materialization_helpers_fail_closed_on_bad_mime_magic_or_b64() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
+        let webp = b"RIFF\x10\x00\x00\x00WEBP";
+        assert!(is_allowed_image_mime("image/png"));
+        assert!(is_allowed_image_mime("image/jpeg"));
+        assert!(is_allowed_image_mime("image/webp"));
+        assert!(!is_allowed_image_mime("application/octet-stream"));
+        assert!(!is_allowed_image_mime("image/svg+xml"));
+
+        assert!(valid_image_magic("image/png", png));
+        assert!(!valid_image_magic("image/png", jpg));
+        assert!(valid_image_magic("image/jpeg", jpg));
+        assert!(!valid_image_magic("image/jpeg", png));
+        assert!(valid_image_magic("image/webp", webp));
+        assert!(!valid_image_magic(
+            "image/webp",
+            b"RIFF\x00\x00\x00\x00WAVE"
+        ));
+
+        let encoded = encode_base64(png);
+        assert_eq!(decode_base64(&encoded).unwrap(), png);
+        assert!(decode_base64("not!valid@b64").is_err());
+        assert!(decode_base64("abc").is_err());
+    }
 }

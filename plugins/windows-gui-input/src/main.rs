@@ -2245,6 +2245,8 @@ fn main() {
                 | "type_text"
                 | "set_clipboard_text"
                 | "get_clipboard_text"
+                | "input_batch"
+                | "guarded_batch"
         )
     {
         // Obvious local operator terminal indication (never logs typed text or args).
