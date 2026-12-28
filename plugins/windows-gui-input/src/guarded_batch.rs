@@ -1,0 +1,1027 @@
+﻿use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::backend::{NonInterferencePreflight, UiaPreflightOutcome, VerifiedTarget};
+use crate::policy::TargetWindowSpec;
+use crate::uia::{
+    UiaControlSelector, UiaInvokeObserveOpts, UiaObservedNode, UiaSetValueObserveOpts,
+};
+use crate::{
+    handle_focus_window, handle_key_press, handle_mouse_click, handle_set_clipboard_text,
+    handle_uia_set_value, InputBackend, LocalOperatorSession,
+};
+
+pub const MAX_GUARDED_BATCH_STEPS: usize = 16;
+pub const MAX_GUARDED_BATCH_TOTAL_MS: u64 = 30_000;
+pub const DEFAULT_GUARDED_BATCH_TOTAL_MS: u64 = 15_000;
+pub const MAX_GUARDED_STEP_DELAY_MS: u64 = 5_000;
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 100;
+pub const MIN_POLL_INTERVAL_MS: u64 = 25;
+pub const MAX_POLL_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 3_000;
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_OBSERVE_MAX_NODES: usize = 40;
+pub const DEFAULT_OBSERVE_MAX_CHARS: usize = 4_000;
+
+const DEFAULT_EXCLUDE_NAMES: &[&str] = &["Stop", "Steer", "Cancel"];
+
+const ALLOWED_STEP_OPS: &[&str] = &[
+    "assert_window",
+    "assert_control_value",
+    "focus_window",
+    "set_clipboard_text",
+    "uia_set_value",
+    "mouse_click",
+    "key_press",
+    "wait_control_value",
+    "wait_control_ready",
+    "uia_invoke_guarded",
+    "observe_window",
+    "observe_control_value",
+];
+
+#[derive(Debug, Clone)]
+struct GuardedStep {
+    op: String,
+    args: Map<String, Value>,
+    delay_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct WindowGuard {
+    title_exact: Option<String>,
+    title_contains: Option<String>,
+}
+
+impl WindowGuard {
+    fn check(&self, vt: &VerifiedTarget) -> Result<(), String> {
+        if let Some(ref exact) = self.title_exact {
+            if vt.title != *exact {
+                return Err(format!(
+                    "window title mismatch: expected exact '{exact}', actual '{}'",
+                    vt.title
+                ));
+            }
+        }
+        if let Some(ref sub) = self.title_contains {
+            if !vt.title.contains(sub.as_str()) {
+                return Err(format!(
+                    "window title mismatch: expected substring '{sub}', actual '{}'",
+                    vt.title
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_exclude_names(obj: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let Some(raw) = obj.get("exclude_names") else {
+        return Ok(DEFAULT_EXCLUDE_NAMES.iter().map(|s| s.to_string()).collect());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "'exclude_names' must be an array of strings".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "'exclude_names' entries must be strings".to_string())?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn name_is_excluded(name: &str, exclude_names: &[String]) -> bool {
+    let trimmed = name.trim();
+    exclude_names
+        .iter()
+        .any(|ex| trimmed.eq_ignore_ascii_case(ex.trim()))
+}
+
+fn parse_selector(obj: &Map<String, Value>, key: &str, ctx: &str) -> Result<UiaControlSelector, String> {
+    let raw = obj
+        .get(key)
+        .ok_or_else(|| format!("{ctx} requires '{key}' object"))?;
+    let sel: UiaControlSelector = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("{ctx} invalid '{key}': {e}"))?;
+    sel.validate()?;
+    Ok(sel)
+}
+
+fn parse_step_timeout_ms(obj: &Map<String, Value>, default_ms: u64) -> Result<u64, String> {
+    let raw = obj.get("timeout_ms").and_then(Value::as_u64).unwrap_or(default_ms);
+    if raw > MAX_WAIT_TIMEOUT_MS {
+        return Err(format!("step timeout_ms must be <= {MAX_WAIT_TIMEOUT_MS}"));
+    }
+    Ok(raw)
+}
+
+fn parse_step_poll_ms(obj: &Map<String, Value>, default_ms: u64) -> Result<u64, String> {
+    let raw = obj
+        .get("poll_interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(default_ms);
+    if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&raw) {
+        return Err(format!(
+            "poll_interval_ms must be between {MIN_POLL_INTERVAL_MS} and {MAX_POLL_INTERVAL_MS}"
+        ));
+    }
+    Ok(raw)
+}
+
+fn check_session_and_target(
+    backend: &dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    target: &TargetWindowSpec,
+    guard: &WindowGuard,
+    require_foreground: bool,
+) -> Result<VerifiedTarget, String> {
+    let session = session_loader();
+    let require_native = !backend.is_mock() || session.native_execution_allowed;
+    session.check_authorized_for_target(target, require_native)?;
+    let vt = backend.verify_session_and_target(target)?;
+    guard.check(&vt)?;
+    if require_foreground {
+        let fg = backend.verify_desktop_foreground()?;
+        match fg {
+            Some(f) if f.hwnd == target.hwnd && f.pid == target.expected_pid => {}
+            Some(f) => {
+                return Err(format!(
+                    "foreground changed: expected hwnd={} pid={}, actual hwnd={} pid={}",
+                    target.hwnd, target.expected_pid, f.hwnd, f.pid
+                ));
+            }
+            None => return Err("no foreground window available".to_string()),
+        }
+    }
+    Ok(vt)
+}
+
+fn remaining_ms(batch_deadline: Instant) -> Result<u64, String> {
+    let now = Instant::now();
+    if now >= batch_deadline {
+        return Err("guarded_batch exceeded max_total_ms deadline".to_string());
+    }
+    Ok(batch_deadline.duration_since(now).as_millis() as u64)
+}
+
+fn value_matches(obs_exact: bool, obs_lf: bool, normalize_lf: bool) -> bool {
+    if normalize_lf {
+        obs_exact || obs_lf
+    } else {
+        obs_exact
+    }
+}
+
+fn matching_ready_node<'a>(
+    nodes: &'a [UiaObservedNode],
+    selector: &UiaControlSelector,
+    exclude_names: &[String],
+    require_enabled: bool,
+) -> Result<Option<&'a UiaObservedNode>, String> {
+    let mut matches: Vec<&UiaObservedNode> = Vec::new();
+    for n in nodes {
+        if !n.role.eq_ignore_ascii_case(selector.role.trim()) {
+            continue;
+        }
+        if let Some(ref want_name) = selector.name {
+            if n.name.as_deref() != Some(want_name.as_str()) {
+                continue;
+            }
+        }
+        matches.push(n);
+    }
+    if matches.len() > 1 {
+        return Err(format!(
+            "ambiguous control match for selector (found {} matching nodes)",
+            matches.len()
+        ));
+    }
+    let Some(node) = matches.first().copied() else {
+        return Ok(None);
+    };
+    let node_name = node.name.as_deref().unwrap_or("");
+    if name_is_excluded(node_name, exclude_names) {
+        return Ok(None);
+    }
+    if require_enabled && !node.is_enabled {
+        return Ok(None);
+    }
+    Ok(Some(node))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_failure(
+    backend: &dyn InputBackend,
+    target: &TargetWindowSpec,
+    status: &'static str,
+    started: Instant,
+    total_steps: usize,
+    completed_steps: Vec<Value>,
+    failed_idx: usize,
+    failed_op: &str,
+    mutated: bool,
+    submission_attempted: bool,
+    error: String,
+    last_observation: Option<Value>,
+) -> Value {
+    let mut out = json!({
+        "backend": backend.backend_kind(),
+        "op": "guarded_batch",
+        "completed": false,
+        "status": status,
+        "atomic": false,
+        "operator_input_blocking": false,
+        "mutated": mutated,
+        "submission_attempted": submission_attempted,
+        "target": { "hwnd": target.hwnd, "expected_pid": target.expected_pid },
+        "batch_elapsed_ms": started.elapsed().as_millis() as u64,
+        "total_steps": total_steps,
+        "completed_count": completed_steps.len(),
+        "completed_steps": completed_steps,
+        "failed_step_index": failed_idx,
+        "failed_op": failed_op,
+        "error": error
+    });
+    if let Some(obs) = last_observation {
+        out["observation"] = obs;
+    }
+    out
+}
+
+pub fn handle_guarded_batch(
+    backend: &mut dyn InputBackend,
+    session_loader: &dyn Fn() -> LocalOperatorSession,
+    args: &Value,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let target_val = args
+        .get("target")
+        .ok_or_else(|| "guarded_batch requires explicit 'target' object with hwnd and expected_pid".to_string())?;
+    let target: TargetWindowSpec = serde_json::from_value(target_val.clone())
+        .map_err(|e| format!("guarded_batch invalid 'target': {e}"))?;
+
+    let window_guard = WindowGuard {
+        title_exact: args
+            .get("target_title_exact")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        title_contains: args
+            .get("target_title_contains")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    };
+
+    let max_total_ms = args
+        .get("max_total_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_GUARDED_BATCH_TOTAL_MS);
+    if max_total_ms == 0 || max_total_ms > MAX_GUARDED_BATCH_TOTAL_MS {
+        return Err(format!(
+            "guarded_batch max_total_ms must be between 1 and {MAX_GUARDED_BATCH_TOTAL_MS}"
+        ));
+    }
+    let default_poll_ms = args
+        .get("poll_interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+    if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&default_poll_ms) {
+        return Err(format!(
+            "guarded_batch poll_interval_ms must be between {MIN_POLL_INTERVAL_MS} and {MAX_POLL_INTERVAL_MS}"
+        ));
+    }
+
+    let steps_raw = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "guarded_batch requires non-empty 'steps' array".to_string())?;
+    if steps_raw.is_empty() || steps_raw.len() > MAX_GUARDED_BATCH_STEPS {
+        return Err(format!(
+            "guarded_batch 'steps' must contain between 1 and {MAX_GUARDED_BATCH_STEPS} entries"
+        ));
+    }
+
+    let mut validated: Vec<GuardedStep> = Vec::with_capacity(steps_raw.len());
+    for (idx, item) in steps_raw.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("guarded_batch step {idx} must be a JSON object"))?;
+        let op = obj
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("guarded_batch step {idx} missing required string 'op'"))?;
+        if !ALLOWED_STEP_OPS.contains(&op) {
+            return Err(format!(
+                "guarded_batch step {idx} unsupported op '{op}' (allowed: {})",
+                ALLOWED_STEP_OPS.join(", ")
+            ));
+        }
+        let delay_ms = match obj.get("delay_ms") {
+            None | Some(Value::Null) => 0,
+            Some(v) => {
+                let d = v.as_u64().ok_or_else(|| {
+                    format!("guarded_batch step {idx} 'delay_ms' must be a non-negative integer")
+                })?;
+                if d > MAX_GUARDED_STEP_DELAY_MS {
+                    return Err(format!(
+                        "guarded_batch step {idx} 'delay_ms' must be <= {MAX_GUARDED_STEP_DELAY_MS}"
+                    ));
+                }
+                d
+            }
+        };
+        let mut args_map = match obj.get("args") {
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => return Err(format!("guarded_batch step {idx} 'args' must be a JSON object")),
+            None => obj.clone(),
+        };
+        args_map.remove("op");
+        args_map.remove("delay_ms");
+        validated.push(GuardedStep {
+            op: op.to_string(),
+            args: args_map,
+            delay_ms,
+        });
+    }
+
+    let batch_deadline = started + Duration::from_millis(max_total_ms);
+    if let Err(err) = check_session_and_target(backend, session_loader, &target, &window_guard, false) {
+        return Ok(build_failure(
+            backend,
+            &target,
+            "session_denied",
+            started,
+            validated.len(),
+            vec![],
+            0,
+            &validated[0].op,
+            false,
+            false,
+            err,
+            None,
+        ));
+    }
+
+    let total_steps = validated.len();
+    let mut completed_steps: Vec<Value> = Vec::with_capacity(total_steps);
+    let mut mutated = false;
+    let mut submission_attempted = false;
+    let mut last_observation: Option<Value> = None;
+
+    for (idx, step) in validated.into_iter().enumerate() {
+        let step_started = Instant::now();
+        let ctx = format!("guarded_batch step {idx} ({})", step.op);
+
+        if let Err(err) = remaining_ms(batch_deadline) {
+            let status = if submission_attempted {
+                "uncertain_mutation"
+            } else if mutated {
+                "partial_failure"
+            } else {
+                "timed_out"
+            };
+            return Ok(build_failure(
+                backend,
+                &target,
+                status,
+                started,
+                total_steps,
+                completed_steps,
+                idx,
+                &step.op,
+                mutated,
+                submission_attempted,
+                err,
+                last_observation,
+            ));
+        }
+
+        let req_fg = step
+            .args
+            .get("require_foreground")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Err(err) =
+            check_session_and_target(backend, session_loader, &target, &window_guard, req_fg)
+        {
+            let status = if submission_attempted {
+                "uncertain_mutation"
+            } else if mutated {
+                "partial_failure"
+            } else {
+                "failed_before_mutation"
+            };
+            return Ok(build_failure(
+                backend,
+                &target,
+                status,
+                started,
+                total_steps,
+                completed_steps,
+                idx,
+                &step.op,
+                mutated,
+                submission_attempted,
+                err,
+                last_observation,
+            ));
+        }
+        let step_outcome: Result<(Value, u32), (String, &'static str)> = match step.op.as_str() {
+            "assert_window" => {
+                let sg = WindowGuard {
+                    title_exact: step
+                        .args
+                        .get("title_exact")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    title_contains: step
+                        .args
+                        .get("title_contains")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                };
+                match check_session_and_target(backend, session_loader, &target, &sg, req_fg) {
+                    Ok(vt) => Ok((
+                        json!({
+                            "hwnd": vt.hwnd,
+                            "pid": vt.pid,
+                            "title": vt.title,
+                            "class_name": vt.class_name
+                        }),
+                        1,
+                    )),
+                    Err(e) => Err((e, "failed_before_mutation")),
+                }
+            }
+            "assert_control_value" | "wait_control_value" => {
+                let is_wait = step.op == "wait_control_value";
+                let selector = parse_selector(&step.args, "selector", &ctx)?;
+                let expected = step
+                    .args
+                    .get("expected_value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{ctx} requires string 'expected_value'"))?;
+                let normalize_lf = step
+                    .args
+                    .get("normalize_line_endings")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let timeout_ms = parse_step_timeout_ms(
+                    &step.args,
+                    if is_wait { DEFAULT_WAIT_TIMEOUT_MS } else { 0 },
+                )?;
+                let poll_ms = parse_step_poll_ms(&step.args, default_poll_ms)?;
+                let step_deadline = if is_wait {
+                    (Instant::now() + Duration::from_millis(timeout_ms)).min(batch_deadline)
+                } else {
+                    batch_deadline
+                };
+                let mut attempts: u32 = 0;
+                loop {
+                    attempts += 1;
+                    if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
+                        break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
+                    }
+                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let obs = backend.observe_uia_control_value_fresh(
+                        &target,
+                        &selector,
+                        expected,
+                        &UiaSetValueObserveOpts { timeout_ms: obs_timeout },
+                    );
+                    if obs.status == "ok"
+                        && value_matches(obs.exact_match, obs.normalized_lf_match, normalize_lf)
+                    {
+                        let v = serde_json::to_value(&obs).unwrap_or_else(|_| json!({}));
+                        last_observation = Some(v.clone());
+                        break Ok((v, attempts));
+                    }
+                    if !is_wait || Instant::now() >= step_deadline {
+                        let status = if submission_attempted {
+                            "uncertain_mutation"
+                        } else if mutated {
+                            "partial_failure"
+                        } else {
+                            "failed_before_mutation"
+                        };
+                        break Err((
+                            format!(
+                                "{ctx} predicate not satisfied (status={}, exact_match={}, normalized_lf_match={}, expected_bytes={}, actual_bytes={:?})",
+                                obs.status,
+                                obs.exact_match,
+                                obs.normalized_lf_match,
+                                obs.expected_utf8_bytes,
+                                obs.actual_utf8_bytes
+                            ),
+                            status,
+                        ));
+                    }
+                    let sleep_ms = (step_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64)
+                        .min(poll_ms);
+                    if sleep_ms > 0 {
+                        thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
+            }
+            "wait_control_ready" => {
+                let selector = parse_selector(&step.args, "selector", &ctx)?;
+                let exclude_names = parse_exclude_names(&step.args)?;
+                let require_enabled = step
+                    .args
+                    .get("require_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let timeout_ms = parse_step_timeout_ms(&step.args, DEFAULT_WAIT_TIMEOUT_MS)?;
+                let poll_ms = parse_step_poll_ms(&step.args, default_poll_ms)?;
+                let step_deadline = (Instant::now() + Duration::from_millis(timeout_ms)).min(batch_deadline);
+                let mut attempts: u32 = 0;
+                loop {
+                    attempts += 1;
+                    if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
+                        break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
+                    }
+                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let obs = backend.observe_uia_window_summary_fresh(
+                        &target,
+                        &UiaInvokeObserveOpts {
+                            max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+                            max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+                            interactive_only: false,
+                            roles: vec![selector.role.clone()],
+                            name_contains: None,
+                            timeout_ms: obs_timeout,
+                        },
+                    );
+                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, require_enabled) {
+                        Ok(Some(node)) => {
+                            break Ok((
+                                json!({
+                                    "ready": true,
+                                    "role": node.role,
+                                    "name": node.name,
+                                    "is_enabled": node.is_enabled
+                                }),
+                                attempts,
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
+                        }
+                    }
+                    if Instant::now() >= step_deadline {
+                        break Err((
+                            format!("{ctx} timed out after {timeout_ms}ms waiting for enabled non-excluded control"),
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                        ));
+                    }
+                    let sleep_ms = (step_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64)
+                        .min(poll_ms);
+                    if sleep_ms > 0 {
+                        thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
+            }
+            "focus_window" => {
+                let mut merged = step.args.clone();
+                merged.insert("hwnd".to_string(), json!(target.hwnd));
+                merged.insert("expected_pid".to_string(), json!(target.expected_pid));
+                match handle_focus_window(backend, session_loader, &Value::Object(merged)) {
+                    Ok(res) => {
+                        mutated = true;
+                        Ok((res, 1))
+                    }
+                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
+            }
+            "set_clipboard_text" => {
+                match handle_set_clipboard_text(backend, session_loader, &Value::Object(step.args.clone())) {
+                    Ok(res) => {
+                        mutated = true;
+                        Ok((res, 1))
+                    }
+                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
+            }
+            "uia_set_value" => {
+                let mut merged = step.args.clone();
+                merged.insert("target".to_string(), target_val.clone());
+                match handle_uia_set_value(backend, session_loader, &Value::Object(merged)) {
+                    Ok(res) => {
+                        mutated = true;
+                        Ok((res, 1))
+                    }
+                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
+            }
+            "mouse_click" => {
+                let mut merged = step.args.clone();
+                merged.insert("target".to_string(), target_val.clone());
+                match handle_mouse_click(backend, session_loader, &Value::Object(merged)) {
+                    Ok(res) => {
+                        mutated = true;
+                        Ok((res, 1))
+                    }
+                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
+            }
+            "key_press" => {
+                if let Some(expected_clip) = step.args.get("expected_clipboard_text").and_then(Value::as_str) {
+                    let clip_err = match backend.get_clipboard_text() {
+                        Ok(Some(actual)) if actual == expected_clip => None,
+                        Ok(Some(_)) => Some("clipboard text changed before key_press".to_string()),
+                        Ok(None) => Some("clipboard is empty before key_press".to_string()),
+                        Err(e) => Some(format!("clipboard check failed before key_press: {e}")),
+                    };
+                    if let Some(msg) = clip_err {
+                        return Ok(build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            msg,
+                            last_observation,
+                        ));
+                    }
+                }
+                let mut merged = step.args.clone();
+                merged.remove("expected_clipboard_text");
+                merged.insert("target".to_string(), target_val.clone());
+                match handle_key_press(backend, session_loader, &Value::Object(merged)) {
+                    Ok(res) => {
+                        mutated = true;
+                        Ok((res, 1))
+                    }
+                    Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
+                }
+            }
+            "uia_invoke_guarded" => {
+                let selector = parse_selector(&step.args, "selector", &ctx)?;
+                let exclude_names = parse_exclude_names(&step.args)?;
+                let require_enabled = step
+                    .args
+                    .get("require_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let timeout_ms = parse_step_timeout_ms(&step.args, DEFAULT_WAIT_TIMEOUT_MS)?;
+                let poll_ms = parse_step_poll_ms(&step.args, default_poll_ms)?;
+                let normalize_lf = step
+                    .args
+                    .get("normalize_line_endings")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let verify_draft_sel = if step
+                    .args
+                    .get("verify_draft_selector")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    Some(parse_selector(&step.args, "verify_draft_selector", &ctx)?)
+                } else {
+                    None
+                };
+                let verify_draft_val = step.args.get("verify_draft_value").and_then(Value::as_str);
+
+                let step_deadline = (Instant::now() + Duration::from_millis(timeout_ms)).min(batch_deadline);
+                let mut attempts: u32 = 0;
+                let ready_node = loop {
+                    attempts += 1;
+                    if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
+                        break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
+                    }
+                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let obs = backend.observe_uia_window_summary_fresh(
+                        &target,
+                        &UiaInvokeObserveOpts {
+                            max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+                            max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+                            interactive_only: false,
+                            roles: vec![selector.role.clone()],
+                            name_contains: None,
+                            timeout_ms: obs_timeout,
+                        },
+                    );
+                    match matching_ready_node(&obs.nodes, &selector, &exclude_names, require_enabled) {
+                        Ok(Some(node)) => break Ok(node.clone()),
+                        Ok(None) => {}
+                        Err(e) => {
+                            break Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" }));
+                        }
+                    }
+                    if Instant::now() >= step_deadline {
+                        break Err((
+                            format!("{ctx} refused: no enabled non-excluded control matched before {timeout_ms}ms"),
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                        ));
+                    }
+                    let sleep_ms = (step_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64)
+                        .min(poll_ms);
+                    if sleep_ms > 0 {
+                        thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                };
+                let ready_node = match ready_node {
+                    Ok(n) => n,
+                    Err((e, st)) => {
+                        return Ok(build_failure(
+                            backend,
+                            &target,
+                            st,
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            e,
+                            last_observation,
+                        ));
+                    }
+                };
+
+                if let (Some(dsel), Some(dval)) = (verify_draft_sel.as_ref(), verify_draft_val) {
+                    let obs_timeout = remaining_ms(batch_deadline).unwrap_or(500).clamp(100, 3_000);
+                    let obs = backend.observe_uia_control_value_fresh(
+                        &target,
+                        dsel,
+                        dval,
+                        &UiaSetValueObserveOpts { timeout_ms: obs_timeout },
+                    );
+                    if !(obs.status == "ok"
+                        && value_matches(obs.exact_match, obs.normalized_lf_match, normalize_lf))
+                    {
+                        return Ok(build_failure(
+                            backend,
+                            &target,
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                            started,
+                            total_steps,
+                            completed_steps,
+                            idx,
+                            &step.op,
+                            mutated,
+                            submission_attempted,
+                            format!(
+                                "{ctx} refused: draft mismatch right before invoke (status={}, exact_match={}, normalized_lf_match={})",
+                                obs.status, obs.exact_match, obs.normalized_lf_match
+                            ),
+                            Some(serde_json::to_value(&obs).unwrap_or_else(|_| json!({}))),
+                        ));
+                    }
+                }
+
+                if let Err(e) = check_session_and_target(backend, session_loader, &target, &window_guard, req_fg) {
+                    return Ok(build_failure(
+                        backend,
+                        &target,
+                        if mutated { "partial_failure" } else { "failed_before_mutation" },
+                        started,
+                        total_steps,
+                        completed_steps,
+                        idx,
+                        &step.op,
+                        mutated,
+                        submission_attempted,
+                        e,
+                        last_observation,
+                    ));
+                }
+
+                let ready_name = ready_node.name.as_deref().unwrap_or("");
+                if name_is_excluded(ready_name, &exclude_names) {
+                    return Ok(build_failure(
+                        backend,
+                        &target,
+                        if mutated { "partial_failure" } else { "failed_before_mutation" },
+                        started,
+                        total_steps,
+                        completed_steps,
+                        idx,
+                        &step.op,
+                        mutated,
+                        submission_attempted,
+                        format!("{ctx} refused excluded control '{ready_name}'"),
+                        last_observation,
+                    ));
+                }
+
+                let invoke_sel = UiaControlSelector {
+                    role: ready_node.role.clone(),
+                    name: ready_node.name.clone().or_else(|| selector.name.clone()),
+                    automation_id: selector.automation_id.clone(),
+                    expected_bounds_px: selector.expected_bounds_px,
+                    expected_runtime_id: selector.expected_runtime_id.clone(),
+                };
+                let preflight = NonInterferencePreflight::default();
+                let require_native = !backend.is_mock() || session_loader().native_execution_allowed;
+                let recheck = || -> Result<(), String> {
+                    let s = session_loader();
+                    s.check_authorized_for_target(&target, require_native)?;
+                    Ok(())
+                };
+                let inv_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                submission_attempted = true;
+                match backend.uia_invoke(&target, &invoke_sel, inv_timeout, &preflight, &recheck) {
+                    Ok(UiaPreflightOutcome::Executed((_vt, was_fg, outcome))) => {
+                        mutated = true;
+                        Ok((
+                            json!({
+                                "invoked": true,
+                                "was_foreground": was_fg,
+                                "control_name": ready_node.name,
+                                "control_role": ready_node.role,
+                                "outcome": outcome
+                            }),
+                            attempts,
+                        ))
+                    }
+                    Ok(UiaPreflightOutcome::Denied(denial)) => {
+                        submission_attempted = false;
+                        Err((
+                            format!("{ctx} denied by preflight: {}", denial.reason),
+                            if mutated { "partial_failure" } else { "failed_before_mutation" },
+                        ))
+                    }
+                    Err(e) => {
+                        mutated = true;
+                        Err((
+                            format!("{ctx} invoke failed after dispatch attempt (no auto-retry): {e}"),
+                            "uncertain_mutation",
+                        ))
+                    }
+                }
+            }
+            "observe_window" => {
+                let max_nodes = step
+                    .args
+                    .get("max_nodes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 200) as usize)
+                    .unwrap_or(DEFAULT_OBSERVE_MAX_NODES);
+                let max_chars = step
+                    .args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(64, 16_000) as usize)
+                    .unwrap_or(DEFAULT_OBSERVE_MAX_CHARS);
+                let interactive_only = step
+                    .args
+                    .get("interactive_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let obs_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                let obs = backend.observe_uia_window_summary_fresh(
+                    &target,
+                    &UiaInvokeObserveOpts {
+                        max_nodes,
+                        max_chars,
+                        interactive_only,
+                        roles: vec![],
+                        name_contains: None,
+                        timeout_ms: obs_timeout,
+                    },
+                );
+                let v = serde_json::to_value(&obs).unwrap_or_else(|_| json!({}));
+                last_observation = Some(v.clone());
+                Ok((v, 1))
+            }
+            "observe_control_value" => {
+                let selector = parse_selector(&step.args, "selector", &ctx)?;
+                let expected = step
+                    .args
+                    .get("expected_value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let obs_timeout = remaining_ms(batch_deadline).unwrap_or(1_000).clamp(100, 5_000);
+                let obs = backend.observe_uia_control_value_fresh(
+                    &target,
+                    &selector,
+                    expected,
+                    &UiaSetValueObserveOpts { timeout_ms: obs_timeout },
+                );
+                let v = serde_json::to_value(&obs).unwrap_or_else(|_| json!({}));
+                last_observation = Some(v.clone());
+                Ok((v, 1))
+            }
+            _ => unreachable!(),
+        };
+
+        match step_outcome {
+            Ok((res, attempts)) => {
+                completed_steps.push(json!({
+                    "index": idx,
+                    "op": step.op,
+                    "elapsed_ms": step_started.elapsed().as_millis() as u64,
+                    "poll_attempts": attempts,
+                    "result": res
+                }));
+                if step.delay_ms > 0 && idx + 1 < total_steps {
+                    let rem = remaining_ms(batch_deadline).unwrap_or(0);
+                    let wait_ms = rem.min(step.delay_ms);
+                    if wait_ms > 0 {
+                        thread::sleep(Duration::from_millis(wait_ms));
+                    }
+                }
+            }
+            Err((err, status)) => {
+                return Ok(build_failure(
+                    backend,
+                    &target,
+                    status,
+                    started,
+                    total_steps,
+                    completed_steps,
+                    idx,
+                    &step.op,
+                    mutated,
+                    submission_attempted,
+                    err,
+                    last_observation,
+                ));
+            }
+        }
+    }
+
+    let mut out = json!({
+        "backend": backend.backend_kind(),
+        "op": "guarded_batch",
+        "completed": true,
+        "status": "completed",
+        "atomic": false,
+        "operator_input_blocking": false,
+        "mutated": mutated,
+        "submission_attempted": submission_attempted,
+        "target": { "hwnd": target.hwnd, "expected_pid": target.expected_pid },
+        "batch_elapsed_ms": started.elapsed().as_millis() as u64,
+        "total_steps": total_steps,
+        "completed_count": completed_steps.len(),
+        "completed_steps": completed_steps
+    });
+    if let Some(obs) = last_observation {
+        out["observation"] = obs;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockInputBackend;
+
+    fn mock_session() -> LocalOperatorSession {
+        LocalOperatorSession::from_raw(
+            Some("1"),
+            None,
+            None,
+            Some("100"),
+            Some("4242"),
+            Some("2000"),
+            None,
+            1000,
+        )
+    }
+
+    #[test]
+    fn guarded_batch_rejects_bad_op_and_bounds() {
+        let mut backend = MockInputBackend::new(false, None);
+        let bad_op = json!({
+            "target": { "hwnd": 100, "expected_pid": 4242 },
+            "steps": [{ "op": "not_a_real_op" }]
+        });
+        assert!(handle_guarded_batch(&mut backend, &mock_session, &bad_op).is_err());
+
+        let bad_delay = json!({
+            "target": { "hwnd": 100, "expected_pid": 4242 },
+            "steps": [{ "op": "assert_window", "delay_ms": 99_999 }]
+        });
+        assert!(handle_guarded_batch(&mut backend, &mock_session, &bad_delay).is_err());
+    }
+
+    #[test]
+    fn guarded_batch_excludes_stop_steer_cancel_by_default() {
+        let excl: Vec<String> = DEFAULT_EXCLUDE_NAMES.iter().map(|s| s.to_string()).collect();
+        assert!(name_is_excluded("Stop", &excl));
+        assert!(name_is_excluded("  steer ", &excl));
+        assert!(name_is_excluded("CANCEL", &excl));
+        assert!(!name_is_excluded("Send", &excl));
+        assert!(!name_is_excluded("Queue", &excl));
+    }
+}

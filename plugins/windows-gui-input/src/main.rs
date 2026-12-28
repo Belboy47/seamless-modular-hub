@@ -4,6 +4,7 @@
 //! Strictly separated from `windows_gui_read`. Never logs typed text.
 
 mod backend;
+mod guarded_batch;
 mod mock;
 mod policy;
 mod uia;
@@ -173,6 +174,7 @@ fn handle_op(
         "set_clipboard_text" => handle_set_clipboard_text(backend, session_loader, args),
         "get_clipboard_text" => handle_get_clipboard_text(backend, session_loader, args),
         "input_batch" => handle_input_batch(backend, session_loader, args),
+        "guarded_batch" => guarded_batch::handle_guarded_batch(backend, session_loader, args),
         "uia_set_value" => handle_uia_set_value(backend, session_loader, args),
         "uia_invoke" => handle_uia_invoke(backend, session_loader, args),
         "uia_toggle" => handle_uia_toggle(backend, session_loader, args),
