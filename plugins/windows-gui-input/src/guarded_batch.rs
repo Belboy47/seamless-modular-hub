@@ -27,6 +27,69 @@ pub const DEFAULT_OBSERVE_MAX_CHARS: usize = 4_000;
 
 const DEFAULT_EXCLUDE_NAMES: &[&str] = &["Stop", "Steer", "Cancel"];
 
+pub const SESSION_TX_MUTEX_NAME: &str = "Local\\smh_gui_tx_session";
+const SESSION_GLOBAL_OPS: &[&str] = &["focus_window", "set_clipboard_text", "key_press", "mouse_click"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxMutexScope {
+    Session,
+    Target,
+}
+
+impl TxMutexScope {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let Some(raw) = args.get("tx_mutex_scope") else {
+            return Ok(Self::Session);
+        };
+        let Some(s) = raw.as_str() else {
+            return Err("guarded_batch 'tx_mutex_scope' must be 'session' or 'target'".to_string());
+        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "session" => Ok(Self::Session),
+            "target" => Ok(Self::Target),
+            other => Err(format!(
+                "guarded_batch invalid tx_mutex_scope '{other}' (expected 'session' or 'target')"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Target => "target",
+        }
+    }
+
+    fn mutex_name(self, target: &TargetWindowSpec) -> String {
+        match self {
+            Self::Session => SESSION_TX_MUTEX_NAME.to_string(),
+            Self::Target => format!("Local\\smh_gui_tx_{}_{}", target.hwnd, target.expected_pid),
+        }
+    }
+}
+
+fn batch_uses_session_global_input(steps: &[GuardedStep]) -> bool {
+    steps.iter().any(|s| SESSION_GLOBAL_OPS.contains(&s.op.as_str()))
+}
+
+#[cfg(windows)]
+mod clipboard_seq {
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    pub fn current() -> Option<u32> {
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+}
+
+#[cfg(not(windows))]
+mod clipboard_seq {
+    pub fn current() -> Option<u32> {
+        None
+    }
+}
+
 const ALLOWED_STEP_OPS: &[&str] = &[
     "assert_window",
     "assert_control_value",
@@ -467,6 +530,7 @@ pub fn handle_guarded_batch(
     }
 
     let use_tx_mutex = args.get("use_tx_mutex").and_then(Value::as_bool).unwrap_or(false);
+    let tx_mutex_scope = TxMutexScope::parse(args)?;
     let tx_mutex_timeout_ms = args
         .get("tx_mutex_timeout_ms")
         .and_then(Value::as_u64)
@@ -480,30 +544,47 @@ pub fn handle_guarded_batch(
         .get("observe_on_failure")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let _tx_guard = if use_tx_mutex {
-        let mname = format!("Local\\smh_gui_tx_{}_{}", target.hwnd, target.expected_pid);
-        match tx_mutex::TxMutexGuard::acquire(&mname, tx_mutex_timeout_ms) {
+    let uses_session_global_input = batch_uses_session_global_input(&validated);
+    let mut tx_abandoned_recovered = false;
+    let tx_mutex_name = if use_tx_mutex {
+        Some(tx_mutex_scope.mutex_name(&target))
+    } else {
+        None
+    };
+    let _tx_guard = if let Some(ref mname) = tx_mutex_name {
+        match tx_mutex::TxMutexGuard::acquire(mname, tx_mutex_timeout_ms) {
             Ok(g) => {
-                if g.abandoned_recovered && fail_on_abandoned {
-                    return Ok(build_failure(
-                        backend,
-                        &target,
-                        "tx_abandoned",
-                        started,
-                        validated.len(),
-                        vec![],
-                        0,
-                        &validated[0].op,
-                        false,
-                        false,
-                        "previous transaction mutex owner exited abnormally (WAIT_ABANDONED); failing closed".to_string(),
-                        None,
-                    ));
+                if g.abandoned_recovered {
+                    if fail_on_abandoned {
+                        let mut fail = build_failure(
+                            backend,
+                            &target,
+                            "tx_abandoned",
+                            started,
+                            validated.len(),
+                            vec![],
+                            0,
+                            &validated[0].op,
+                            false,
+                            false,
+                            format!(
+                                "previous {}-scoped transaction mutex owner exited abnormally (WAIT_ABANDONED); failing closed",
+                                tx_mutex_scope.as_str()
+                            ),
+                            None,
+                        );
+                        fail["tx_mutex_scope"] = json!(tx_mutex_scope.as_str());
+                        fail["tx_mutex_name"] = json!(mname);
+                        fail["tx_abandoned_recovered"] = json!(true);
+                        fail["uses_session_global_input"] = json!(uses_session_global_input);
+                        return Ok(fail);
+                    }
+                    tx_abandoned_recovered = true;
                 }
                 Some(g)
             }
             Err(code) => {
-                return Ok(build_failure(
+                let mut fail = build_failure(
                     backend,
                     &target,
                     if code == "tx_mutex_busy" { "tx_busy" } else { "session_denied" },
@@ -514,9 +595,16 @@ pub fn handle_guarded_batch(
                     &validated[0].op,
                     false,
                     false,
-                    format!("failed to acquire local transaction mutex ({code})"),
+                    format!(
+                        "failed to acquire {}-scoped local transaction mutex ({code})",
+                        tx_mutex_scope.as_str()
+                    ),
                     None,
-                ));
+                );
+                fail["tx_mutex_scope"] = json!(tx_mutex_scope.as_str());
+                fail["tx_mutex_name"] = json!(mname);
+                fail["uses_session_global_input"] = json!(uses_session_global_input);
+                return Ok(fail);
             }
         }
     } else {
@@ -546,6 +634,7 @@ pub fn handle_guarded_batch(
     let mut mutated = false;
     let mut submission_attempted = false;
     let mut last_observation: Option<Value> = None;
+    let mut expected_clipboard_seq: Option<u32> = None;
 
     for (idx, step) in validated.into_iter().enumerate() {
         let step_started = Instant::now();
@@ -780,8 +869,12 @@ pub fn handle_guarded_batch(
             }
             "set_clipboard_text" => {
                 match handle_set_clipboard_text(backend, session_loader, &Value::Object(step.args.clone())) {
-                    Ok(res) => {
+                    Ok(mut res) => {
                         mutated = true;
+                        expected_clipboard_seq = clipboard_seq::current();
+                        if let Some(seq) = expected_clipboard_seq {
+                            res["clipboard_seq"] = json!(seq);
+                        }
                         Ok((res, 1))
                     }
                     Err(e) => Err((e, if mutated { "partial_failure" } else { "failed_before_mutation" })),
@@ -810,6 +903,47 @@ pub fn handle_guarded_batch(
                 }
             }
             "key_press" => {
+                let verify_clip_seq = step
+                    .args
+                    .get("verify_clipboard_seq")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if verify_clip_seq {
+                    if let (Some(exp_seq), Some(cur_seq)) = (expected_clipboard_seq, clipboard_seq::current()) {
+                        if cur_seq != exp_seq {
+                            let fail_obs = if observe_on_failure {
+                                let wobs = backend.observe_uia_window_summary_fresh(
+                                    &target,
+                                    &UiaInvokeObserveOpts {
+                                        max_nodes: DEFAULT_OBSERVE_MAX_NODES,
+                                        max_chars: DEFAULT_OBSERVE_MAX_CHARS,
+                                        interactive_only: false,
+                                        roles: vec![],
+                                        name_contains: None,
+                                        timeout_ms: 1_500,
+                                    },
+                                );
+                                Some(serde_json::to_value(&wobs).unwrap_or_else(|_| json!({})))
+                            } else {
+                                last_observation
+                            };
+                            return Ok(build_failure(
+                                backend,
+                                &target,
+                                if mutated { "partial_failure" } else { "failed_before_mutation" },
+                                started,
+                                total_steps,
+                                completed_steps,
+                                idx,
+                                &step.op,
+                                mutated,
+                                submission_attempted,
+                                format!("clipboard sequence changed before key_press (expected={exp_seq}, actual={cur_seq})"),
+                                fail_obs,
+                            ));
+                        }
+                    }
+                }
                 if let Some(expected_clip) = step.args.get("expected_clipboard_text").and_then(Value::as_str) {
                     let clip_err = match backend.get_clipboard_text() {
                         Ok(Some(actual)) if actual == expected_clip => None,
@@ -836,6 +970,7 @@ pub fn handle_guarded_batch(
                 }
                 let mut merged = step.args.clone();
                 merged.remove("expected_clipboard_text");
+                merged.remove("verify_clipboard_seq");
                 merged.insert("target".to_string(), target_val.clone());
                 match handle_key_press(backend, session_loader, &Value::Object(merged)) {
                     Ok(res) => {
@@ -1190,8 +1325,14 @@ pub fn handle_guarded_batch(
         "batch_elapsed_ms": started.elapsed().as_millis() as u64,
         "total_steps": total_steps,
         "completed_count": completed_steps.len(),
-        "completed_steps": completed_steps
+        "completed_steps": completed_steps,
+        "uses_session_global_input": uses_session_global_input
     });
+    if let Some(ref mname) = tx_mutex_name {
+        out["tx_mutex_scope"] = json!(tx_mutex_scope.as_str());
+        out["tx_mutex_name"] = json!(mname);
+        out["tx_abandoned_recovered"] = json!(tx_abandoned_recovered);
+    }
     if let Some(obs) = last_observation {
         out["observation"] = obs;
     }
@@ -1259,5 +1400,76 @@ mod tests {
         });
         let res = handle_guarded_batch(&mut backend, &mock_session, &req);
         assert!(res.is_err() || res.unwrap().get("status").and_then(Value::as_str) != Some("completed"));
+    }
+
+    #[test]
+    fn tx_mutex_scope_defaults_session_and_detects_global_ops() {
+        assert_eq!(TxMutexScope::parse(&json!({})).unwrap(), TxMutexScope::Session);
+        assert_eq!(
+            TxMutexScope::parse(&json!({ "tx_mutex_scope": "session" })).unwrap(),
+            TxMutexScope::Session
+        );
+        assert_eq!(
+            TxMutexScope::parse(&json!({ "tx_mutex_scope": "target" })).unwrap(),
+            TxMutexScope::Target
+        );
+        assert!(TxMutexScope::parse(&json!({ "tx_mutex_scope": "bogus" })).is_err());
+
+        let t1 = TargetWindowSpec { hwnd: 100, expected_pid: 4242, expected_title: None, expected_class: None, expected_bounds_px: None };
+        let t2 = TargetWindowSpec { hwnd: 200, expected_pid: 5353, expected_title: None, expected_class: None, expected_bounds_px: None };
+        assert_eq!(TxMutexScope::Session.mutex_name(&t1), SESSION_TX_MUTEX_NAME);
+        assert_eq!(TxMutexScope::Session.mutex_name(&t2), SESSION_TX_MUTEX_NAME);
+        assert_ne!(TxMutexScope::Target.mutex_name(&t1), TxMutexScope::Target.mutex_name(&t2));
+
+        let uia_only = vec![GuardedStep { op: "assert_window".to_string(), args: Map::new(), delay_ms: 0 }];
+        assert!(!batch_uses_session_global_input(&uia_only));
+        for op in SESSION_GLOBAL_OPS {
+            let s = vec![GuardedStep { op: (*op).to_string(), args: Map::new(), delay_ms: 0 }];
+            assert!(batch_uses_session_global_input(&s), "expected global op: {op}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tx_mutex_session_vs_target_and_abandoned() {
+        let suffix = std::process::id();
+        let sess_name = format!("Local\\smh_gui_tx_session_test_{suffix}");
+        let g1 = tx_mutex::TxMutexGuard::acquire(&sess_name, 100).expect("acquire g1");
+        assert!(!g1.abandoned_recovered);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = sess_name.clone();
+        std::thread::spawn(move || {
+            tx.send(tx_mutex::TxMutexGuard::acquire(&s2, 80).err()).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), Some("tx_mutex_busy"));
+        drop(g1);
+
+        let t_a = format!("Local\\smh_gui_tx_test_{suffix}_100_1");
+        let t_b = format!("Local\\smh_gui_tx_test_{suffix}_200_2");
+        let ga = tx_mutex::TxMutexGuard::acquire(&t_a, 100).expect("acquire ga");
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let tb_clone = t_b.clone();
+        std::thread::spawn(move || {
+            let gb = tx_mutex::TxMutexGuard::acquire(&tb_clone, 80);
+            tx2.send(gb.is_ok()).unwrap();
+        });
+        assert!(rx2.recv().unwrap());
+        drop(ga);
+
+        let ab_name = format!("Local\\smh_gui_tx_ab_test_{suffix}");
+        let ab_clone = ab_name.clone();
+        std::thread::spawn(move || {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            extern "system" {
+                fn CreateMutexW(attrs: *const core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+            }
+            let wide: Vec<u16> = OsStr::new(&ab_clone).encode_wide().chain(Some(0)).collect();
+            let _h = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        })
+        .join()
+        .unwrap();
+        let recovered = tx_mutex::TxMutexGuard::acquire(&ab_name, 100).expect("acquire abandoned");
+        assert!(recovered.abandoned_recovered);
     }
 }
