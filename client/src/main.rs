@@ -90,14 +90,29 @@ fn retryable(kind: io::ErrorKind) -> bool {
     )
 }
 
+fn record_rpc_response_sent(
+    ping_sent: &mut Option<std::time::Instant>,
+    last_ping: &mut std::time::Instant,
+    now: std::time::Instant,
+) {
+    // Flushing a valid RESP proves outbound link liveness and refreshes the hub's
+    // idle timer; clear any pre-CALL heartbeat deadline so a slow synchronous
+    // plugin call does not immediately self-disconnect on return.
+    if ping_sent.is_some() {
+        *ping_sent = None;
+    }
+    *last_ping = now;
+}
+
 fn delay(attempt: u32, seed: u64) -> Duration {
     let ceiling = 1000u64 << attempt.min(5);
     Duration::from_millis(ceiling / 2 + seed % (ceiling / 2 + 1))
 }
 
-fn exchange(
-    address: SocketAddr,
+fn exchange_endpoint(
+    raw_addr: Option<&str>,
     device: Option<&str>,
+    explicit_sni: Option<&str>,
     opts: ConnectOpts<'_>,
     registry: &mut plugins::PluginRegistry,
 ) -> io::Result<()> {
@@ -105,7 +120,31 @@ fn exchange(
     let jitter = std::collections::hash_map::RandomState::new();
     let mut attempt = 0u32;
     loop {
-        match session(address, device, opts, registry, &mut attempt) {
+        let resolved = match raw_addr {
+            Some(raw) => resolve_endpoint(raw),
+            None => Ok((([127, 0, 0, 1], 7878).into(), None)),
+        };
+        let (address, resolved_host) = match resolved {
+            Ok(pair) => pair,
+            Err(e) if device.is_some() && e.kind() != io::ErrorKind::InvalidInput => {
+                let wait = delay(attempt, jitter.hash_one(attempt));
+                attempt = attempt.saturating_add(1);
+                eprintln!(
+                    "OFFLINE {} ({e}) retry {attempt} in {} ms",
+                    raw_addr.unwrap_or("127.0.0.1:7878"),
+                    wait.as_millis()
+                );
+                std::thread::sleep(wait);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let effective_sni = explicit_sni.or(resolved_host.as_deref());
+        let step_opts = ConnectOpts {
+            sni: effective_sni,
+            ..opts
+        };
+        match session(address, device, step_opts, registry, &mut attempt) {
             Err(e) if device.is_some() && retryable(e.kind()) => {
                 let wait = delay(attempt, jitter.hash_one(attempt));
                 attempt = attempt.saturating_add(1);
@@ -118,6 +157,17 @@ fn exchange(
             result => return result,
         }
     }
+}
+
+#[cfg(test)]
+fn exchange(
+    address: SocketAddr,
+    device: Option<&str>,
+    opts: ConnectOpts<'_>,
+    registry: &mut plugins::PluginRegistry,
+) -> io::Result<()> {
+    let raw = address.to_string();
+    exchange_endpoint(Some(&raw), device, opts.sni, opts, registry)
 }
 
 fn session(
@@ -287,6 +337,7 @@ fn session_io<S: ClientStream>(
             }
             match stream.read(&mut hdr[used..]) {
                 Ok(0) => {
+                    registry.clear_artifacts();
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "hub closed connection",
@@ -299,9 +350,13 @@ fn session_io<S: ClientStream>(
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    continue
+                    registry.prune_expired_artifacts();
+                    continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    registry.clear_artifacts();
+                    return Err(e);
+                }
             }
             if used < hdr.len() {
                 continue;
@@ -333,6 +388,7 @@ fn session_io<S: ClientStream>(
                 stream.write_all(&(resp.len() as u32).to_be_bytes())?;
                 stream.write_all(&resp)?;
                 stream.flush()?;
+                record_rpc_response_sent(&mut ping_sent, &mut last_ping, std::time::Instant::now());
                 stream.set_read_timeout_opt(Some(Duration::from_millis(200)))?;
             } else {
                 return Err(io::Error::new(
@@ -454,7 +510,7 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: smh-client [host:port] [device-id] [--hub-fingerprint <sha256-hex> | --ca-cert <pem>] [--sni <host>] [--allow-dir <path>] [--disable-plugin <name>] [--transport <tls|ws>]",
+            "usage: smh-client [host:port] [device-id] [--hub-fingerprint <sha256-hex> | --ca-cert <pem>] [--sni <host>] [--allow-dir <path>] [--plugin-dir <path>] [--enable-plugin <name>] [--disable-plugin <name>] [--transport <tls|ws>]",
         )
     };
     let mut args = env::args().skip(1);
@@ -470,11 +526,21 @@ fn main() -> io::Result<()> {
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut plugin_dir = env::var_os("SMH_PLUGIN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let mut transport = match env::var("SMH_TRANSPORT").ok().as_deref() {
         None | Some("") | Some("tls") => Transport::Tls,
         Some("ws") | Some("wss") => Transport::Ws,
         _ => return Err(usage()),
     };
+    let mut enabled_plugins: Vec<String> = env::var("SMH_ENABLE_PLUGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
     let mut disabled_plugins: Vec<String> = env::var("SMH_DISABLE_PLUGINS")
         .unwrap_or_default()
         .split(',')
@@ -499,6 +565,14 @@ fn main() -> io::Result<()> {
             allow_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--allow-dir=") {
             allow_dir = Some(std::path::PathBuf::from(val));
+        } else if arg == "--plugin-dir" {
+            plugin_dir = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
+        } else if let Some(val) = arg.strip_prefix("--plugin-dir=") {
+            plugin_dir = Some(std::path::PathBuf::from(val));
+        } else if arg == "--enable-plugin" {
+            enabled_plugins.push(args.next().ok_or_else(usage)?);
+        } else if let Some(val) = arg.strip_prefix("--enable-plugin=") {
+            enabled_plugins.push(val.to_string());
         } else if arg == "--disable-plugin" {
             disabled_plugins.push(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--disable-plugin=") {
@@ -525,11 +599,6 @@ fn main() -> io::Result<()> {
             return Err(usage());
         }
     }
-    let (address, resolved_host) = match raw_addr.as_deref() {
-        Some(raw) => resolve_endpoint(raw)?,
-        None => (([127, 0, 0, 1], 7878).into(), None),
-    };
-    let effective_sni = sni.or(resolved_host);
     let allow_root = match allow_dir {
         Some(p) => Some(plugins::files::validate_root(&p)?),
         None => None,
@@ -537,6 +606,17 @@ fn main() -> io::Result<()> {
     let mut registry = plugins::PluginRegistry::new();
     registry.register(Box::new(plugins::files::FilesPlugin::new(allow_root)), true);
     registry.register(Box::new(plugins::sysinfo::SysinfoPlugin::new()), true);
+    if let Some(ref pdir) = plugin_dir {
+        let errs = registry.load_external_dir(pdir);
+        for err in errs {
+            eprintln!("PLUGIN_LOAD_ERROR {}: {}", err.path, err.error);
+        }
+    }
+    for name in &enabled_plugins {
+        registry
+            .set_local_enabled(name, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     for name in &disabled_plugins {
         registry
             .set_local_enabled(name, false)
@@ -545,10 +625,16 @@ fn main() -> io::Result<()> {
     let opts = ConnectOpts {
         hub_fingerprint: hub_fp.as_deref(),
         ca_cert: ca_cert.as_deref(),
-        sni: effective_sni.as_deref(),
+        sni: sni.as_deref(),
         transport,
     };
-    exchange(address, device.as_deref(), opts, &mut registry)?;
+    exchange_endpoint(
+        raw_addr.as_deref(),
+        device.as_deref(),
+        sni.as_deref(),
+        opts,
+        &mut registry,
+    )?;
     println!("DISCONNECTED");
     Ok(())
 }
@@ -617,6 +703,17 @@ mod tests {
         assert_eq!(addr.port(), 7878);
         assert!(addr.ip().is_loopback());
         assert_eq!(host.as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn slow_rpc_response_clears_stale_ping_deadline() {
+        let base = std::time::Instant::now();
+        let mut ping_sent = Some(base);
+        let mut last_ping = base;
+        let after_slow_call = base + IO_TIMEOUT + Duration::from_secs(2);
+        record_rpc_response_sent(&mut ping_sent, &mut last_ping, after_slow_call);
+        assert!(ping_sent.is_none());
+        assert_eq!(last_ping, after_slow_call);
     }
 
     #[test]

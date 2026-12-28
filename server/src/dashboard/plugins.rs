@@ -47,8 +47,20 @@ struct DevicePluginStatus {
     enabled: bool,
 }
 
+#[derive(Deserialize)]
+struct DeviceListPluginsReply {
+    ok: bool,
+    result: Option<Vec<DiscoveredPluginEntry>>,
+}
+
+#[derive(Deserialize)]
+struct DiscoveredPluginEntry {
+    name: String,
+}
+
 static RUNTIME: LazyLock<Mutex<HashMap<(String, String), PluginRuntimeState>>> =
     LazyLock::new(Default::default);
+static DISCOVERED: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
 
 pub fn init(db: &Connection) -> io::Result<()> {
     db.execute_batch(
@@ -58,13 +70,39 @@ pub fn init(db: &Connection) -> io::Result<()> {
 }
 
 pub fn is_valid_plugin(name: &str) -> bool {
-    KNOWN_PLUGINS.contains(&name)
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Sensitive capabilities (such as GUI capture or future GUI input) are never
+/// implicitly granted by legacy wildcard ACLs or default-enabled hub policy.
+pub fn requires_explicit_opt_in(name: &str) -> bool {
+    name == "windows_gui_read" || name.starts_with("windows_gui_") || name.starts_with("gui_")
+}
+
+fn device_plugins_for(device: &str) -> Vec<String> {
+    let mut list: Vec<String> = KNOWN_PLUGINS.iter().map(|s| (*s).to_string()).collect();
+    if let Some(extra) = DISCOVERED.lock().unwrap().get(device) {
+        for p in extra {
+            if is_valid_plugin(p) && !list.iter().any(|x| x == p) {
+                list.push(p.clone());
+            }
+        }
+    }
+    list
 }
 
 /// Returns the hub's persisted desired state for `(device, plugin)`.
 pub fn desired_enabled(device: &str, plugin: &str) -> io::Result<bool> {
     let db = DB.get().unwrap().lock().unwrap();
     desired_enabled_in(&db, device, plugin)
+}
+
+fn desired_enabled_or_default(res: io::Result<bool>, plugin: &str) -> bool {
+    res.unwrap_or_else(|_| !requires_explicit_opt_in(plugin))
 }
 
 fn desired_enabled_in(db: &Connection, device: &str, plugin: &str) -> io::Result<bool> {
@@ -78,7 +116,7 @@ fn desired_enabled_in(db: &Connection, device: &str, plugin: &str) -> io::Result
         let val: i64 = row.get(0).map_err(io::Error::other)?;
         Ok(val != 0)
     } else {
-        Ok(true)
+        Ok(!requires_explicit_opt_in(plugin))
     }
 }
 
@@ -100,18 +138,40 @@ pub fn runtime_state(device: &str, plugin: &str) -> PluginRuntimeState {
         .unwrap_or_default()
 }
 
+pub fn device_status_json(device: &str) -> serde_json::Value {
+    let plugins = device_plugins_for(device);
+    let items: Vec<serde_json::Value> = plugins
+        .iter()
+        .map(|plugin| {
+            let rt = runtime_state(device, plugin);
+            let sync = match rt.sync_status {
+                SyncStatus::Pending => "pending".to_string(),
+                SyncStatus::Synced => "synced".to_string(),
+                SyncStatus::LocalOverride => "local_override".to_string(),
+                SyncStatus::Failed(ref msg) => format!("failed: {msg}"),
+            };
+            json!({
+                "plugin": plugin,
+                "local_enabled": rt.local_enabled,
+                "actual_enabled": rt.actual_enabled,
+                "sync_status": sync,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
 pub fn mark_offline(device: &str) {
+    let plugins = device_plugins_for(device);
     let mut map = RUNTIME.lock().unwrap();
-    for plugin in KNOWN_PLUGINS {
-        map.insert(
-            (device.to_string(), (*plugin).to_string()),
-            PluginRuntimeState::default(),
-        );
+    for plugin in plugins {
+        map.insert((device.to_string(), plugin), PluginRuntimeState::default());
     }
 }
 
 pub fn clear_device(device: &str) {
     RUNTIME.lock().unwrap().retain(|(d, _), _| d != device);
+    DISCOVERED.lock().unwrap().remove(device);
 }
 
 fn update_runtime(device: &str, plugin: &str, state: PluginRuntimeState) {
@@ -198,18 +258,32 @@ pub fn sync_one(device: &str, plugin: &str, desired: bool) {
     }
 }
 
-/// Synchronizes all known plugin desired states to a newly connected or reconnected device.
+/// Discovers and synchronizes all built-in and external plugin desired states to a newly connected device.
 pub fn spawn_sync(device: String) {
     let _ = std::thread::Builder::new()
         .name(format!("plugin-sync-{device}"))
         .spawn(move || {
-            for plugin in KNOWN_PLUGINS {
+            if let Ok(raw) = super::pair::call_device_op(&device, "list_plugins", json!({})) {
+                if let Ok(reply) = serde_json::from_slice::<DeviceListPluginsReply>(&raw) {
+                    if reply.ok {
+                        if let Some(entries) = reply.result {
+                            let names: Vec<String> = entries
+                                .into_iter()
+                                .map(|e| e.name)
+                                .filter(|n| is_valid_plugin(n))
+                                .collect();
+                            DISCOVERED.lock().unwrap().insert(device.clone(), names);
+                        }
+                    }
+                }
+            }
+            for plugin in device_plugins_for(&device) {
                 if !super::pair::active(&device) {
                     mark_offline(&device);
                     break;
                 }
-                let desired = desired_enabled(&device, plugin).unwrap_or(true);
-                sync_one(&device, plugin, desired);
+                let desired = desired_enabled_or_default(desired_enabled(&device, &plugin), &plugin);
+                sync_one(&device, &plugin, desired);
             }
         });
 }
@@ -283,9 +357,9 @@ pub fn controls(device: &str) -> String {
         return String::new();
     }
     let mut out = String::new();
-    for plugin in KNOWN_PLUGINS {
-        let desired = desired_enabled(device, plugin).unwrap_or(true);
-        let rt = runtime_state(device, plugin);
+    for plugin in device_plugins_for(device) {
+        let desired = desired_enabled_or_default(desired_enabled(device, &plugin), &plugin);
+        let rt = runtime_state(device, &plugin);
         let badge = sync_badge(desired, &rt);
         let actual = match rt.actual_enabled {
             Some(true) => "on",
@@ -350,5 +424,29 @@ mod tests {
         );
         assert_eq!(synced_on.sync_status, SyncStatus::Synced);
         assert_eq!(synced_on.actual_enabled, Some(true));
+    }
+
+    #[test]
+    fn validates_builtin_and_external_plugin_ids() {
+        assert!(is_valid_plugin("files"));
+        assert!(is_valid_plugin("sysinfo"));
+        assert!(is_valid_plugin("demo-echo"));
+        assert!(is_valid_plugin("custom_plugin_v2"));
+        assert!(!is_valid_plugin(""));
+        assert!(!is_valid_plugin("bad plugin"));
+        assert!(!is_valid_plugin("../escape"));
+        assert!(!is_valid_plugin(&"a".repeat(49)));
+    }
+
+    #[test]
+    fn db_error_fails_closed_for_explicit_opt_in_plugins() {
+        let err = || Err(io::Error::other("simulated db failure"));
+        assert!(!desired_enabled_or_default(err(), "windows_gui_read"));
+        assert!(!desired_enabled_or_default(err(), "windows_gui_input"));
+        assert!(!desired_enabled_or_default(err(), "gui_custom"));
+        assert!(desired_enabled_or_default(err(), "files"));
+        assert!(desired_enabled_or_default(err(), "sysinfo"));
+        assert!(desired_enabled_or_default(Ok(true), "windows_gui_read"));
+        assert!(!desired_enabled_or_default(Ok(false), "files"));
     }
 }

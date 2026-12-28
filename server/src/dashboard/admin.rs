@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
+    net::SocketAddrV4,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,6 +18,8 @@ struct AdminState {
 pub struct Admin {
     user: String,
     password: String,
+    expected_host: String,
+    expected_origin: String,
     state: Mutex<AdminState>,
 }
 
@@ -41,6 +44,8 @@ impl Admin {
         Ok(Self {
             user,
             password,
+            expected_host: "127.0.0.1:8787".into(),
+            expected_origin: format!("{}://127.0.0.1:8787", "http"),
             state: Mutex::new(AdminState {
                 session: None,
                 failures: vec![],
@@ -67,7 +72,7 @@ impl Admin {
 
     fn handle(&self, r: &mut Request) -> io::Result<(u16, String, Option<String>, bool)> {
         let empty = |code| (code, String::new(), None, false);
-        if header(r, "Host") != Some("127.0.0.1:8787") {
+        if header(r, "Host") != Some(self.expected_host.as_str()) {
             return Ok(empty(404));
         }
         if r.method() == &Method::Post && r.url() == "/mcp" {
@@ -155,6 +160,11 @@ impl Admin {
                 false,
             ));
         }
+        if r.url() == "/api" || r.url().starts_with("/api/") || r.url().starts_with("/api?") {
+            let is_admin = self.signed_in(r);
+            let (code, body) = super::api::handle(r, is_admin)?;
+            return Ok((code, body, None, true));
+        }
         if r.method() == &Method::Get && r.url() == "/audit" {
             return Ok(if self.signed_in(r) {
                 (200, super::audit::recent_json(50), None, true)
@@ -169,7 +179,7 @@ impl Admin {
                 login(200, "")
             });
         }
-        if r.method() != &Method::Post || header(r, "Origin") != Some("http://127.0.0.1:8787") {
+        if r.method() != &Method::Post || header(r, "Origin") != Some(self.expected_origin.as_str()) {
             return Ok(empty(403));
         }
         if r.url() == "/logout" && self.signed_in(r) {
@@ -221,7 +231,8 @@ impl Admin {
             };
             let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
             let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
-            let Some(token) = super::mcp::create_token(name, devices, plugins)? else {
+            let agents = fields.get("agents").map(|v| v.as_ref()).unwrap_or("");
+            let Some(token) = super::mcp::create_token(name, devices, plugins, agents)? else {
                 return Ok(empty(400));
             };
             let template = include_str!("login.html")
@@ -244,11 +255,14 @@ impl Admin {
             };
             let devices = fields.get("devices").map(|v| v.as_ref()).unwrap_or("");
             let plugins = fields.get("plugins").map(|v| v.as_ref()).unwrap_or("");
-            return Ok(match super::mcp::update_acl(name, devices, plugins)? {
-                Some(true) => empty(303),
-                Some(false) => empty(404),
-                None => empty(400),
-            });
+            let agents = fields.get("agents").map(|v| v.as_ref());
+            return Ok(
+                match super::mcp::update_acl(name, devices, plugins, agents)? {
+                    Some(true) => empty(303),
+                    Some(false) => empty(404),
+                    None => empty(400),
+                },
+            );
         }
         if r.url() == "/tokens/revoke" {
             let Some(name) = fields.get("name") else {
@@ -319,7 +333,9 @@ impl Admin {
         Ok((303, String::new(), Some(cookie), false))
     }
 
-    pub fn start_workers(self, server: Server) -> io::Result<()> {
+    pub fn start_workers(mut self, server: Server, bound: SocketAddrV4) -> io::Result<()> {
+        self.expected_host = bound.to_string();
+        self.expected_origin = format!("{}://{bound}", "http");
         let admin = Arc::new(self);
         let server = Arc::new(server);
         for i in 0..HTTP_WORKERS {

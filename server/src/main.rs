@@ -46,6 +46,7 @@ impl Drop for Device {
         eprintln!("OFFLINE {}", self.0);
     }
 }
+mod ctl;
 mod dashboard;
 mod tls;
 mod ws;
@@ -209,7 +210,7 @@ fn handle_client_io<S: BlockingStream>(
         let mut used = 0;
         let mut last = std::time::Instant::now();
         while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
-            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
             if pending.len() < MAX_INFLIGHT_RPC {
                 if let Ok(call) = rx.try_recv() {
                     stream.write_all(CALL)?;
@@ -379,7 +380,7 @@ where
             let mut buf = [0; PING.len()];
             let mut used = 0usize;
             loop {
-                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::RPC_TIMEOUT);
+                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
                 let can_accept = pending.len() < MAX_INFLIGHT_RPC;
                 let n = tokio::select! {
                     Some(call) = rx_rpc.recv(), if can_accept => {
@@ -493,10 +494,16 @@ fn main() -> io::Result<()> {
             "usage: smh-server [address:port] [--once] [--threaded] [--dashboard] [--allow-remote] [--mcp-listen <addr:port>] [--public-origin <origin>] [--trust-proxy]",
         )
     };
-    let mut args = env::args().skip(1);
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("ctl") {
+        return ctl::run(&raw_args[1..]);
+    }
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--dashboard" && !web {
             web = true;
+        } else if arg == "--no-metrics" {
+            dashboard::metrics::set_enabled(false);
         } else if arg == "--once" && !once {
             once = true;
         } else if arg == "--threaded" && !threaded {
