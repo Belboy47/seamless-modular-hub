@@ -912,6 +912,8 @@ dependencies = [
 name = "smh-plugin-terminal"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "process-wrap",
  "serde_json",
 ]
 

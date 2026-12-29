@@ -14,9 +14,10 @@
 //!   when the runner PID is gone; historical logs/meta remain readable on disk).
 
 use crate::{
-    resolve_cwd, strip_windows_verbatim_prefix, terminate_child_tree, LocalConfig,
-    ShellKind, MAX_COMMAND_BYTES, MAX_MAX_OUTPUT_BYTES, MAX_SERIALIZED_RESULT_BYTES,
-    MIN_MAX_OUTPUT_BYTES, PIPE_JOIN_GRACE,
+    owned_child_id, owned_child_take_stderr, owned_child_take_stdout, owned_child_try_wait,
+    resolve_cwd, spawn_owned_child, strip_windows_verbatim_prefix, terminate_child_tree,
+    LocalConfig, ShellKind, TerminateOutcome, MAX_COMMAND_BYTES, MAX_MAX_OUTPUT_BYTES,
+    MAX_SERIALIZED_RESULT_BYTES, MIN_MAX_OUTPUT_BYTES, PIPE_JOIN_GRACE,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -335,9 +336,9 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 pub fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0) else {
         return false;
-    }
+    };
     let proc_stat = PathBuf::from(format!("/proc/{pid}/stat"));
     if let Ok(content) = fs::read_to_string(&proc_stat) {
         if let Some(rparen) = content.rfind(')') {
@@ -346,46 +347,13 @@ pub fn is_pid_alive(pid: u32) -> bool {
         }
         return true;
     }
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn terminate_pid_tree(pid: u32) {
-    if pid == 0 {
-        return;
+    // SAFETY: pid is a checked strictly positive pid_t. Signal 0 does not
+    // deliver a signal; it tests existence/permission for this one process.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
     }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let pgid = format!("-{pid}");
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        thread::sleep(Duration::from_millis(150));
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    // EPERM and other uncertain failures are not evidence that the runner died.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn read_runner_pid_file(job_dir: &Path) -> Option<u32> {
@@ -415,7 +383,8 @@ fn load_and_reconcile_job(job_dir: &Path) -> Result<Value, String> {
         let runner_pid = meta
             .get("runner_pid")
             .and_then(Value::as_u64)
-            .map(|p| p as u32)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
             .or_else(|| read_runner_pid_file(job_dir));
 
         if let Some(rpid) = runner_pid {
@@ -437,8 +406,16 @@ fn load_and_reconcile_job(job_dir: &Path) -> Result<Value, String> {
                             .or_else(|| meta.get("created_at_ms").and_then(Value::as_u64))
                             .unwrap_or(now);
                         if job_dir.join("cancel.req").exists() {
-                            meta["status"] = json!("cancelled");
-                            meta["cancelled"] = json!(true);
+                            // Runner exited/crashed without acknowledging cancel.req:
+                            // report truthfully as 'lost' instead of falsely claiming 'cancelled'.
+                            meta["status"] = json!("lost");
+                            meta["cancelled"] = json!(false);
+                            meta["cancel_requested"] = json!(true);
+                            meta["cancel_acknowledged"] = json!(false);
+                            meta["cancel_state"] = json!("unacknowledged_runner_lost");
+                            meta["error"] = json!(
+                                "job runner process is no longer alive while cancel request was pending (cancellation unacknowledged)"
+                            );
                         } else {
                             meta["status"] = json!("lost");
                             meta["error"] = json!(
@@ -465,6 +442,11 @@ fn load_and_reconcile_job(job_dir: &Path) -> Result<Value, String> {
             .or_else(|| meta.get("created_at_ms").and_then(Value::as_u64))
             .unwrap_or_else(now_epoch_ms);
         meta["duration_ms"] = json!(now_epoch_ms().saturating_sub(started));
+        if job_dir.join("cancel.req").exists() {
+            meta["cancel_requested"] = json!(true);
+            meta["cancel_acknowledged"] = json!(false);
+            meta["cancel_state"] = json!("pending_unacknowledged");
+        }
     }
     Ok(meta)
 }
@@ -591,19 +573,10 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let started = Instant::now();
     let started_at_ms = now_epoch_ms();
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_owned_child(cmd, true) {
         Ok(c) => c,
         Err(e) => {
             let now = now_epoch_ms();
@@ -637,7 +610,7 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
         }
     };
 
-    let child_pid = child.id();
+    let child_pid = owned_child_id(&child);
     let running_meta = json!({
         "job_id": job_id,
         "idempotency_key": idempotency_key,
@@ -662,32 +635,58 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
         "stderr_truncated_on_disk": false
     });
     if let Err(e) = write_json_atomic(&meta_path, &running_meta) {
-        terminate_child_tree(&mut child);
-        return Err(format!("failed to persist running metadata (terminated child): {e}"));
+        let outcome = terminate_child_tree(&mut child);
+        let detail = outcome
+            .detail
+            .as_deref()
+            .map(|d| format!("; cleanup: {d}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "failed to persist running metadata (termination attempted, verified={}{detail}): {e}",
+            outcome.verified_terminated
+        ));
     }
 
-    let stdout_rx = child
-        .stdout
-        .take()
+    let stdout_rx = owned_child_take_stdout(&mut child)
         .map(|r| spawn_log_writer(r, stdout_path, MAX_JOB_LOG_BYTES));
-    let stderr_rx = child
-        .stderr
-        .take()
+    let stderr_rx = owned_child_take_stderr(&mut child)
         .map(|r| spawn_log_writer(r, stderr_path, MAX_JOB_LOG_BYTES));
 
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
-    let mut cancelled = false;
+    let mut cancel_attempted = false;
     let mut exit_status = None;
     let mut wait_err: Option<String> = None;
+    let mut term_outcome: Option<TerminateOutcome> = None;
 
     loop {
         if cancel_path.exists() {
-            cancelled = true;
-            terminate_child_tree(&mut child);
+            // Always recheck natural exit before initiating cancellation so a
+            // command that finished concurrently keeps its real exit status.
+            match owned_child_try_wait(&mut child) {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    wait_err = Some(format!(
+                        "failed to check child status before cancellation: {e}"
+                    ));
+                    break;
+                }
+            }
+            let outcome = terminate_child_tree(&mut child);
+            if !outcome.signal_attempted && outcome.exit_status.is_some() {
+                // Child exited naturally just before termination signaled it.
+                exit_status = outcome.exit_status;
+            } else {
+                cancel_attempted = true;
+                term_outcome = Some(outcome);
+            }
             break;
         }
-        match child.try_wait() {
+        match owned_child_try_wait(&mut child) {
             Ok(Some(status)) => {
                 exit_status = Some(status);
                 break;
@@ -695,46 +694,54 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
             Ok(None) => {}
             Err(e) => {
                 wait_err = Some(format!("failed while waiting for child process: {e}"));
-                terminate_child_tree(&mut child);
+                let outcome = terminate_child_tree(&mut child);
+                term_outcome = Some(outcome);
                 break;
             }
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            timed_out = true;
-            terminate_child_tree(&mut child);
+            let outcome = terminate_child_tree(&mut child);
+            if !outcome.signal_attempted && outcome.exit_status.is_some() {
+                exit_status = outcome.exit_status;
+            } else {
+                timed_out = true;
+                term_outcome = Some(outcome);
+            }
             break;
         }
         thread::sleep(JOB_POLL_INTERVAL.min(rem));
     }
 
-    let (stdout_bytes, stdout_truncated_on_disk) = stdout_rx
-        .and_then(|rx| rx.recv_timeout(PIPE_JOIN_GRACE).ok())
-        .unwrap_or((file_size(&job_dir.join("stdout.log")), false));
-    let (stderr_bytes, stderr_truncated_on_disk) = stderr_rx
-        .and_then(|rx| rx.recv_timeout(PIPE_JOIN_GRACE).ok())
-        .unwrap_or((file_size(&job_dir.join("stderr.log")), false));
+    let (stdout_bytes, stdout_truncated_on_disk, stdout_capture_incomplete) =
+        resolve_job_log_capture(stdout_rx, &job_dir.join("stdout.log"), PIPE_JOIN_GRACE);
+    let (stderr_bytes, stderr_truncated_on_disk, stderr_capture_incomplete) =
+        resolve_job_log_capture(stderr_rx, &job_dir.join("stderr.log"), PIPE_JOIN_GRACE);
+    let capture_incomplete = stdout_capture_incomplete || stderr_capture_incomplete;
 
     let finished_at_ms = now_epoch_ms();
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = exit_status.and_then(|s| s.code());
-    let status = if cancelled || cancel_path.exists() {
-        cancelled = true;
-        "cancelled"
-    } else if timed_out {
-        "timed_out"
-    } else if wait_err.is_some() {
-        "failed"
-    } else if exit_code == Some(0) {
-        "ok"
-    } else {
-        "failed"
-    };
+    let cancel_req_exists = cancel_path.exists();
+    let classified = classify_runner_outcome(
+        cancel_attempted,
+        cancel_req_exists,
+        timed_out,
+        wait_err.as_deref(),
+        exit_code,
+        term_outcome.as_ref().map(|o| o.verified_terminated),
+    );
+    let final_error = wait_err.or_else(|| {
+        term_outcome
+            .as_ref()
+            .filter(|o| !o.verified_terminated)
+            .and_then(|o| o.detail.clone())
+    });
 
-    let final_meta = json!({
+    let mut final_meta = json!({
         "job_id": job_id,
         "idempotency_key": idempotency_key,
-        "status": status,
+        "status": classified.status,
         "command": command_str,
         "shell": shell.canonical(),
         "cwd": cwd_str,
@@ -747,14 +754,136 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
         "timeout_ms": timeout_ms,
         "exit_code": exit_code,
         "timed_out": timed_out,
-        "cancelled": cancelled,
-        "error": wait_err,
+        "cancelled": classified.cancelled,
+        "cancel_requested": classified.cancel_requested,
+        "cancel_acknowledged": classified.cancel_acknowledged,
+        "cancel_state": classified.cancel_state,
+        "error": final_error,
         "stdout_bytes": stdout_bytes,
         "stderr_bytes": stderr_bytes,
         "stdout_truncated_on_disk": stdout_truncated_on_disk,
-        "stderr_truncated_on_disk": stderr_truncated_on_disk
+        "stderr_truncated_on_disk": stderr_truncated_on_disk,
+        "stdout_capture_incomplete": stdout_capture_incomplete,
+        "stderr_capture_incomplete": stderr_capture_incomplete
     });
+    if capture_incomplete {
+        final_meta["capture_incomplete"] = json!(true);
+    }
+    if let Some(outcome) = term_outcome {
+        final_meta["termination_verified"] = json!(outcome.verified_terminated);
+        final_meta["escaped_descendants_possible"] = json!(outcome.escaped_descendants_possible);
+        if let Some(detail) = outcome.detail {
+            final_meta["termination_detail"] = json!(detail);
+        }
+    }
     write_json_atomic(&meta_path, &final_meta)
+}
+
+/// Joins a detached job log writer within `grace`.
+/// If the writer channel times out or disconnects before reporting totals,
+/// preserves the on-disk byte count and marks both `truncated_on_disk` and
+/// `capture_incomplete` true instead of silently claiming complete capture.
+fn resolve_job_log_capture(
+    rx: Option<mpsc::Receiver<(u64, bool)>>,
+    log_path: &Path,
+    grace: Duration,
+) -> (u64, bool, bool) {
+    let Some(rx) = rx else {
+        return (0, false, false);
+    };
+    match rx.recv_timeout(grace) {
+        Ok((bytes, truncated)) => (bytes, truncated, false),
+        Err(_) => (file_size(log_path), true, true),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunnerOutcomeClassification {
+    status: &'static str,
+    cancelled: bool,
+    cancel_requested: bool,
+    cancel_acknowledged: bool,
+    cancel_state: &'static str,
+}
+
+/// Pure truthful outcome classifier shared by `run_job_runner` and unit tests.
+/// Only acknowledges `cancelled` when cancellation was actually initiated by the
+/// runner AND termination of the owned handle was verified.
+fn classify_runner_outcome(
+    cancel_attempted: bool,
+    cancel_req_exists: bool,
+    timed_out: bool,
+    wait_err: Option<&str>,
+    exit_code: Option<i32>,
+    termination_verified: Option<bool>,
+) -> RunnerOutcomeClassification {
+    if cancel_attempted {
+        if termination_verified == Some(true) {
+            RunnerOutcomeClassification {
+                status: "cancelled",
+                cancelled: true,
+                cancel_requested: true,
+                cancel_acknowledged: true,
+                cancel_state: "acknowledged",
+            }
+        } else {
+            RunnerOutcomeClassification {
+                status: "failed",
+                cancelled: false,
+                cancel_requested: true,
+                cancel_acknowledged: false,
+                cancel_state: "termination_unverified",
+            }
+        }
+    } else if timed_out {
+        RunnerOutcomeClassification {
+            status: "timed_out",
+            cancelled: false,
+            cancel_requested: cancel_req_exists,
+            cancel_acknowledged: false,
+            cancel_state: if cancel_req_exists {
+                "exited_before_cancel"
+            } else {
+                "none"
+            },
+        }
+    } else if wait_err.is_some() {
+        RunnerOutcomeClassification {
+            status: "failed",
+            cancelled: false,
+            cancel_requested: cancel_req_exists,
+            cancel_acknowledged: false,
+            cancel_state: if cancel_req_exists {
+                "exited_before_cancel"
+            } else {
+                "none"
+            },
+        }
+    } else if exit_code == Some(0) {
+        RunnerOutcomeClassification {
+            status: "ok",
+            cancelled: false,
+            cancel_requested: cancel_req_exists,
+            cancel_acknowledged: false,
+            cancel_state: if cancel_req_exists {
+                "exited_before_cancel"
+            } else {
+                "none"
+            },
+        }
+    } else {
+        RunnerOutcomeClassification {
+            status: "failed",
+            cancelled: false,
+            cancel_requested: cancel_req_exists,
+            cancel_acknowledged: false,
+            cancel_state: if cancel_req_exists {
+                "exited_before_cancel"
+            } else {
+                "none"
+            },
+        }
+    }
 }
 
 pub fn handle_start_job(
@@ -1196,6 +1325,15 @@ pub fn handle_cancel_job(
     args: &Value,
     job_root_override: Option<&Path>,
 ) -> Result<Value, String> {
+    cancel_job_with_grace(cfg, args, job_root_override, CANCEL_WAIT_GRACE)
+}
+
+fn cancel_job_with_grace(
+    cfg: &LocalConfig,
+    args: &Value,
+    job_root_override: Option<&Path>,
+    wait_grace: Duration,
+) -> Result<Value, String> {
     cfg.check_enabled()?;
     let job_id = args
         .get("job_id")
@@ -1215,69 +1353,74 @@ pub fn handle_cancel_job(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     if is_terminal_status(cur_status) {
+        let cancel_req_exists = job_dir.join("cancel.req").exists();
         let mut resp = current;
-        resp["cancel_requested"] = json!(false);
-        resp["already_finished"] = json!(true);
+        normalize_terminal_cancel_response(&mut resp, cancel_req_exists, false);
         return Ok(resp);
     }
 
-    // Write durable cancel flag first so runner/reconciler classifies exit as cancelled.
+    // Write durable cooperative cancel request ONLY; the caller never signals
+    // cached raw PIDs/PGIDs (avoids PID/PGID reuse TOCTOU hazard).
     fs::write(job_dir.join("cancel.req"), format!("{}\n", now_epoch_ms()))
         .map_err(|e| format!("failed to write cancel request: {e}"))?;
 
-    if let Some(cpid) = current.get("child_pid").and_then(Value::as_u64) {
-        terminate_pid_tree(cpid as u32);
-    }
-
-    // Wait briefly for the runner to finalize meta.json cleanly.
-    let deadline = Instant::now() + CANCEL_WAIT_GRACE;
+    // Wait briefly for the runner (which owns the live child handle) to acknowledge
+    // cancellation and persist a terminal status atomically.
+    let deadline = Instant::now() + wait_grace;
     while Instant::now() < deadline {
         if let Ok(m) = load_and_reconcile_job(&job_dir) {
-            if m.get("status")
-                .and_then(Value::as_str)
-                .is_some_and(is_terminal_status)
-            {
-                let mut resp = m;
-                resp["cancel_requested"] = json!(true);
-                resp["already_finished"] = json!(false);
-                return Ok(resp);
+            if let Some(st) = m.get("status").and_then(Value::as_str) {
+                if is_terminal_status(st) {
+                    let cancel_req_exists = job_dir.join("cancel.req").exists();
+                    let mut resp = m;
+                    normalize_terminal_cancel_response(&mut resp, cancel_req_exists, true);
+                    return Ok(resp);
+                }
             }
         }
         thread::sleep(JOB_POLL_INTERVAL);
     }
 
-    // Runner did not exit within grace period: terminate runner tree too and reconcile.
-    if let Some(rpid) = current
-        .get("runner_pid")
-        .and_then(Value::as_u64)
-        .map(|p| p as u32)
-        .or_else(|| read_runner_pid_file(&job_dir))
-    {
-        terminate_pid_tree(rpid);
-        thread::sleep(Duration::from_millis(100));
-    }
-
+    // Runner has not finalized within wait_grace: NEVER force-overwrite meta.json
+    // to 'cancelled' or kill raw PIDs. Return truthful pending_unacknowledged state.
     let mut final_meta = load_and_reconcile_job(&job_dir)?;
-    if !final_meta
-        .get("status")
-        .and_then(Value::as_str)
-        .is_some_and(is_terminal_status)
-    {
-        let now = now_epoch_ms();
-        let started = final_meta
-            .get("started_at_ms")
-            .and_then(Value::as_u64)
-            .or_else(|| final_meta.get("created_at_ms").and_then(Value::as_u64))
-            .unwrap_or(now);
-        final_meta["status"] = json!("cancelled");
-        final_meta["cancelled"] = json!(true);
-        final_meta["finished_at_ms"] = json!(now);
-        final_meta["duration_ms"] = json!(now.saturating_sub(started));
-        write_json_atomic(&job_dir.join("meta.json"), &final_meta).map_err(|e| format!("failed to persist cancelled job metadata for '{}': {e}", job_dir.display()))?;
+    if let Some(st) = final_meta.get("status").and_then(Value::as_str) {
+        if is_terminal_status(st) {
+            let cancel_req_exists = job_dir.join("cancel.req").exists();
+            normalize_terminal_cancel_response(&mut final_meta, cancel_req_exists, true);
+            return Ok(final_meta);
+        }
     }
     final_meta["cancel_requested"] = json!(true);
+    final_meta["cancel_acknowledged"] = json!(false);
+    final_meta["cancel_state"] = json!("pending_unacknowledged");
     final_meta["already_finished"] = json!(false);
     Ok(final_meta)
+}
+
+/// Normalizes cancellation response fields for terminal job records without
+/// changing the existing `status` enum.
+fn normalize_terminal_cancel_response(
+    meta: &mut Value,
+    cancel_req_exists: bool,
+    newly_requested: bool,
+) {
+    let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
+    let is_cancelled = status == "cancelled";
+    let is_unverified_or_lost = status == "lost"
+        || meta.get("cancel_state").and_then(Value::as_str) == Some("termination_unverified")
+        || meta.get("termination_verified").and_then(Value::as_bool) == Some(false);
+    let prev_requested = meta
+        .get("cancel_requested")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let acked = meta
+        .get("cancel_acknowledged")
+        .and_then(Value::as_bool)
+        .unwrap_or(is_cancelled);
+    meta["cancel_requested"] = json!(newly_requested || prev_requested || cancel_req_exists);
+    meta["cancel_acknowledged"] = json!(acked);
+    meta["already_finished"] = json!(!is_unverified_or_lost && (!newly_requested || !is_cancelled));
 }
 
 pub fn handle_list_jobs(
@@ -1786,5 +1929,305 @@ mod tests {
         assert_eq!(read_json_file(&target).unwrap(), payload);
         // Stale unowned file must NOT have been deleted.
         assert_eq!(fs::read(&stale).unwrap(), b"STALE_PID_REUSE_FILE");
+    }
+
+    #[test]
+    fn cancel_unacknowledged_never_forces_cancelled_or_kills_raw_pid() {
+        let dir = make_temp_dir("cancel-unacked");
+        let job_id = "job-unacked-1";
+        let job_dir = dir.0.join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        // Use current test process PID as a guaranteed-alive mock runner PID:
+        // proves handle_cancel_job never attempts to kill the raw runner PID.
+        let meta = json!({
+            "job_id": job_id,
+            "status": "running",
+            "runner_pid": std::process::id(),
+            "child_pid": u32::MAX,
+            "created_at_ms": now_epoch_ms(),
+            "started_at_ms": now_epoch_ms()
+        });
+        write_json_atomic(&job_dir.join("meta.json"), &meta).unwrap();
+        let cfg = enabled_cfg(&dir.0);
+        let resp = cancel_job_with_grace(
+            &cfg,
+            &json!({ "job_id": job_id }),
+            Some(&dir.0),
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        assert_eq!(resp["status"], "running");
+        assert_eq!(resp["cancel_requested"], true);
+        assert_eq!(resp["cancel_acknowledged"], false);
+        assert_eq!(resp["cancel_state"], "pending_unacknowledged");
+        assert_eq!(resp["already_finished"], false);
+        assert!(job_dir.join("cancel.req").is_file());
+        // On-disk meta.json must NOT have been overwritten to cancelled.
+        let disk = read_json_file(&job_dir.join("meta.json")).unwrap();
+        assert_eq!(disk["status"], "running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_liveness_rejects_invalid_pid_and_detects_current_process() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive(i32::MAX as u32 + 1));
+        assert!(is_pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn dead_runner_with_cancel_req_reconciles_to_lost_unacknowledged() {
+        let dir = make_temp_dir("cancel-lost-runner");
+        let job_dir = dir.0.join("job-lost-1");
+        fs::create_dir_all(&job_dir).unwrap();
+        let meta = json!({
+            "job_id": "job-lost-1",
+            "status": "running",
+            "runner_pid": u32::MAX,
+            "created_at_ms": 1,
+            "started_at_ms": 1
+        });
+        write_json_atomic(&job_dir.join("meta.json"), &meta).unwrap();
+        fs::write(job_dir.join("cancel.req"), b"2\n").unwrap();
+
+        let reconciled = load_and_reconcile_job(&job_dir).unwrap();
+        assert_eq!(reconciled["status"], "lost");
+        assert_eq!(reconciled["cancelled"], false);
+        assert_eq!(reconciled["cancel_requested"], true);
+        assert_eq!(reconciled["cancel_acknowledged"], false);
+        assert_eq!(reconciled["cancel_state"], "unacknowledged_runner_lost");
+    }
+
+    #[test]
+    fn legacy_terminal_meta_without_cancel_fields_stays_compatible() {
+        let dir = make_temp_dir("cancel-legacy-meta");
+        let job_dir = dir.0.join("job-legacy-ok");
+        fs::create_dir_all(&job_dir).unwrap();
+        let meta = json!({
+            "job_id": "job-legacy-ok",
+            "status": "ok",
+            "exit_code": 0,
+            "created_at_ms": 1,
+            "finished_at_ms": 2
+        });
+        write_json_atomic(&job_dir.join("meta.json"), &meta).unwrap();
+
+        let loaded = load_and_reconcile_job(&job_dir).unwrap();
+        assert_eq!(loaded["status"], "ok");
+        assert_eq!(loaded["exit_code"], 0);
+        let cfg = enabled_cfg(&dir.0);
+        let cancel_resp = handle_cancel_job(&cfg, &json!({ "job_id": "job-legacy-ok" }), Some(&dir.0)).unwrap();
+        assert_eq!(cancel_resp["status"], "ok");
+        assert_eq!(cancel_resp["already_finished"], true);
+        assert_eq!(cancel_resp["cancel_requested"], false);
+    }
+
+    #[test]
+    fn classify_runner_outcome_is_truthful_for_unverified_and_natural_exit() {
+        // Verified termination acknowledges cancelled.
+        let acked = classify_runner_outcome(true, true, false, None, None, Some(true));
+        assert_eq!(acked.status, "cancelled");
+        assert!(acked.cancelled);
+        assert!(acked.cancel_requested);
+        assert!(acked.cancel_acknowledged);
+        assert_eq!(acked.cancel_state, "acknowledged");
+
+        // Failed/unverified termination MUST NOT falsely acknowledge cancelled.
+        let unverified = classify_runner_outcome(true, true, false, None, None, Some(false));
+        assert_eq!(unverified.status, "failed");
+        assert!(!unverified.cancelled);
+        assert!(unverified.cancel_requested);
+        assert!(!unverified.cancel_acknowledged);
+        assert_eq!(unverified.cancel_state, "termination_unverified");
+
+        // Natural exit before cancel preserves exit status and does not acknowledge cancel.
+        let natural_ok = classify_runner_outcome(false, true, false, None, Some(0), None);
+        assert_eq!(natural_ok.status, "ok");
+        assert!(!natural_ok.cancelled);
+        assert!(natural_ok.cancel_requested);
+        assert!(!natural_ok.cancel_acknowledged);
+        assert_eq!(natural_ok.cancel_state, "exited_before_cancel");
+
+        let natural_fail = classify_runner_outcome(false, true, false, None, Some(7), None);
+        assert_eq!(natural_fail.status, "failed");
+        assert!(!natural_fail.cancelled);
+        assert!(natural_fail.cancel_requested);
+        assert!(!natural_fail.cancel_acknowledged);
+        assert_eq!(natural_fail.cancel_state, "exited_before_cancel");
+    }
+
+    #[test]
+    fn terminate_child_tree_on_already_exited_owned_child_skips_signal() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/s", "/c", "exit 0"]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_owned_child(cmd, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            // Wait until the OS finishes exiting the child without reaping it via wait().
+            thread::sleep(Duration::from_millis(50));
+            if let Ok(Some(status)) = owned_child_try_wait(&mut child) {
+                assert_eq!(status.code(), Some(0));
+                break;
+            }
+        }
+        let outcome = terminate_child_tree(&mut child);
+        assert!(outcome.verified_terminated);
+        assert!(!outcome.signal_attempted);
+        assert!(!outcome.escaped_descendants_possible);
+        assert_eq!(outcome.exit_status.and_then(|s| s.code()), Some(0));
+    }
+
+    #[test]
+    fn terminate_child_tree_terminates_live_owned_child_truthfully() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_owned_child(cmd, true).unwrap();
+        let outcome = terminate_child_tree(&mut child);
+        assert!(outcome.verified_terminated, "outcome={outcome:?}");
+        assert!(outcome.signal_attempted, "outcome={outcome:?}");
+        #[cfg(windows)]
+        assert!(
+            !outcome.escaped_descendants_possible,
+            "Windows JobObject should verify empty job: {outcome:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            outcome.escaped_descendants_possible,
+            "Unix PGID must report residual setsid escape possibility: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_cancel_preserves_historical_requested_and_legacy_ack() {
+        let mut confirmed = json!({
+            "status": "cancelled",
+            "cancelled": true,
+            "cancel_requested": true,
+            "cancel_acknowledged": true,
+            "cancel_state": "acknowledged"
+        });
+        normalize_terminal_cancel_response(&mut confirmed, true, false);
+        assert_eq!(confirmed["cancel_requested"], true);
+        assert_eq!(confirmed["cancel_acknowledged"], true);
+        assert_eq!(confirmed["already_finished"], true);
+
+        let mut legacy_cancelled = json!({
+            "status": "cancelled",
+            "cancelled": true
+        });
+        normalize_terminal_cancel_response(&mut legacy_cancelled, true, false);
+        assert_eq!(legacy_cancelled["cancel_requested"], true);
+        assert_eq!(legacy_cancelled["cancel_acknowledged"], true);
+        assert_eq!(legacy_cancelled["already_finished"], true);
+
+        let mut legacy_ok = json!({
+            "status": "ok",
+            "exit_code": 0
+        });
+        normalize_terminal_cancel_response(&mut legacy_ok, false, false);
+        assert_eq!(legacy_ok["cancel_requested"], false);
+        assert_eq!(legacy_ok["cancel_acknowledged"], false);
+        assert_eq!(legacy_ok["already_finished"], true);
+    }
+
+    #[test]
+    fn lost_and_unverified_termination_never_report_already_finished() {
+        let mut lost = json!({
+            "status": "lost",
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancel_acknowledged": false,
+            "cancel_state": "unacknowledged_runner_lost"
+        });
+        normalize_terminal_cancel_response(&mut lost, true, false);
+        assert_eq!(lost["cancel_requested"], true);
+        assert_eq!(lost["cancel_acknowledged"], false);
+        assert_eq!(lost["already_finished"], false);
+
+        let mut lost_race = json!({
+            "status": "lost",
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancel_acknowledged": false,
+            "cancel_state": "unacknowledged_runner_lost"
+        });
+        normalize_terminal_cancel_response(&mut lost_race, true, true);
+        assert_eq!(lost_race["cancel_requested"], true);
+        assert_eq!(lost_race["cancel_acknowledged"], false);
+        assert_eq!(lost_race["already_finished"], false);
+
+        let mut unverified = json!({
+            "status": "failed",
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancel_acknowledged": false,
+            "cancel_state": "termination_unverified",
+            "termination_verified": false
+        });
+        normalize_terminal_cancel_response(&mut unverified, true, false);
+        assert_eq!(unverified["cancel_requested"], true);
+        assert_eq!(unverified["cancel_acknowledged"], false);
+        assert_eq!(unverified["already_finished"], false);
+
+        let mut natural_ok = json!({
+            "status": "ok",
+            "exit_code": 0,
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancel_acknowledged": false,
+            "cancel_state": "exited_before_cancel"
+        });
+        normalize_terminal_cancel_response(&mut natural_ok, true, true);
+        assert_eq!(natural_ok["cancel_requested"], true);
+        assert_eq!(natural_ok["cancel_acknowledged"], false);
+        assert_eq!(natural_ok["already_finished"], true);
+    }
+
+    #[test]
+    fn resolve_job_log_capture_marks_timeout_incomplete_and_preserves_size() {
+        let dir = make_temp_dir("job-log-capture-timeout");
+        let log_path = dir.0.join("stdout.log");
+        fs::write(&log_path, b"partial-output").unwrap();
+
+        let (tx_ok, rx_ok) = mpsc::channel();
+        tx_ok.send((14, false)).unwrap();
+        assert_eq!(
+            resolve_job_log_capture(Some(rx_ok), &log_path, Duration::from_millis(50)),
+            (14, false, false)
+        );
+
+        let (_tx_hold, rx_timeout) = mpsc::channel::<(u64, bool)>();
+        assert_eq!(
+            resolve_job_log_capture(Some(rx_timeout), &log_path, Duration::from_millis(10)),
+            (14, true, true)
+        );
+
+        let (tx_drop, rx_drop) = mpsc::channel::<(u64, bool)>();
+        drop(tx_drop);
+        assert_eq!(
+            resolve_job_log_capture(Some(rx_drop), &log_path, Duration::from_millis(10)),
+            (14, true, true)
+        );
     }
 }

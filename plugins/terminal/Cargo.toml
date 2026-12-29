@@ -5,3 +5,9 @@ edition = "2021"
 
 [dependencies]
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "creation-flags", "job-object", "kill-on-drop"] }
