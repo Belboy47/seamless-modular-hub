@@ -26,6 +26,111 @@ type PendingRpc = HashMap<
     ),
 >;
 
+fn next_pending_expiry(pending: &PendingRpc) -> Option<tokio::time::Instant> {
+    pending
+        .values()
+        .map(|(deadline, _, _)| *deadline)
+        .min()
+        .map(tokio::time::Instant::from_std)
+}
+
+async fn run_async_rpc_loop<S>(
+    stream: S,
+    rx_rpc: tokio::sync::mpsc::Receiver<dashboard::pair::RpcCall>,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    run_async_rpc_loop_with_idle(stream, rx_rpc, IDLE).await
+}
+
+async fn run_async_rpc_loop_with_idle<S>(
+    mut stream: S,
+    mut rx_rpc: tokio::sync::mpsc::Receiver<dashboard::pair::RpcCall>,
+    idle: Duration,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    let mut pending = PendingRpc::new();
+    let mut buf = [0; PING.len()];
+    let mut used = 0usize;
+    let mut idle_deadline = tokio::time::Instant::now() + idle;
+    loop {
+        let now = std::time::Instant::now();
+        expire_pending_rpcs(&mut pending, now);
+        let can_accept = pending.len() < MAX_INFLIGHT_RPC;
+        let next_expiry = next_pending_expiry(&pending);
+        let n = tokio::select! {
+            Some(call) = rx_rpc.recv(), if can_accept => {
+                let Some(call) = filter_expired_queued_rpc(call, std::time::Instant::now()) else {
+                    continue;
+                };
+                timeout(IO_TIMEOUT, stream.write_all(CALL)).await??;
+                timeout(IO_TIMEOUT, stream.write_all(&(call.req_json.len() as u32).to_be_bytes())).await??;
+                timeout(IO_TIMEOUT, stream.write_all(&call.req_json)).await??;
+                timeout(IO_TIMEOUT, stream.flush()).await??;
+                pending.insert(call.id, (call.deadline, call.timeout, call.reply));
+                // Preserve baseline c4004cda semantics: outbound CALL dispatch resets IDLE.
+                idle_deadline = tokio::time::Instant::now() + idle;
+                continue;
+            }
+            () = async {
+                match next_expiry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if next_expiry.is_some() => {
+                // Do NOT reset idle_deadline on expiry timer wakeups.
+                continue;
+            }
+            res = tokio::time::timeout_at(idle_deadline, stream.read(&mut buf[used..])) => res??,
+        };
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if used < buf.len() {
+            // Partial frame progress resets IDLE on real inbound bytes.
+            idle_deadline = tokio::time::Instant::now() + idle;
+            continue;
+        }
+        used = 0;
+        if &buf == PING {
+            timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
+            timeout(IO_TIMEOUT, stream.flush()).await??;
+            idle_deadline = tokio::time::Instant::now() + idle;
+        } else if &buf == RESP {
+            let mut len_buf = [0u8; 4];
+            timeout(IO_TIMEOUT, stream.read_exact(&mut len_buf)).await??;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_RPC_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid rpc response length",
+                ));
+            }
+            let mut payload = vec![0u8; len];
+            timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await??;
+            if let Some(resp_id) = extract_rpc_id(&payload) {
+                if let Some((_, _, reply)) = pending.remove(&resp_id) {
+                    let _ = reply.send(Ok(payload));
+                }
+            }
+            idle_deadline = tokio::time::Instant::now() + idle;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected frame",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Evicts in-flight RPCs whose deadline has elapsed and explicitly sends the
 /// honest post-send timeout error before dropping the reply channel, so callers
 /// never misclassify deadline eviction as a device disconnect.
@@ -417,66 +522,10 @@ where
         if once {
             return Ok(());
         }
-        if let Some(mut rx_rpc) = rpc_rx {
+        if let Some(rx_rpc) = rpc_rx {
             let device_name = _device.as_ref().unwrap().0.clone();
             dashboard::plugins::spawn_sync(device_name);
-            let mut pending = PendingRpc::new();
-            let mut buf = [0; PING.len()];
-            let mut used = 0usize;
-            loop {
-                let now = std::time::Instant::now();
-                expire_pending_rpcs(&mut pending, now);
-                let can_accept = pending.len() < MAX_INFLIGHT_RPC;
-                let n = tokio::select! {
-                    Some(call) = rx_rpc.recv(), if can_accept => {
-                        let Some(call) = filter_expired_queued_rpc(call, std::time::Instant::now()) else {
-                            continue;
-                        };
-                        timeout(IO_TIMEOUT, stream.write_all(CALL)).await??;
-                        timeout(IO_TIMEOUT, stream.write_all(&(call.req_json.len() as u32).to_be_bytes())).await??;
-                        timeout(IO_TIMEOUT, stream.write_all(&call.req_json)).await??;
-                        timeout(IO_TIMEOUT, stream.flush()).await??;
-                        pending.insert(call.id, (call.deadline, call.timeout, call.reply));
-                        continue;
-                    }
-                    res = timeout(IDLE, stream.read(&mut buf[used..])) => res??,
-                };
-                if n == 0 {
-                    break;
-                }
-                used += n;
-                if used < buf.len() {
-                    continue;
-                }
-                used = 0;
-                if &buf == PING {
-                    timeout(IO_TIMEOUT, stream.write_all(PONG)).await??;
-                    timeout(IO_TIMEOUT, stream.flush()).await??;
-                } else if &buf == RESP {
-                    let mut len_buf = [0u8; 4];
-                    timeout(IO_TIMEOUT, stream.read_exact(&mut len_buf)).await??;
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    if len == 0 || len > MAX_RPC_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid rpc response length",
-                        ));
-                    }
-                    let mut payload = vec![0u8; len];
-                    timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await??;
-                    if let Some(resp_id) = extract_rpc_id(&payload) {
-                        if let Some((_, _, reply)) = pending.remove(&resp_id) {
-                            let _ = reply.send(Ok(payload));
-                        }
-                    }
-                } else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected frame",
-                    ));
-                }
-            }
-            return Ok(());
+            return run_async_rpc_loop(stream, rx_rpc).await;
         }
         let mut buf = [0; PING.len()];
         while timeout(IDLE, stream.read(&mut buf[..1])).await?? != 0 {
@@ -749,10 +798,334 @@ mod tests {
 
         // Genuine early disconnect (dropping sender without expiry) still classifies as disconnected.
         pending.remove(&2);
+        assert!(next_pending_expiry(&pending).is_none());
         let disc_err = rx_live.recv_timeout(Duration::from_secs(1)).unwrap_err();
         let disc_msg = dashboard::pair::classify_rpc_wait_error(disc_err, timeout);
         assert!(disc_msg.contains("device disconnected after request was sent"));
         assert!(!disc_msg.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn async_stale_pending_slots_expire_and_dispatch_fresh_rpc_on_stalled_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const IO_LIMIT: Duration = Duration::from_secs(2);
+
+        async fn read_call_frame(peer: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut tag = [0u8; 5];
+            tokio::time::timeout(IO_LIMIT, peer.read_exact(&mut tag))
+                .await
+                .expect("timed out reading CALL tag")
+                .unwrap();
+            assert_eq!(&tag, CALL);
+            let mut len_buf = [0u8; 4];
+            tokio::time::timeout(IO_LIMIT, peer.read_exact(&mut len_buf))
+                .await
+                .expect("timed out reading CALL len")
+                .unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            tokio::time::timeout(IO_LIMIT, peer.read_exact(&mut body))
+                .await
+                .expect("timed out reading CALL body")
+                .unwrap();
+            body
+        }
+
+        async fn write_resp_frame(peer: &mut tokio::net::TcpStream, body: &[u8]) {
+            tokio::time::timeout(IO_LIMIT, async {
+                peer.write_all(RESP).await?;
+                peer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+                peer.write_all(body).await?;
+                peer.flush().await
+            })
+            .await
+            .expect("timed out writing RESP frame")
+            .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            run_async_rpc_loop(sock, rx).await
+        });
+
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        // Fill all MAX_INFLIGHT_RPC slots with a shared short deadline (250ms) and do NOT reply.
+        let mut stale_rxs = Vec::new();
+        let stale_timeout = Duration::from_millis(250);
+        let stale_deadline = std::time::Instant::now() + stale_timeout;
+        for id in 1..=(MAX_INFLIGHT_RPC as u64) {
+            let (reply, rx_one) = std::sync::mpsc::channel();
+            tx.send(dashboard::pair::RpcCall {
+                id,
+                req_json: format!(r#"{{"id":{id}}}"#).into_bytes(),
+                reply,
+                deadline: stale_deadline,
+                timeout: stale_timeout,
+            })
+            .await
+            .unwrap();
+            stale_rxs.push((id, rx_one));
+        }
+
+        // Drain all 16 CALL frames from the stalled peer socket without replying.
+        for _ in 0..MAX_INFLIGHT_RPC {
+            let _ = read_call_frame(&mut peer).await;
+        }
+
+        // Queue a 17th fresh RPC after the 16 stale calls are in flight.
+        let (fresh_reply, fresh_rx) = std::sync::mpsc::channel();
+        let fresh_id = (MAX_INFLIGHT_RPC as u64) + 1;
+        let fresh_timeout = Duration::from_secs(2);
+        tx.send(dashboard::pair::RpcCall {
+            id: fresh_id,
+            req_json: format!(r#"{{"id":{fresh_id}}}"#).into_bytes(),
+            reply: fresh_reply,
+            deadline: std::time::Instant::now() + fresh_timeout,
+            timeout: fresh_timeout,
+        })
+        .await
+        .unwrap();
+
+        // Expect stale slots to expire automatically and fresh CALL #17 to arrive promptly (< 2s)
+        // even though the peer has sent zero bytes.
+        let body = read_call_frame(&mut peer).await;
+        assert_eq!(extract_rpc_id(&body), Some(fresh_id));
+
+        // All 16 stale calls must have received explicit TimedOut (not Disconnected).
+        for (id, r) in stale_rxs {
+            let err = r
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_else(|e| panic!("stale call {id} did not receive timeout: {e}"))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(err.to_string().contains("timed out"));
+            assert!(err.to_string().contains("delivery state unknown"));
+        }
+
+        // Send a late RESP for expired call #1 -> ignored silently (no panic, no replay).
+        let late = br#"{"id":1,"ok":true}"#;
+        write_resp_frame(&mut peer, late).await;
+
+        // Reply to fresh CALL #17 -> succeeds cleanly.
+        let ok_resp = format!(r#"{{"id":{fresh_id},"ok":true}}"#);
+        write_resp_frame(&mut peer, ok_resp.as_bytes()).await;
+
+        let got = tokio::task::spawn_blocking(move || fresh_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(extract_rpc_id(&got), Some(fresh_id));
+
+        drop(peer);
+        drop(tx);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn async_partial_header_survives_expiry_wakeup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let limit = Duration::from_secs(2);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            run_async_rpc_loop(sock, rx).await
+        });
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        let (r1_tx, r1_rx) = std::sync::mpsc::channel();
+        tx.send(dashboard::pair::RpcCall {
+            id: 1,
+            req_json: br#"{"id":1}"#.to_vec(),
+            reply: r1_tx,
+            deadline: std::time::Instant::now() + Duration::from_millis(150),
+            timeout: Duration::from_millis(150),
+        })
+        .await
+        .unwrap();
+        let mut tag = [0u8; 5];
+        tokio::time::timeout(limit, peer.read_exact(&mut tag)).await.unwrap().unwrap();
+        assert_eq!(&tag, CALL);
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(limit, peer.read_exact(&mut len_buf)).await.unwrap().unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        tokio::time::timeout(limit, peer.read_exact(&mut body)).await.unwrap().unwrap();
+
+        tokio::time::timeout(limit, peer.write_all(&RESP[..2])).await.unwrap().unwrap();
+        tokio::time::timeout(limit, peer.flush()).await.unwrap().unwrap();
+
+        let err = tokio::task::spawn_blocking(move || r1_rx.recv_timeout(limit))
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let (r2_tx, r2_rx) = std::sync::mpsc::channel();
+        tx.send(dashboard::pair::RpcCall {
+            id: 2,
+            req_json: br#"{"id":2}"#.to_vec(),
+            reply: r2_tx,
+            deadline: std::time::Instant::now() + Duration::from_secs(2),
+            timeout: Duration::from_secs(2),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(limit, peer.read_exact(&mut tag)).await.unwrap().unwrap();
+        assert_eq!(&tag, CALL);
+        tokio::time::timeout(limit, peer.read_exact(&mut len_buf)).await.unwrap().unwrap();
+        let mut body2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        tokio::time::timeout(limit, peer.read_exact(&mut body2)).await.unwrap().unwrap();
+        assert_eq!(extract_rpc_id(&body2), Some(2));
+
+        let ok = br#"{"id":2,"ok":true}"#;
+        tokio::time::timeout(limit, async {
+            peer.write_all(&RESP[2..]).await?;
+            peer.write_all(&(ok.len() as u32).to_be_bytes()).await?;
+            peer.write_all(ok).await?;
+            peer.flush().await
+        }).await.unwrap().unwrap();
+
+        let got = tokio::task::spawn_blocking(move || r2_rx.recv_timeout(limit))
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(extract_rpc_id(&got), Some(2));
+
+        drop(peer);
+        drop(tx);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn async_expired_queued_rpc_rejected_without_send_after_slot_eviction() {
+        use tokio::io::AsyncReadExt;
+
+        let limit = Duration::from_secs(2);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            run_async_rpc_loop(sock, rx).await
+        });
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        let stale_timeout = Duration::from_millis(250);
+        let stale_deadline = std::time::Instant::now() + stale_timeout;
+        for id in 1..=(MAX_INFLIGHT_RPC as u64) {
+            let (reply, _rx_one) = std::sync::mpsc::channel();
+            tx.send(dashboard::pair::RpcCall {
+                id,
+                req_json: format!(r#"{{"id":{id}}}"#).into_bytes(),
+                reply,
+                deadline: stale_deadline,
+                timeout: stale_timeout,
+            })
+            .await
+            .unwrap();
+        }
+        for _ in 0..MAX_INFLIGHT_RPC {
+            let mut tag = [0u8; 5];
+            tokio::time::timeout(limit, peer.read_exact(&mut tag)).await.unwrap().unwrap();
+            let mut len_buf = [0u8; 4];
+            tokio::time::timeout(limit, peer.read_exact(&mut len_buf)).await.unwrap().unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            tokio::time::timeout(limit, peer.read_exact(&mut body)).await.unwrap().unwrap();
+        }
+
+        let (r17_tx, r17_rx) = std::sync::mpsc::channel();
+        tx.send(dashboard::pair::RpcCall {
+            id: 17,
+            req_json: br#"{"id":17}"#.to_vec(),
+            reply: r17_tx,
+            deadline: std::time::Instant::now() + Duration::from_millis(100),
+            timeout: Duration::from_millis(100),
+        })
+        .await
+        .unwrap();
+        let (r18_tx, _r18_rx) = std::sync::mpsc::channel();
+        tx.send(dashboard::pair::RpcCall {
+            id: 18,
+            req_json: br#"{"id":18}"#.to_vec(),
+            reply: r18_tx,
+            deadline: std::time::Instant::now() + Duration::from_secs(2),
+            timeout: Duration::from_secs(2),
+        })
+        .await
+        .unwrap();
+
+        let err17 = tokio::task::spawn_blocking(move || r17_rx.recv_timeout(limit))
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err17.kind(), io::ErrorKind::TimedOut);
+        assert!(err17.to_string().contains("request not sent"));
+
+        let mut tag = [0u8; 5];
+        tokio::time::timeout(limit, peer.read_exact(&mut tag)).await.unwrap().unwrap();
+        assert_eq!(&tag, CALL);
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(limit, peer.read_exact(&mut len_buf)).await.unwrap().unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        tokio::time::timeout(limit, peer.read_exact(&mut body)).await.unwrap().unwrap();
+        assert_eq!(extract_rpc_id(&body), Some(18));
+
+        drop(peer);
+        drop(tx);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn async_expiry_wakeup_does_not_extend_idle_deadline() {
+        use tokio::io::AsyncReadExt;
+
+        let limit = Duration::from_secs(2);
+        let idle = Duration::from_millis(350);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            run_async_rpc_loop_with_idle(sock, rx, idle).await
+        });
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        // Dispatch call #1 expiring at 180ms (< 350ms idle). Its expiry wakeup at 180ms
+        // must NOT push the 350ms idle deadline out to 530ms.
+        let started = std::time::Instant::now();
+        let (r1_tx, r1_rx) = std::sync::mpsc::channel();
+        tx.send(dashboard::pair::RpcCall {
+            id: 1,
+            req_json: br#"{"id":1}"#.to_vec(),
+            reply: r1_tx,
+            deadline: started + Duration::from_millis(180),
+            timeout: Duration::from_millis(180),
+        })
+        .await
+        .unwrap();
+        let mut tag = [0u8; 5];
+        tokio::time::timeout(limit, peer.read_exact(&mut tag)).await.unwrap().unwrap();
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(limit, peer.read_exact(&mut len_buf)).await.unwrap().unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        tokio::time::timeout(limit, peer.read_exact(&mut body)).await.unwrap().unwrap();
+
+        let err1 = tokio::task::spawn_blocking(move || r1_rx.recv_timeout(limit))
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::TimedOut);
+
+        let srv_res = tokio::time::timeout(Duration::from_millis(320), srv_task)
+            .await
+            .expect("expiry wakeup erroneously extended idle deadline!")
+            .unwrap();
+        assert!(srv_res.is_err(), "expected idle timeout error");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(480), "idle fired too late: {elapsed:?}");
+        drop(peer);
+        drop(tx);
     }
 }
 

@@ -12,11 +12,15 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -333,9 +337,78 @@ pub(crate) fn resolve_cwd(requested: Option<&str>, root: Option<&Path>) -> Resul
     Ok(canon)
 }
 
-pub(crate) fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+#[cfg(windows)]
+pub(crate) type OwnedChild = Box<dyn ChildWrapper>;
+#[cfg(not(windows))]
+pub(crate) type OwnedChild = Child;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminateOutcome {
+    pub(crate) verified_terminated: bool,
+    pub(crate) exit_status: Option<ExitStatus>,
+    pub(crate) signal_attempted: bool,
+    pub(crate) detail: Option<String>,
+    pub(crate) escaped_descendants_possible: bool,
+}
+
+pub(crate) fn spawn_owned_child(
+    #[cfg_attr(windows, allow(unused_mut))] mut cmd: Command,
+    create_no_window: bool,
+) -> io::Result<OwnedChild> {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut wrap = CommandWrap::from(cmd);
+        if create_no_window {
+            wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
+        }
+        // Wrap JobObject inside KillOnDrop so dropping the handle closes the job
+        // with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and start_kill calls TerminateJobObject.
+        wrap.wrap(JobObject);
+        wrap.wrap(KillOnDrop);
+        wrap.spawn()
+    }
+    #[cfg(unix)]
+    {
+        let _ = create_no_window;
+        cmd.process_group(0);
+        cmd.spawn()
+    }
+}
+
+pub(crate) fn owned_child_id(child: &OwnedChild) -> u32 {
+    child.id()
+}
+
+pub(crate) fn owned_child_take_stdout(child: &mut OwnedChild) -> Option<ChildStdout> {
+    #[cfg(windows)]
+    {
+        child.stdout().take()
+    }
+    #[cfg(not(windows))]
+    {
+        child.stdout.take()
+    }
+}
+
+pub(crate) fn owned_child_take_stderr(child: &mut OwnedChild) -> Option<ChildStderr> {
+    #[cfg(windows)]
+    {
+        child.stderr().take()
+    }
+    #[cfg(not(windows))]
+    {
+        child.stderr.take()
+    }
+}
+
+pub(crate) fn owned_child_try_wait(child: &mut OwnedChild) -> io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
+pub(crate) fn wait_until(child: &mut OwnedChild, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = owned_child_try_wait(child)? {
             return Ok(Some(status));
         }
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -346,42 +419,173 @@ pub(crate) fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Opt
     }
 }
 
-pub(crate) fn terminate_child_tree(child: &mut Child) {
-    let pid = child.id();
+pub(crate) fn terminate_child_tree(child: &mut OwnedChild) -> TerminateOutcome {
+    // Recheck natural exit before sending any termination signal so we never
+    // overwrite a natural completion or signal an already-reaped PID/PGID.
+    match owned_child_try_wait(child) {
+        Ok(Some(status)) => {
+            return TerminateOutcome {
+                verified_terminated: true,
+                exit_status: Some(status),
+                signal_attempted: false,
+                detail: None,
+                escaped_descendants_possible: false,
+            };
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: false,
+                detail: Some(format!("failed to check child status before termination: {e}")),
+                escaped_descendants_possible: true,
+            };
+        }
+    }
+
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = wait_until(child, Instant::now() + REAP_GRACE);
+        if let Err(e) = child.start_kill() {
+            // Re-check once in case the job exited concurrently right before TerminateJobObject.
+            if let Ok(Some(status)) = owned_child_try_wait(child) {
+                return TerminateOutcome {
+                    verified_terminated: true,
+                    exit_status: Some(status),
+                    signal_attempted: false,
+                    detail: None,
+                    escaped_descendants_possible: false,
+                };
+            }
+            return TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: true,
+                detail: Some(format!("TerminateJobObject failed: {e}")),
+                escaped_descendants_possible: true,
+            };
+        }
+        match wait_until(child, Instant::now() + REAP_GRACE) {
+            Ok(Some(status)) => TerminateOutcome {
+                verified_terminated: true,
+                exit_status: Some(status),
+                signal_attempted: true,
+                detail: None,
+                escaped_descendants_possible: false,
+            },
+            Ok(None) => TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: true,
+                detail: Some(
+                    "job object termination was requested but the job did not empty within reap grace"
+                        .into(),
+                ),
+                escaped_descendants_possible: true,
+            },
+            Err(e) => TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: true,
+                detail: Some(format!("failed waiting for job object termination: {e}")),
+                escaped_descendants_possible: true,
+            },
+        }
     }
     #[cfg(unix)]
     {
-        let pgid = format!("-{pid}");
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if matches!(
-            wait_until(child, Instant::now() + Duration::from_millis(150)),
-            Ok(Some(_))
-        ) {
-            return;
+        // Keep the owned child leader UNREAPED through the entire TERM grace window
+        // and final SIGKILL so its PID/PGID identity stays pinned in the kernel.
+        // Reap the leader exactly once, bounded, after the final group signal.
+        let pid = owned_child_id(child);
+        // Guard against pgrp <= 1 (killpg(0, ..) would signal our own process group!).
+        let pgid = i32::try_from(pid).ok().filter(|&p| p > 1);
+
+        let killpg_checked = |pgrp: i32, sig: i32, label: &str| -> Option<String> {
+            // SAFETY: pgrp > 1 is the PGID of our still-unreaped owned child leader
+            // spawned with process_group(0), and sig is a valid POSIX signal constant.
+            let rc = unsafe { libc::killpg(pgrp, sig) };
+            if rc == 0 {
+                return None;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                // Process group already empty; not a signaling failure.
+                return None;
+            }
+            Some(format!("{label} killpg({pgrp}) failed: {err}"))
+        };
+
+        let (term_err, kill_err, direct_kill_err) = if let Some(pgrp) = pgid {
+            let t_err = killpg_checked(pgrp, libc::SIGTERM, "SIGTERM");
+            // Preserve 150ms TERM grace WITHOUT calling try_wait() (which would reap
+            // the leader and release PGID identity before final SIGKILL).
+            thread::sleep(Duration::from_millis(150));
+            // Leader is still unreaped here, so PGID identity remains pinned.
+            let k_err = killpg_checked(pgrp, libc::SIGKILL, "SIGKILL");
+            let d_err = if k_err.is_some() {
+                child.kill().err().map(|e| format!("child.kill() failed: {e}"))
+            } else {
+                None
+            };
+            (t_err, k_err, d_err)
+        } else {
+            (
+                Some(format!("refused unsafe killpg for invalid pid {pid}")),
+                None,
+                child.kill().err().map(|e| format!("child.kill() failed: {e}")),
+            )
+        };
+
+        // Never claim whole-tree termination verified if group signaling failed,
+        // even when the direct child leader reaped cleanly.
+        let group_signal_failed = term_err.is_some() || kill_err.is_some() || pgid.is_none();
+
+        // Reap the owned child exactly once, bounded. Never signal PGID after this point.
+        match wait_until(child, Instant::now() + REAP_GRACE) {
+            Ok(Some(status)) => TerminateOutcome {
+                verified_terminated: !group_signal_failed,
+                exit_status: Some(status),
+                signal_attempted: true,
+                detail: if group_signal_failed {
+                    let sig_err = term_err
+                        .or(kill_err)
+                        .or(direct_kill_err)
+                        .unwrap_or_else(|| "group signal error".into());
+                    Some(format!(
+                        "direct child leader reaped, but group signaling failed ({sig_err}); descendants may remain"
+                    ))
+                } else {
+                    Some(
+                        "owned process group signaled (SIGTERM, 150ms grace, SIGKILL) and leader reaped; descendants that called setsid() may remain"
+                            .into(),
+                    )
+                },
+                escaped_descendants_possible: true,
+            },
+            Ok(None) => TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: true,
+                detail: Some(format!(
+                    "leader did not exit within reap grace after killpg SIGKILL ({})",
+                    term_err
+                        .or(kill_err)
+                        .or(direct_kill_err)
+                        .unwrap_or_else(|| "no signal error".into())
+                )),
+                escaped_descendants_possible: true,
+            },
+            Err(e) => TerminateOutcome {
+                verified_terminated: false,
+                exit_status: None,
+                signal_attempted: true,
+                detail: Some(format!(
+                    "failed waiting for owned leader reap after SIGKILL: {e}"
+                )),
+                escaped_descendants_possible: true,
+            },
         }
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = wait_until(child, Instant::now() + REAP_GRACE);
     }
 }
 
@@ -435,45 +639,47 @@ fn handle_run_command(cfg: &LocalConfig, args: &Value) -> Result<Value, String> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_owned_child(cmd, false)
         .map_err(|e| format!("failed to spawn shell '{}': {e}", shell.canonical()))?;
 
-    let stdout_rx = child
-        .stdout
-        .take()
+    let stdout_rx = owned_child_take_stdout(&mut child)
         .map(|r| spawn_pipe_reader(r, max_output_bytes));
-    let stderr_rx = child
-        .stderr
-        .take()
+    let stderr_rx = owned_child_take_stderr(&mut child)
         .map(|r| spawn_pipe_reader(r, max_output_bytes));
 
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
+    let mut term_outcome: Option<TerminateOutcome> = None;
     let exit_status = match wait_until(&mut child, deadline) {
         Ok(Some(status)) => Some(status),
         Ok(None) => {
-            timed_out = true;
-            terminate_child_tree(&mut child);
-            None
+            let outcome = terminate_child_tree(&mut child);
+            if !outcome.signal_attempted && outcome.exit_status.is_some() {
+                // Child exited naturally just before timeout termination began.
+                outcome.exit_status
+            } else {
+                timed_out = true;
+                term_outcome = Some(outcome);
+                None
+            }
         }
         Err(e) => {
-            terminate_child_tree(&mut child);
-            return Err(format!("failed while waiting for child process: {e}"));
+            let outcome = terminate_child_tree(&mut child);
+            let suffix = outcome
+                .detail
+                .as_deref()
+                .map(|d| format!("; cleanup: {d}"))
+                .unwrap_or_default();
+            return Err(format!("failed while waiting for child process: {e}{suffix}"));
         }
     };
 
-    let (stdout, stdout_bytes, stdout_truncated) = stdout_rx
-        .and_then(|rx| rx.recv_timeout(PIPE_JOIN_GRACE).ok())
-        .unwrap_or_default();
-    let (stderr, stderr_bytes, stderr_truncated) = stderr_rx
-        .and_then(|rx| rx.recv_timeout(PIPE_JOIN_GRACE).ok())
-        .unwrap_or_default();
+    let (stdout, stdout_bytes, stdout_truncated, stdout_capture_incomplete) =
+        resolve_pipe_capture(stdout_rx, PIPE_JOIN_GRACE);
+    let (stderr, stderr_bytes, stderr_truncated, stderr_capture_incomplete) =
+        resolve_pipe_capture(stderr_rx, PIPE_JOIN_GRACE);
+    let capture_incomplete = stdout_capture_incomplete || stderr_capture_incomplete;
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = exit_status.and_then(|s| s.code());
@@ -497,10 +703,39 @@ fn handle_run_command(cfg: &LocalConfig, args: &Value) -> Result<Value, String> 
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
         "stdout_bytes": stdout_bytes,
-        "stderr_bytes": stderr_bytes
+        "stderr_bytes": stderr_bytes,
+        "stdout_capture_incomplete": stdout_capture_incomplete,
+        "stderr_capture_incomplete": stderr_capture_incomplete
     });
+    if capture_incomplete {
+        result["capture_incomplete"] = json!(true);
+    }
+    if let Some(outcome) = term_outcome {
+        result["termination_verified"] = json!(outcome.verified_terminated);
+        result["escaped_descendants_possible"] = json!(outcome.escaped_descendants_possible);
+        if let Some(detail) = outcome.detail {
+            result["termination_detail"] = json!(detail);
+        }
+    }
     enforce_serialized_budget(&mut result);
     Ok(result)
+}
+
+/// Joins a synchronous command pipe reader within `grace`.
+/// If the reader times out or disconnects before sending captured output,
+/// returns an explicit `truncated = true` and `capture_incomplete = true`
+/// marker instead of silently reporting clean empty output.
+fn resolve_pipe_capture(
+    rx: Option<mpsc::Receiver<(String, usize, bool)>>,
+    grace: Duration,
+) -> (String, usize, bool, bool) {
+    let Some(rx) = rx else {
+        return (String::new(), 0, false, false);
+    };
+    match rx.recv_timeout(grace) {
+        Ok((text, bytes, truncated)) => (text, bytes, truncated, false),
+        Err(_) => (String::new(), 0, true, true),
+    }
 }
 
 fn trim_string_for_json_budget(s: &str, max_bytes: usize) -> String {
@@ -768,5 +1003,33 @@ mod tests {
             assert_eq!(res["status"], "ok");
             assert!(res["stdout"].as_str().unwrap().contains("stdin-eof"));
         }
+    }
+
+    #[test]
+    fn resolve_pipe_capture_marks_timeout_and_disconnect_incomplete() {
+        let (tx_ok, rx_ok) = mpsc::channel();
+        tx_ok.send(("hello".to_string(), 5, false)).unwrap();
+        assert_eq!(
+            resolve_pipe_capture(Some(rx_ok), Duration::from_millis(50)),
+            ("hello".to_string(), 5, false, false)
+        );
+
+        let (_tx_hold, rx_timeout) = mpsc::channel::<(String, usize, bool)>();
+        assert_eq!(
+            resolve_pipe_capture(Some(rx_timeout), Duration::from_millis(10)),
+            (String::new(), 0, true, true)
+        );
+
+        let (tx_drop, rx_drop) = mpsc::channel::<(String, usize, bool)>();
+        drop(tx_drop);
+        assert_eq!(
+            resolve_pipe_capture(Some(rx_drop), Duration::from_millis(10)),
+            (String::new(), 0, true, true)
+        );
+
+        assert_eq!(
+            resolve_pipe_capture(None, Duration::from_millis(10)),
+            (String::new(), 0, false, false)
+        );
     }
 }
