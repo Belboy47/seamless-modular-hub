@@ -1,5 +1,6 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
@@ -172,68 +173,20 @@ fn server_name_for(address: SocketAddr, sni: Option<&str>) -> io::Result<ServerN
     Ok(ServerName::IpAddress(address.ip().into()))
 }
 
-fn decode_b64(input: &str) -> io::Result<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => 64,
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid base64 in PEM certificate",
-                ))
-            }
-        };
-        vals.push(v);
-    }
-    if vals.len() % 4 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated base64 in PEM certificate",
-        ));
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.as_chunks::<4>().0 {
-        let [a, b, c, d] = *chunk;
-        if a == 64 || b == 64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid base64 padding in PEM certificate",
-            ));
-        }
-        out.push((a << 2) | (b >> 4));
-        if c != 64 {
-            out.push((b << 4) | (c >> 2));
-            if d != 64 {
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
-}
-
 pub fn parse_pem_certs(pem: &str) -> io::Result<Vec<CertificateDer<'static>>> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
     let mut certs = Vec::new();
-    let mut rest = pem;
-    while let Some(start) = rest.find(BEGIN) {
-        let after = &rest[start + BEGIN.len()..];
-        let Some(end) = after.find(END) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unterminated PEM certificate block",
-            ));
-        };
-        let der = decode_b64(&after[..end])?;
-        certs.push(CertificateDer::from(der));
-        rest = &after[end + END.len()..];
+    for item in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        let cert = item.map_err(|err| {
+            let msg = match err {
+                PemError::MissingSectionEnd { .. } => "unterminated PEM certificate block",
+                PemError::IllegalSectionStart { .. } => "illegal PEM section start marker",
+                PemError::Base64Decode(_) => "invalid base64 in PEM certificate",
+                PemError::SectionTooLarge => "PEM certificate section too large",
+                _ => "invalid PEM certificate data",
+            };
+            io::Error::new(io::ErrorKind::InvalidData, msg)
+        })?;
+        certs.push(cert);
     }
     if certs.is_empty() {
         return Err(io::Error::new(
@@ -362,5 +315,59 @@ mod tests {
         assert_eq!(certs.len(), 1);
         assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
         assert!(parse_pem_certs("not a pem").is_err());
+    }
+
+    #[test]
+    fn parses_multi_cert_bundle_with_whitespace_and_comments() {
+        let pem = concat!(
+            "# leading comment\r\n",
+            "-----BEGIN CERTIFICATE-----\r\n",
+            "  AQID \t\r\n",
+            "  BA== \r\n",
+            "-----END CERTIFICATE-----\r\n",
+            "trailing note between certs\n",
+            "-----BEGIN PUBLIC KEY-----\n",
+            "AQIDBA==\n",
+            "-----END PUBLIC KEY-----\n",
+            "-----BEGIN CERTIFICATE-----\n",
+            "BQYHCA==\n",
+            "-----END CERTIFICATE-----\n",
+        );
+        let certs = parse_pem_certs(pem).unwrap();
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(certs[1].as_ref(), &[5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_pem_inputs() {
+        let cases = [
+            "",
+            "   \r\n\t  ",
+            "-----BEGIN PUBLIC KEY-----\nAQIDBA==\n-----END PUBLIC KEY-----\n",
+            "-----BEGIN CERTIFICATE-----\nAQIDBA==\n",
+            "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END PRIVATE KEY-----\n",
+            "----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAQ=A\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n==AA\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAQ==AQID\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        ];
+        for (idx, bad) in cases.iter().enumerate() {
+            let err = parse_pem_certs(bad)
+                .expect_err(&format!("case {idx} unexpectedly succeeded"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "case {idx}");
+            assert!(!err.to_string().contains("AQID"), "case {idx} leaked input");
+        }
+    }
+
+    #[test]
+    fn invalid_der_in_valid_pem_is_rejected_by_root_store() {
+        let pem = "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n";
+        let certs = parse_pem_certs(pem).unwrap();
+        let mut roots = RootCertStore::empty();
+        let (added, ignored) = roots.add_parsable_certificates(certs);
+        assert_eq!(added, 0);
+        assert_eq!(ignored, 1);
     }
 }

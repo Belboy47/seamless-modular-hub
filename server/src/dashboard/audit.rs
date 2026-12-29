@@ -83,6 +83,18 @@ pub fn record_in_db(
     let _ = record_in(db, actor, action, target, outcome, detail);
 }
 
+/// Strict audit record returning any database error (for transactional callers).
+pub fn record_in_db_strict(
+    db: &Connection,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+) -> io::Result<()> {
+    record_in(db, actor, action, target, outcome, detail)
+}
+
 /// Recent audit entries using an already-locked `Connection`.
 pub fn list_recent_in_db(db: &Connection, limit: usize) -> Vec<AuditEntry> {
     recent_in(db, limit).unwrap_or_default()

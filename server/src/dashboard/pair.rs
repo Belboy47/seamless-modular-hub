@@ -14,6 +14,9 @@ use std::{
 };
 
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded per-device outbound RPC queue depth (2x `MAX_INFLIGHT_RPC` = 16).
+/// At `MAX_RPC_BYTES` = 65,536, caps buffered request payloads at ~2 MiB per device.
+pub const MAX_QUEUED_RPC: usize = 32;
 const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 55_000;
 
@@ -29,7 +32,7 @@ pub fn rpc_timeout() -> Duration {
     parse_rpc_timeout(std::env::var("SMH_RPC_TIMEOUT_MS").ok().as_deref())
 }
 
-fn classify_rpc_wait_error(err: std::sync::mpsc::RecvTimeoutError, timeout: Duration) -> String {
+pub(crate) fn classify_rpc_wait_error(err: std::sync::mpsc::RecvTimeoutError, timeout: Duration) -> String {
     match err {
         std::sync::mpsc::RecvTimeoutError::Disconnected => {
             "device disconnected after request was sent (delivery state unknown; verify target state before retrying)".to_string()
@@ -46,14 +49,45 @@ pub struct RpcCall {
     pub id: u64,
     pub req_json: Vec<u8>,
     pub reply: std::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+    pub deadline: Instant,
+    pub timeout: Duration,
+}
+
+impl RpcCall {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
 }
 
 pub enum Stop {
-    Blocking(Socket, std::sync::mpsc::Sender<RpcCall>),
+    Blocking(Socket, std::sync::mpsc::SyncSender<RpcCall>),
     Async(
         tokio::sync::oneshot::Sender<()>,
-        tokio::sync::mpsc::UnboundedSender<RpcCall>,
+        tokio::sync::mpsc::Sender<RpcCall>,
     ),
+}
+
+fn enqueue_rpc(stop: &Stop, call: RpcCall) -> Result<(), String> {
+    match stop {
+        Stop::Blocking(_, rpc_tx) => match rpc_tx.try_send(call) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                Err("device rpc queue full (request not sent)".to_string())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                Err("device disconnected".to_string())
+            }
+        },
+        Stop::Async(_, rpc_tx) => match rpc_tx.try_send(call) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                Err("device rpc queue full (request not sent)".to_string())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err("device disconnected".to_string())
+            }
+        },
+    }
 }
 struct Request {
     name: String,
@@ -319,26 +353,25 @@ pub fn call_device_plugin_op_with_request_id(
         body["request_id"] = serde_json::Value::String(rid.to_string());
     }
     let req_json = serde_json::to_vec(&body).unwrap();
+    let timeout = rpc_timeout();
+    let deadline = Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::channel();
     let call = RpcCall {
         id,
         req_json,
         reply: tx,
+        deadline,
+        timeout,
     };
     {
         let state = STATE.lock().unwrap();
         match state.active.get(name) {
-            Some(Stop::Blocking(_, rpc_tx)) => rpc_tx
-                .send(call)
-                .map_err(|_| "device disconnected".to_string())?,
-            Some(Stop::Async(_, rpc_tx)) => rpc_tx
-                .send(call)
-                .map_err(|_| "device disconnected".to_string())?,
+            Some(stop) => enqueue_rpc(stop, call)?,
             None => return Err("device is offline or not paired".to_string()),
         }
     }
-    let timeout = rpc_timeout();
-    match rx.recv_timeout(timeout) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(e.to_string()),
         Err(e) => Err(classify_rpc_wait_error(e, timeout)),
@@ -397,6 +430,131 @@ fn classifies_rpc_disconnect_vs_timeout_honestly() {
     assert!(tout.contains("5000 ms"));
     assert!(tout.contains("may still be executing"));
     assert!(tout.contains("delivery state unknown"));
+}
+
+#[cfg(test)]
+fn dummy_call(id: u64) -> (RpcCall, std::sync::mpsc::Receiver<io::Result<Vec<u8>>>) {
+    let (reply, rx) = std::sync::mpsc::channel();
+    (
+        RpcCall {
+            id,
+            req_json: format!(r#"{{"id":{id}}}"#).into_bytes(),
+            reply,
+            deadline: Instant::now() + Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+        },
+        rx,
+    )
+}
+
+#[cfg(test)]
+fn dummy_stop_socket() -> Socket {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    socket2::SockRef::from(&stream).try_clone().unwrap()
+}
+
+#[test]
+fn blocking_bounded_queue_fails_fast_and_recovers() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_RPC);
+    let stop = Stop::Blocking(dummy_stop_socket(), tx);
+
+    for i in 1..=(MAX_QUEUED_RPC as u64) {
+        let (call, _r) = dummy_call(i);
+        assert!(enqueue_rpc(&stop, call).is_ok(), "slot {i} should enqueue");
+    }
+
+    let (overflow, _r) = dummy_call((MAX_QUEUED_RPC + 1) as u64);
+    let err = enqueue_rpc(&stop, overflow).unwrap_err();
+    assert_eq!(err, "device rpc queue full (request not sent)");
+    assert!(!err.contains("delivery state unknown"));
+
+    // Drain one slot and confirm recovery works immediately without retry logic.
+    let first = rx.recv().unwrap();
+    assert_eq!(first.id, 1);
+    let (recovered, _r) = dummy_call(999);
+    assert!(enqueue_rpc(&stop, recovered).is_ok());
+
+    // Dropping receiver reports disconnected honestly.
+    drop(rx);
+    let (after_drop, _r) = dummy_call(1000);
+    assert_eq!(enqueue_rpc(&stop, after_drop).unwrap_err(), "device disconnected");
+}
+
+#[test]
+fn async_bounded_queue_fails_fast_and_recovers() {
+    let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_QUEUED_RPC);
+    let stop = Stop::Async(cancel_tx, tx);
+
+    for i in 1..=(MAX_QUEUED_RPC as u64) {
+        let (call, _r) = dummy_call(i);
+        assert!(enqueue_rpc(&stop, call).is_ok(), "slot {i} should enqueue");
+    }
+
+    let (overflow, _r) = dummy_call((MAX_QUEUED_RPC + 1) as u64);
+    let err = enqueue_rpc(&stop, overflow).unwrap_err();
+    assert_eq!(err, "device rpc queue full (request not sent)");
+    assert!(!err.contains("delivery state unknown"));
+
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first.id, 1);
+    let (recovered, _r) = dummy_call(999);
+    assert!(enqueue_rpc(&stop, recovered).is_ok());
+
+    drop(rx);
+    let (after_drop, _r) = dummy_call(1000);
+    assert_eq!(enqueue_rpc(&stop, after_drop).unwrap_err(), "device disconnected");
+}
+
+#[test]
+fn concurrent_callers_on_stalled_bounded_queue_never_block_or_overfill() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_RPC);
+    let stop = Arc::new(Stop::Blocking(dummy_stop_socket(), tx));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let full_count = Arc::new(AtomicUsize::new(0));
+
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let stop = Arc::clone(&stop);
+            let ok_count = Arc::clone(&ok_count);
+            let full_count = Arc::clone(&full_count);
+            std::thread::spawn(move || {
+                for j in 0..8 {
+                    let (call, _r) = dummy_call((t * 100 + j + 1) as u64);
+                    match enqueue_rpc(&stop, call) {
+                        Ok(()) => {
+                            ok_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if e == "device rpc queue full (request not sent)" => {
+                            full_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("unexpected error: {e}"),
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for th in threads {
+        th.join().unwrap();
+    }
+
+    assert_eq!(ok_count.load(Ordering::Relaxed), MAX_QUEUED_RPC);
+    assert_eq!(full_count.load(Ordering::Relaxed), 64 - MAX_QUEUED_RPC);
+
+    // Confirm all queued items can be drained cleanly and queue accepts new calls again.
+    let mut drained = 0;
+    while rx.try_recv().is_ok() {
+        drained += 1;
+    }
+    assert_eq!(drained, MAX_QUEUED_RPC);
+    let (after_drain, _r) = dummy_call(2000);
+    assert!(enqueue_rpc(&stop, after_drain).is_ok());
 }
 
 #[test]

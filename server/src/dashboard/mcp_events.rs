@@ -85,7 +85,9 @@ fn events_err_code(kind: EventsErr) -> i64 {
 }
 
 pub fn init(db: &Connection) -> io::Result<()> {
-    db.execute_batch(
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    // 1) Create tables first (without indexing legacy-added columns yet).
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS mcp_event_subscriptions(
             subscription_id TEXT PRIMARY KEY NOT NULL,
             principal TEXT NOT NULL,
@@ -125,20 +127,33 @@ pub fn init(db: &Connection) -> io::Result<()> {
             callback_url TEXT NOT NULL,
             verified_at INTEGER NOT NULL,
             PRIMARY KEY (principal, callback_url)
-        );
-        CREATE INDEX IF NOT EXISTS idx_mcp_subs_event ON mcp_event_subscriptions(event_name, active);
+        );",
+    )
+    .map_err(io::Error::other)?;
+
+    // 2) Inspect existing columns and add only missing legacy columns strictly.
+    let existing_cols = super::mcp::table_columns(&tx, "mcp_event_deliveries")?;
+    for (col, def_sql) in [
+        ("principal", "TEXT NOT NULL DEFAULT ''"),
+        ("target_agent_id", "TEXT"),
+        ("target_session_id", "TEXT"),
+        ("max_attempts", "INTEGER NOT NULL DEFAULT 5"),
+        ("next_attempt_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing_cols.iter().any(|c| c == col) {
+            let ddl = format!("ALTER TABLE mcp_event_deliveries ADD COLUMN {col} {def_sql}");
+            tx.execute(&ddl, []).map_err(io::Error::other)?;
+        }
+    }
+
+    // 3) Create indexes only after legacy columns are guaranteed to exist.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_mcp_subs_event ON mcp_event_subscriptions(event_name, active);
         CREATE INDEX IF NOT EXISTS idx_mcp_deliveries_due ON mcp_event_deliveries(status, next_attempt_at);",
     )
     .map_err(io::Error::other)?;
-    for ddl in [
-        "ALTER TABLE mcp_event_deliveries ADD COLUMN principal TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE mcp_event_deliveries ADD COLUMN target_agent_id TEXT",
-        "ALTER TABLE mcp_event_deliveries ADD COLUMN target_session_id TEXT",
-        "ALTER TABLE mcp_event_deliveries ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 5",
-        "ALTER TABLE mcp_event_deliveries ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
-    ] {
-        let _ = db.execute(ddl, []);
-    }
+
+    tx.commit().map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -199,54 +214,18 @@ pub struct DeliveryReport {
     pub last_error: Option<String>,
 }
 
-/// Pure-Rust RFC 2104 HMAC-SHA256 using sha2::Sha256.
+/// RFC 2104 HMAC-SHA256 reusing already-locked `ring::hmac` (0 new crates).
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    let signing_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&signing_key, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 pub fn b64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(data)
 }
 
 pub fn b64_decode(input: &str) -> Option<Vec<u8>> {
@@ -407,76 +386,23 @@ pub struct ParsedCallbackUrl {
 }
 
 pub fn parse_callback_url(raw: &str, allow_loopback: bool) -> Result<ParsedCallbackUrl, String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("invalid URI characters or length".into());
+    }
     let s = raw.trim();
-    if s.is_empty() || s.len() > 2048 || s.contains('#') || s.chars().any(char::is_control) {
-        return Err("invalid callback URL".into());
-    }
-    let (https, rest) = if let Some(r) = s.strip_prefix("https:").and_then(|v| v.strip_prefix("//"))
-    {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix("http:").and_then(|v| v.strip_prefix("//")) {
-        if !allow_loopback {
-            return Err("callback URL must use HTTPS".into());
-        }
-        (false, r)
-    } else {
-        return Err("callback URL must use HTTPS".into());
+    let policy = super::url_authority::AuthorityPolicy {
+        max_len: 2048,
+        origin_only: false,
+        allow_http_loopback: allow_loopback,
+        case_insensitive_localhost: false,
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err("callback URL must not contain userinfo or empty host".into());
-    }
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let end = bracketed
-            .find(']')
-            .ok_or_else(|| "invalid IPv6 host".to_string())?;
-        let h = &bracketed[..end];
-        let rem = &bracketed[end + 1..];
-        let p = if let Some(port_s) = rem.strip_prefix(':') {
-            port_s
-                .parse::<u16>()
-                .map_err(|_| "invalid port".to_string())?
-        } else if rem.is_empty() {
-            if https {
-                443
-            } else {
-                80
-            }
-        } else {
-            return Err("invalid authority".into());
-        };
-        (h.to_string(), p)
-    } else if let Some((h, port_s)) = authority.rsplit_once(':') {
-        let p = port_s
-            .parse::<u16>()
-            .map_err(|_| "invalid port".to_string())?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), if https { 443 } else { 80 })
-    };
-    if host.is_empty() {
-        return Err("empty callback host".into());
-    }
-    if !https && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return Err("plain HTTP callbacks are only allowed on loopback in dev mode".into());
-    }
-    let default_port = if https { 443 } else { 80 };
-    let host_header = if port == default_port {
-        host.clone()
-    } else if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let parsed = super::url_authority::parse_http_authority(s, policy).map_err(String::from)?;
     Ok(ParsedCallbackUrl {
-        https,
-        host,
-        port,
-        path_and_query: path_and_query.to_string(),
-        host_header,
+        https: parsed.https,
+        host: parsed.host,
+        port: parsed.port,
+        path_and_query: parsed.path_and_query,
+        host_header: parsed.host_header,
     })
 }
 
@@ -522,8 +448,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if (seg[0] & 0xe000) != 0x2000 {
         return false;
     }
-    if (seg[0] == 0x2001 && seg[1] < 0x0200)
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+    if (seg[0] == 0x2001 && (seg[1] < 0x0200 || seg[1] == 0x0db8))
         || seg[0] == 0x2002
         || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
     {
@@ -1977,6 +1902,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_callback_url_handles_query_only_ipv6_brackets_and_strict_limits() {
+        // Query-only URL without '/' gets leading '/' in path_and_query
+        let q = parse_callback_url("https://hook.test?token=abc", false).unwrap();
+        assert_eq!(q.host, "hook.test");
+        assert_eq!(q.port, 443);
+        assert_eq!(q.path_and_query, "/?token=abc");
+        assert_eq!(q.host_header, "hook.test");
+
+        // IPv6 Host header MUST be bracketed even on default port (RFC 9110 §7.2)
+        let v6_def = parse_callback_url("https://[2001:db8::1]/hook", false).unwrap();
+        assert_eq!(v6_def.host, "2001:db8::1");
+        assert_eq!(v6_def.port, 443);
+        assert_eq!(v6_def.host_header, "[2001:db8::1]");
+
+        let v6_port = parse_callback_url("https://[2001:db8::1]:8443/hook", false).unwrap();
+        assert_eq!(v6_port.host_header, "[2001:db8::1]:8443");
+
+        let v6_lo = parse_callback_url("http://[::1]/hook", true).unwrap();
+        assert_eq!(v6_lo.host, "::1");
+        assert_eq!(v6_lo.port, 80);
+        assert_eq!(v6_lo.host_header, "[::1]");
+
+        let v6_map = parse_callback_url("https://[::ffff:192.0.2.1]/hook", false).unwrap();
+        assert_eq!(v6_map.host, "::ffff:192.0.2.1");
+        assert_eq!(v6_map.host_header, "[::ffff:192.0.2.1]");
+
+        // Malformed syntax / ports / controls rejected
+        for bad in [
+            "https://[::gggg]/hook",
+            "https://2001:db8::1/hook",
+            "https://hook.test:0/hook",
+            "https://hook.test:+443/hook",
+            "https://hook.test:65536/hook",
+            "https://hook.test\\evil/hook",
+            "https://hook.test/hook\r\n",
+            "https://hook.test/hook#frag",
+            "http://LOCALHOST:8080/hook",
+            "http://127.0.0.1.attacker.test/hook",
+            "http://localhost.attacker.test/hook",
+        ] {
+            assert!(
+                parse_callback_url(bad, true).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+
+        // Exact 2048-byte limit accepted; 2049 rejected
+        let prefix = "https://hook.test/";
+        let exact_2048 = format!("{prefix}{}", "a".repeat(2048 - prefix.len()));
+        let over_2049 = format!("{prefix}{}", "a".repeat(2049 - prefix.len()));
+        assert_eq!(exact_2048.len(), 2048);
+        assert!(parse_callback_url(&exact_2048, false).is_ok());
+        assert!(parse_callback_url(&over_2049, false).is_err());
+    }
+
+    #[test]
     fn negative_authorization_blocks_cross_agent_subscribe_and_revoked_delivery() {
         let db_lock = setup_test_db();
         {
@@ -2348,5 +2329,202 @@ mod tests {
 
         assert_eq!(worker_handle.join().unwrap(), 1);
         srv_handle.join().unwrap();
+    }
+
+    fn bytes_to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vectors_and_empty() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            bytes_to_hex(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            bytes_to_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6 (131-byte key > 64-byte SHA-256 block size)
+        assert_eq!(
+            bytes_to_hex(&hmac_sha256(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Empty key and empty data
+        assert_eq!(
+            bytes_to_hex(&hmac_sha256(&[], &[])),
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        );
+    }
+
+    #[test]
+    fn b64_decode_preserves_dual_alphabet_and_rejects_malformed() {
+        let sample = [0xfbu8, 0xffu8, 0xfeu8];
+        let std_enc = b64_encode(&sample);
+        assert_eq!(std_enc, "+//+");
+        assert_eq!(b64_decode(&std_enc).as_deref(), Some(&sample[..]));
+        // URL-safe alphabet and mixed dual-alphabet currently accepted by b64_decode
+        assert_eq!(b64_decode("-__-").as_deref(), Some(&sample[..]));
+        assert_eq!(b64_decode("+__-").as_deref(), Some(&sample[..]));
+        // Malformed inputs rejected
+        assert_eq!(b64_decode(""), None);
+        assert_eq!(b64_decode("abc"), None);
+        assert_eq!(b64_decode("=abc"), None);
+        assert_eq!(b64_decode("ab=c"), None);
+        assert_eq!(b64_decode("ab$d"), None);
+    }
+
+    fn legacy_b64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn b64_encode_matches_legacy_and_decode_preserves_quirks() {
+        for len in [0usize, 1, 2, 3, 24, 32, 64, 256] {
+            let input: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let got = b64_encode(&input);
+            assert_eq!(got, legacy_b64_encode(&input), "mismatch at len={len}");
+            if len == 0 {
+                assert_eq!(b64_decode(&got), None);
+            } else {
+                assert_eq!(b64_decode(&got).unwrap(), input);
+            }
+        }
+
+        // Exact existing decoder quirks preserved:
+        assert_eq!(b64_decode(""), None);
+        assert_eq!(b64_decode("   "), None);
+        assert_eq!(b64_decode("  Zm9v  "), Some(b"foo".to_vec()));
+        // Dual mixed alphabet (+, -, /, _ in the same quad)
+        assert_eq!(b64_decode("+-_/"), b64_decode("++//"));
+        // Non-zero trailing bits allowed
+        assert_eq!(b64_decode("AB=="), Some(vec![0]));
+        // Non-final padding quad accepted because pad is reset per 4-byte chunk
+        assert_eq!(b64_decode("AA==AAAA"), Some(vec![0, 0, 0, 0]));
+        // Invalid padding positions and length
+        assert_eq!(b64_decode("=AAA"), None);
+        assert_eq!(b64_decode("A=AA"), None);
+        assert_eq!(b64_decode("abc"), None);
+
+        // Webhook secret bounds (24..=64 decoded bytes)
+        assert!(parse_whsec_secret(&format!("whsec_{}", b64_encode(&[1u8; 23]))).is_none());
+        assert!(parse_whsec_secret(&format!("whsec_{}", b64_encode(&[1u8; 24]))).is_some());
+        assert!(parse_whsec_secret(&format!("whsec_{}", b64_encode(&[1u8; 64]))).is_some());
+        assert!(parse_whsec_secret(&format!("whsec_{}", b64_encode(&[1u8; 65]))).is_none());
+    }
+
+    #[test]
+    fn legacy_event_table_missing_next_attempt_at_repros_old_failure_and_upgrades_atomically() {
+        let legacy_ddl = "CREATE TABLE mcp_event_deliveries(
+            delivery_id TEXT PRIMARY KEY NOT NULL,
+            subscription_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            event_name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            http_status INTEGER,
+            last_error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );";
+
+        // 1) Confirm old ordering (index before ALTER) actually fails on legacy DB.
+        let repro = Connection::open_in_memory().unwrap();
+        repro.execute_batch(legacy_ddl).unwrap();
+        let old_err = repro
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_deliveries_due ON mcp_event_deliveries(status, next_attempt_at);",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            old_err.contains("no such column: next_attempt_at"),
+            "expected legacy index failure, got: {old_err}"
+        );
+
+        // 2) Fixed init upgrades legacy DB with existing row intact, adds all 5 columns + index, and is idempotent.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(legacy_ddl).unwrap();
+        db.execute(
+            "INSERT INTO mcp_event_deliveries(delivery_id, subscription_id, event_id, event_name, payload_json, status, attempt_count, created_at, updated_at)
+             VALUES ('dlv-1', 'sub-1', 'evt-1', 'test.evt', '{}', 'pending', 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap(); // idempotent second call
+
+        let (dlv_id, principal, max_att, next_att): (String, String, i64, i64) = db
+            .query_row(
+                "SELECT delivery_id, principal, max_attempts, next_attempt_at FROM mcp_event_deliveries WHERE delivery_id='dlv-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((dlv_id.as_str(), principal.as_str(), max_att, next_att), ("dlv-1", "", 5, 0));
+
+        // Exact 3 tables and exact 2 indexes (no extra index, no user_version touched).
+        let idx_names: Vec<String> = {
+            let mut stmt = db
+                .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(idx_names, vec!["idx_mcp_deliveries_due", "idx_mcp_subs_event"]);
+        let uv: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, 0, "mcp_events::init must not write global PRAGMA user_version");
+
+        // 3) Fresh DB init + idempotence.
+        let fresh = Connection::open_in_memory().unwrap();
+        init(&fresh).unwrap();
+        init(&fresh).unwrap();
+        let fresh_tables: i64 = fresh
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mcp_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_tables, 3);
+
+        // 4) Error propagation & forced rollback: incompatible existing object fails cleanly.
+        let bad = Connection::open_in_memory().unwrap();
+        bad.execute_batch("CREATE VIEW mcp_event_deliveries AS SELECT 1 AS delivery_id;").unwrap();
+        assert!(init(&bad).is_err(), "init must propagate ALTER error on invalid object");
+        let created: i64 = bad.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('mcp_event_subscriptions','mcp_webhook_verifications')",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(created, 0, "failed migration must roll back newly created tables");
     }
 }

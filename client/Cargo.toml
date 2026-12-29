@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+default = []
+ws-tungstenite = ["dep:tungstenite"]
+
 [dependencies]
+base64 = "0.22.1"
 ed25519-dalek = "2.2"
 getrandom = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -12,3 +17,7 @@ sha2 = "0.10"
 subtle = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tungstenite = { version = "=0.30.0", optional = true, default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "job-object", "kill-on-drop"] }

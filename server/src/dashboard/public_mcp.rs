@@ -72,35 +72,9 @@ impl HttpReply {
 
 pub fn parse_origin_host(origin: &str) -> io::Result<(String, String)> {
     let trimmed = origin.trim().trim_end_matches('/');
-    let rest = if let Some(r) = trimmed
-        .strip_prefix("https:")
-        .and_then(|s| s.strip_prefix("//"))
-    {
-        r
-    } else if let Some(r) = trimmed
-        .strip_prefix("http:")
-        .and_then(|s| s.strip_prefix("//"))
-    {
-        if !(r.starts_with("127.0.0.1") || r.starts_with("localhost") || r.starts_with("[::1]")) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "non-loopback --public-origin must use https",
-            ));
-        }
-        r
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid --public-origin (expected an https origin or loopback http origin)",
-        ));
-    };
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--public-origin must be an origin only (scheme + host[:port], no path)",
-        ));
-    }
-    Ok((trimmed.to_string(), rest.to_ascii_lowercase()))
+    let host = super::oauth::validate_http_authority(trimmed, true)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    Ok((trimmed.to_string(), host))
 }
 
 fn header<'a>(r: &'a Request, key: &'static str) -> Option<&'a str> {
@@ -108,6 +82,20 @@ fn header<'a>(r: &'a Request, key: &'static str) -> Option<&'a str> {
         .iter()
         .find(|h| h.field.equiv(key))
         .map(|h| h.value.as_str())
+}
+
+/// Returns `Ok(None)` if absent, `Ok(Some(v))` if present once, or `Err(())` if duplicated.
+fn single_header<'a>(r: &'a Request, key: &'static str) -> Result<Option<&'a str>, ()> {
+    let mut found: Option<&'a str> = None;
+    for h in r.headers() {
+        if h.field.equiv(key) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(h.value.as_str());
+        }
+    }
+    Ok(found)
 }
 
 fn read_body(r: &mut Request, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
@@ -354,7 +342,7 @@ impl PublicServer {
             };
 
             if r.method() == &Method::Delete {
-                let Some(sid) = header(r, "MCP-Session-Id") else {
+                let Ok(Some(sid)) = single_header(r, "MCP-Session-Id") else {
                     return Ok(HttpReply::empty(400));
                 };
                 return Ok(if self.delete_session(sid, &auth.name) {
@@ -371,7 +359,10 @@ impl PublicServer {
                 if !wants_sse {
                     return Ok(HttpReply::empty(405).with_header("Allow", "POST, GET, DELETE"));
                 }
-                if let Some(sid) = header(r, "MCP-Session-Id") {
+                let Ok(sid_opt) = single_header(r, "MCP-Session-Id") else {
+                    return Ok(HttpReply::empty(400));
+                };
+                if let Some(sid) = sid_opt {
                     if !self.validate_session(sid, &auth.name) {
                         return Ok(HttpReply::empty(404));
                     }
@@ -407,8 +398,15 @@ impl PublicServer {
                     .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string));
                 let is_init = matches!(rpc_method.as_deref(), Some("initialize"));
                 let is_discover = matches!(rpc_method.as_deref(), Some("server/discover"));
+                let Ok(sid_opt) = single_header(r, "MCP-Session-Id") else {
+                    return Ok(HttpReply::json(
+                        400,
+                        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#
+                            .into(),
+                    ));
+                };
                 if !is_init && !is_discover {
-                    if let Some(sid) = header(r, "MCP-Session-Id") {
+                    if let Some(sid) = sid_opt {
                         if !self.validate_session(sid, &auth.name) {
                             return Ok(HttpReply::json(
                                 404,
