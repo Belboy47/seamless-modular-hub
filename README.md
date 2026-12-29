@@ -1,34 +1,39 @@
 # Seamless Modular Hub (SMH)
 
-Connect your devices to the AI assistants you choose. Decide what each assistant can access and which tools it can use.
+SMH is a self-hosted Rust prototype that connects AI assistants to tools on paired computers through the Model Context Protocol (MCP). You choose which devices and plugins each integration can use. Your assistant or a human operator decides what to do. SMH checks permissions, routes the request and returns the result.
 
-SMH is an early-stage Rust project. The initial Rust workspace contains a localhost server-client connectivity prototype. There is no installable release yet.
+For example, you can pair a laptop once and let one integration list files in an approved folder. A second integration can use the same device with its own permissions. You can revoke either integration independently.
 
-## What we want to make easy
+**Status** — The server, device client and plugins are available as source. There is no packaged release yet.
 
-- Pair a device once and see whether it is reachable.
-- Choose an AI assistant without setting up every device again.
-- Give an assistant access to a project folder while keeping the rest of the device private.
-- Add capabilities through plugins and remove them when they are no longer needed.
+## Run the prototype
 
-A useful first experience would be connecting a laptop, asking an assistant to list files in one approved folder, and then revoking access from the laptop.
+1. [Build the workspace and pair a device locally](docs/local-prototype.md). The guide starts with a loopback connection and walks through an approved-folder file listing.
+2. [Set permissions and inspect the audit log](docs/access-control-and-audit.md). Check what each integration can see before granting it access.
+3. For remote use, follow the [MCP and OAuth deployment guide](docs/remote-mcp-deployment.md). The public MCP listener is separate from the local administration dashboard.
 
-## Trying the prototype
+## What happens if a connection drops?
 
-The server and client can exchange a greeting on the same machine. See [local prototype](docs/local-prototype.md) for build, test and run instructions.
+If a device disconnects after receiving a request but before replying, the caller may have no way to tell whether the operation ran. The [session recovery test](server/tests/session_recovery.rs) simulates this interruption. It checks that the hub reports an unknown delivery state and does not replay the request when the device reconnects.
 
-## Windows GUI Plugins (Default-Disabled, Opt-In)
+The [terminal plugin](plugins/terminal/README.md) also supports background jobs. Its [job lifecycle test](plugins/terminal/tests/jobs_e2e.rs) checks that retrying an identical start request with the same idempotency key returns the existing job ID. Reusing the key for a different command fails. This protection applies to job starts and does not guarantee exactly-once execution for arbitrary commands.
 
-SMH includes two separately consented external Windows GUI plugins:
+**Terminal access is opt-in.** The working-directory check limits where a command starts. Commands still run with the operating-system permissions of the account running the plugin.
 
-- [`windows_gui_read`](docs/windows-gui-read-plugin.md): 12 read-only operations (display/window enumeration, bounded capture, MCP image materialization, UIA/element inspection, and OCR). Use `SMH_WINDOWS_GUI_MOCK=1` for synthetic mock testing.
-- [`windows_gui_input`](docs/windows-gui-input-plugin.md): 21 operations for separately consented mouse/keyboard, desktop-scoped clipboard, UIA pattern actions, and `guarded_batch`. Use `SMH_WINDOWS_GUI_INPUT_MOCK=1` for synthetic mock testing; live native `SendInput` remains gated off by default.
+## Windows GUI plugins
 
-Authorization defaults to deny with no wildcard ACL bypass: **3 layers** for `windows_gui_read` (local device opt-in, hub plugin policy, explicit integration/OAuth device+plugin ACL) and **4 layers** for `windows_gui_input` (adding local operator session consent & visible stop controls). Current verification covers optimized mock E2E suites only (`12/12` read ops, `21/21` input ops); live native benign-window acceptance remains pending operator supervision.
+Screen inspection and input are separate permissions. Both plugins are disabled by default.
+
+- [`windows_gui_read`](docs/windows-gui-read-plugin.md) supports window and display enumeration, bounded screenshots, accessibility inspection and OCR. Set `SMH_WINDOWS_GUI_MOCK=1` for synthetic tests.
+- [`windows_gui_input`](docs/windows-gui-input-plugin.md) supports mouse and keyboard actions, clipboard operations, UI Automation and guarded batches. Set `SMH_WINDOWS_GUI_INPUT_MOCK=1` for synthetic tests. Native `SendInput` remains disabled by default.
+
+Both plugins require local device opt-in, hub policy approval and explicit device and plugin permissions for the requesting integration. Wildcards alone cannot grant GUI access. Input also requires local operator consent and visible stop controls.
+
+The recorded mock suites cover 12 read operations and 21 input operations. Live input still requires separate testing in an operator-supervised window.
 
 ## Development
 
-We will build the server and client in Rust. Protocols, message formats, hosting integrations and plugin interfaces remain open to experimentation. See the [roadmap](ROADMAP.md).
+The [roadmap](ROADMAP.md) describes the project goals. For a small performance experiment, see the [local concurrency comparison](docs/comparison.md).
 
 ## License
 
