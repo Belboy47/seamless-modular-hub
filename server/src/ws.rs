@@ -571,3 +571,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ws_rfc6455_tests.rs"]
+mod rfc6455_corpus;

@@ -648,18 +648,21 @@ pub fn save_checkpoint_in_db(
 /// Called automatically on hub startup: marks any task left `running` as `interrupted`
 /// so a crash/restart never permanently strands a task in `running` or leaks an exclusive lease.
 pub fn reconcile_on_startup(db: &Connection) -> io::Result<Vec<String>> {
-    let mut stmt = db
-        .prepare("SELECT task_id, assigned_agent FROM tasks WHERE state = 'running'")
-        .map_err(io::Error::other)?;
-    let stuck: Vec<(String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(io::Error::other)?
-        .filter_map(Result::ok)
-        .collect();
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    let stuck: Vec<(String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare("SELECT task_id, assigned_agent FROM tasks WHERE state = 'running'")
+            .map_err(io::Error::other)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(io::Error::other)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(io::Error::other)?
+    };
     let now = now_ms();
     let mut interrupted = Vec::new();
     for (task_id, assigned_agent) in stuck {
-        db.execute(
+        tx.execute(
             "UPDATE tasks
              SET state = 'interrupted', error_text = 'hub restarted while task was running',
                  lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
@@ -668,26 +671,27 @@ pub fn reconcile_on_startup(db: &Connection) -> io::Result<Vec<String>> {
         )
         .map_err(io::Error::other)?;
         // Preserve latest confirmed op if any checkpoint exists, else record startup_reconcile
-        let last_op = list_checkpoints_in_db(db, &task_id)?
+        let last_op = list_checkpoints_in_db(&tx, &task_id)?
             .first()
             .map(|c| c.last_confirmed_op.clone())
             .unwrap_or_else(|| "none".into());
-        db.execute(
+        tx.execute(
             "INSERT INTO task_checkpoints(task_id, assigned_agent, execution_state, last_confirmed_op, pending_ops_json, session_ids_json, partial_results_json, error_details, created_at)
              VALUES (?1, ?2, 'interrupted', ?3, '[]', '[]', '{}', 'hub restarted during execution', ?4)",
             params![task_id, assigned_agent, last_op, now],
         )
         .map_err(io::Error::other)?;
-        audit::record_in_db(
-            db,
+        audit::record_in_db_strict(
+            &tx,
             "hub",
             "task_interrupted",
             &task_id,
             "interrupted",
             "startup_reconcile",
-        );
+        )?;
         interrupted.push(task_id);
     }
+    tx.commit().map_err(io::Error::other)?;
     Ok(interrupted)
 }
 
@@ -903,5 +907,57 @@ mod tests {
         .unwrap();
         let child_assigned = assign_task_in_db(&db, "task-child", "worker-1", "planner").unwrap();
         assert_eq!(child_assigned.state, "assigned");
+    }
+
+    #[test]
+    fn reconcile_on_startup_rolls_back_on_checkpoint_failure_and_propagates_decode_error() {
+        let db = Connection::open_in_memory().unwrap();
+        audit::init(&db).unwrap();
+        init(&db).unwrap();
+
+        db.execute(
+            "INSERT INTO tasks(task_id, owner_agent, assigned_agent, title, payload_json, state, lease_owner, lease_expires_at, created_at, updated_at)
+             VALUES ('t-run', 'planner', 'worker-1', 'run', '{}', 'running', 'worker-1', 9999999999, 100, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tasks(task_id, owner_agent, assigned_agent, title, payload_json, state, created_at, updated_at)
+             VALUES ('t-done', 'planner', 'worker-1', 'done', '{}', 'completed', 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        // Force checkpoint INSERT failure -> UPDATE tasks MUST roll back completely.
+        db.execute_batch(
+            "CREATE TRIGGER fail_cp BEFORE INSERT ON task_checkpoints
+             BEGIN SELECT RAISE(ABORT, 'forced checkpoint failure'); END;",
+        )
+        .unwrap();
+        assert!(reconcile_on_startup(&db).is_err());
+
+        let (st, lease): (String, Option<String>) = db
+            .query_row(
+                "SELECT state, lease_owner FROM tasks WHERE task_id = 't-run'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "running");
+        assert_eq!(lease.as_deref(), Some("worker-1"));
+        let done_st: String = db
+            .query_row("SELECT state FROM tasks WHERE task_id = 't-done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(done_st, "completed");
+
+        // Decode error on running row (BLOB in TEXT assigned_agent) MUST propagate Err rather than silently skip.
+        db.execute("DROP TRIGGER fail_cp", []).unwrap();
+        db.execute(
+            "INSERT INTO tasks(task_id, owner_agent, assigned_agent, title, payload_json, state, created_at, updated_at)
+             VALUES ('t-bad', 'planner', X'0102', 'bad', '{}', 'running', 100, 100)",
+            [],
+        )
+        .unwrap();
+        assert!(reconcile_on_startup(&db).is_err());
     }
 }

@@ -117,21 +117,18 @@ pub fn pkce_s256(verifier: &str) -> String {
     b64url_nopad(&digest)
 }
 
+pub(super) fn validate_http_authority(uri: &str, origin_only: bool) -> Result<String, &'static str> {
+    let policy = super::url_authority::AuthorityPolicy {
+        max_len: 512,
+        origin_only,
+        allow_http_loopback: true,
+        case_insensitive_localhost: true,
+    };
+    super::url_authority::parse_http_authority(uri, policy).map(|p| p.authority_lower)
+}
+
 fn valid_redirect_uri(uri: &str) -> bool {
-    if uri.is_empty() || uri.len() > 512 || uri.contains('#') || uri.chars().any(char::is_control) {
-        return false;
-    }
-    if let Some(rest) = uri.strip_prefix("https:") {
-        return rest.starts_with("//") && rest.len() > 2;
-    }
-    if let Some(rest) = uri.strip_prefix("http:") {
-        if let Some(host_part) = rest.strip_prefix("//") {
-            return host_part.starts_with("127.0.0.1")
-                || host_part.starts_with("localhost")
-                || host_part.starts_with("[::1]");
-        }
-    }
-    false
+    validate_http_authority(uri, false).is_ok()
 }
 
 fn sanitize_integration_name(client_name: &str) -> String {
@@ -784,28 +781,22 @@ pub fn exchange_token(body: &[u8]) -> (u16, String) {
                 }
                 drop(stmt);
                 if let Some((old_at_hash, integration_name, scope)) = found {
-                    let _ = db.execute(
-                        "DELETE FROM oauth_tokens WHERE token_hash=?1",
-                        [old_at_hash],
-                    );
-                    if db
-                        .execute(
-                            "INSERT INTO oauth_tokens(token_hash, refresh_hash, client_id, integration_name, scope, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
-                                &new_at_hash[..],
-                                &new_rt_hash[..],
-                                client_id,
-                                integration_name,
-                                scope,
-                                expires_at,
-                                now
-                            ],
-                        )
-                        .is_err()
-                    {
-                        return oauth_err(500, "server_error", "failed to rotate OAuth token");
+                    match rotate_refresh_token_in_db(
+                        &db,
+                        &old_at_hash,
+                        &supplied_rt,
+                        client_id,
+                        &new_at_hash,
+                        &new_rt_hash,
+                        expires_at,
+                        now,
+                    ) {
+                        Ok(true) => Some((integration_name, scope)),
+                        Ok(false) => None,
+                        Err(_) => {
+                            return oauth_err(500, "server_error", "failed to rotate OAuth token")
+                        }
                     }
-                    Some((integration_name, scope))
                 } else {
                     None
                 }
@@ -885,6 +876,38 @@ pub fn authenticate(auth_header: Option<&str>) -> io::Result<Option<IntegrationI
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rotate_refresh_token_in_db(
+    db: &Connection,
+    old_at_hash: &[u8],
+    old_rt_hash: &[u8; 32],
+    client_id: &str,
+    new_at_hash: &[u8; 32],
+    new_rt_hash: &[u8; 32],
+    expires_at: i64,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let changed = db.execute(
+        "UPDATE oauth_tokens
+         SET token_hash = ?1, refresh_hash = ?2, expires_at = ?3, created_at = ?4
+         WHERE token_hash = ?5 AND refresh_hash = ?6 AND client_id = ?7",
+        params![
+            &new_at_hash[..],
+            &new_rt_hash[..],
+            expires_at,
+            now,
+            old_at_hash,
+            &old_rt_hash[..],
+            client_id
+        ],
+    )?;
+    match changed {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 fn persist_oauth_acl_in_db(
     db: &Connection,
     name: &str,
@@ -927,12 +950,118 @@ mod tests {
     fn validates_redirect_uris_strictly() {
         let tls = "https:";
         let plain = "http:";
+        // Allowed
         assert!(valid_redirect_uri(&format!("{tls}//client.test/cb")));
+        assert!(valid_redirect_uri(&format!("{tls}//client.test:8443/cb?state=1")));
+        assert!(valid_redirect_uri(&format!("{tls}//[::1]:8443/cb")));
         assert!(valid_redirect_uri(&format!("{plain}//127.0.0.1:9999/cb")));
+        assert!(valid_redirect_uri(&format!("{plain}//127.0.0.1/cb")));
         assert!(valid_redirect_uri(&format!("{plain}//localhost:3000/cb")));
+        assert!(valid_redirect_uri(&format!("{plain}//[::1]:3000/cb")));
+        assert!(valid_redirect_uri(&format!("{plain}//[::1]/cb")));
+
+        // Rejected: non-loopback http, prefix bypasses, userinfo, backslashes, fragments
         assert!(!valid_redirect_uri(&format!("{plain}//remote.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//localhost.attacker.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//127.0.0.1.attacker.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//[::1].attacker.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//localhost@attacker.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//user:pass@client.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test\\@evil.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//127.0.0.2:9999/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//0.0.0.0:9999/cb")));
         assert!(!valid_redirect_uri("javascript:alert(1)"));
         assert!(!valid_redirect_uri(&format!("{tls}//client.test/cb#frag")));
+
+        // Allowed: valid compressed & IPv4-mapped IPv6 HTTPS and boundary ports
+        assert!(valid_redirect_uri(&format!("{tls}//[2001:db8::1]:8443/cb")));
+        assert!(valid_redirect_uri(&format!("{tls}//[::ffff:192.0.2.1]/cb")));
+        assert!(valid_redirect_uri(&format!("{tls}//client.test:1/cb")));
+        assert!(valid_redirect_uri(&format!("{tls}//client.test:65535/cb")));
+        assert!(valid_redirect_uri(&format!("{tls}//Client.Test/cb?a=1")));
+
+        // Rejected: malformed IPv6 syntax (caught by std::net::Ipv6Addr::from_str)
+        assert!(!valid_redirect_uri(&format!("{tls}//[:::/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[:::]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[1::2::3]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[1:2:3:4:5:6:7:8:9]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[::1%25lo]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[::ffff:999.0.0.1]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[::gggg]/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//[::]/cb")));
+
+        // Rejected: malformed DNS labels (63/253 limits, hyphen boundaries, trailing dot)
+        let label_63 = "a".repeat(63);
+        let label_64 = "a".repeat(64);
+        assert!(valid_redirect_uri(&format!("{tls}//{label_63}.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//{label_64}.test/cb")));
+        let host_253 = format!("{label_63}.{label_63}.{label_63}.{}", "b".repeat(61));
+        assert_eq!(host_253.len(), 253);
+        assert!(valid_redirect_uri(&format!("{tls}//{host_253}/cb")));
+        let host_254 = format!("{label_63}.{label_63}.{label_63}.{}", "b".repeat(62));
+        assert_eq!(host_254.len(), 254);
+        assert!(!valid_redirect_uri(&format!("{tls}//{host_254}/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//-leading.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//trailing-.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//a.-b.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//a.b-.test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test./cb")));
+
+        // Rejected: malformed numeric-only IPv4 aliases & non-loopback numeric TLD
+        assert!(!valid_redirect_uri(&format!("{plain}//0177.0.0.1/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//127.1/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//2130706433/cb")));
+        assert!(!valid_redirect_uri(&format!("{plain}//999.999.999.999/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//0177.0.0.1/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//127.1/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//2130706433/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//0x7f.0.0.1/cb")));
+
+        // Exact callback comparison is never normalized/lowercased
+        let registered = format!("{tls}//Client.Test/Callback?mode=1");
+        let lower = format!("{tls}//client.test/callback?mode=1");
+        assert!(valid_redirect_uri(&registered));
+        assert!(valid_redirect_uri(&lower));
+        assert_ne!(registered, lower);
+
+        // Rejected: malformed authority / ports / controls
+        assert!(!valid_redirect_uri(&format!("{tls}//")));
+        assert!(!valid_redirect_uri(&format!("{tls}///path")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test:/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test:0/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test:65536/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test:80abc/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test:80:90/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[::1/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[::1]extra/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//[]/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client..test/cb")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test/cb\r\n")));
+        assert!(!valid_redirect_uri(&format!("{tls}//client.test/a b")));
+    }
+
+    #[test]
+    fn public_origin_host_enforces_strict_origin_only() {
+        use super::super::public_mcp::parse_origin_host;
+        assert_eq!(
+            parse_origin_host("https://Hub.Test:8443/").unwrap(),
+            ("https://Hub.Test:8443".to_string(), "hub.test:8443".to_string())
+        );
+        assert_eq!(
+            parse_origin_host("http://127.0.0.1:8787").unwrap(),
+            ("http://127.0.0.1:8787".to_string(), "127.0.0.1:8787".to_string())
+        );
+        assert_eq!(
+            parse_origin_host("http://[::1]:8787").unwrap(),
+            ("http://[::1]:8787".to_string(), "[::1]:8787".to_string())
+        );
+        assert!(parse_origin_host("http://localhost.attacker.test").is_err());
+        assert!(parse_origin_host("http://127.0.0.1@attacker.test").is_err());
+        assert!(parse_origin_host("https://hub.test/mcp").is_err());
+        assert!(parse_origin_host("https://hub.test?x=1").is_err());
+        assert!(parse_origin_host("https://hub.test:0").is_err());
+        assert!(parse_origin_host("https://hub.test:70000").is_err());
+        assert!(parse_origin_host("https://hub.test\\evil").is_err());
     }
 
     #[test]
@@ -965,5 +1094,69 @@ mod tests {
         persist_oauth_acl_in_db(&db, "chatgpt", "", "", Some("")).unwrap();
         let (_, _, agents4) = super::super::mcp::load_acl_in_db(&db, "chatgpt").unwrap();
         assert!(agents4.is_empty());
+    }
+
+    #[test]
+    fn atomic_refresh_rotation_updates_single_row_and_preserves_old_on_error() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+
+        let old_at = [1u8; 32];
+        let old_rt = [2u8; 32];
+        let new_at = [3u8; 32];
+        let new_rt = [4u8; 32];
+        let colliding_at = [9u8; 32];
+        let colliding_rt = [8u8; 32];
+
+        db.execute(
+            "INSERT INTO oauth_tokens(token_hash, refresh_hash, client_id, integration_name, scope, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&old_at[..], &old_rt[..], "cli-a", "oauth-a", "mcp:tools", 1000i64, 500i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO oauth_tokens(token_hash, refresh_hash, client_id, integration_name, scope, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&colliding_at[..], &colliding_rt[..], "cli-b", "oauth-b", "mcp:tools", 1000i64, 500i64],
+        )
+        .unwrap();
+
+        // 1) No matching row (wrong client_id / wrong refresh hash) -> Ok(false), old row untouched.
+        assert!(!rotate_refresh_token_in_db(&db, &old_at, &old_rt, "cli-wrong", &new_at, &new_rt, 2000, 1500).unwrap());
+        assert!(!rotate_refresh_token_in_db(&db, &old_at, &[7u8; 32], "cli-a", &new_at, &new_rt, 2000, 1500).unwrap());
+
+        // 2) Uniqueness collision on PRIMARY KEY token_hash -> Err, old row PRESERVED untouched!
+        assert!(rotate_refresh_token_in_db(&db, &old_at, &old_rt, "cli-a", &colliding_at, &new_rt, 2000, 1500).is_err());
+        let old_still_present: i64 = db
+            .query_row(
+                "SELECT count(*) FROM oauth_tokens WHERE token_hash = ?1 AND refresh_hash = ?2",
+                params![&old_at[..], &old_rt[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_still_present, 1, "old row must survive uniqueness collision");
+
+        // 3) Successful rotation updates exactly 1 row, preserves client/integration/scope, invalidates old.
+        assert!(rotate_refresh_token_in_db(&db, &old_at, &old_rt, "cli-a", &new_at, &new_rt, 4600, 1000).unwrap());
+        let total_rows: i64 = db
+            .query_row("SELECT count(*) FROM oauth_tokens", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 2, "rotation must not duplicate rows");
+
+        let (cid, int_name, scope, exp, created): (String, String, String, i64, i64) = db
+            .query_row(
+                "SELECT client_id, integration_name, scope, expires_at, created_at FROM oauth_tokens WHERE token_hash = ?1 AND refresh_hash = ?2",
+                params![&new_at[..], &new_rt[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!((cid.as_str(), int_name.as_str(), scope.as_str(), exp, created), ("cli-a", "oauth-a", "mcp:tools", 4600, 1000));
+
+        // Replaying old refresh hash now matches 0 rows -> Ok(false).
+        assert!(!rotate_refresh_token_in_db(&db, &old_at, &old_rt, "cli-a", &[5u8; 32], &[6u8; 32], 5000, 2000).unwrap());
+
+        // 4) DB error propagates instead of claiming success.
+        let broken_db = Connection::open_in_memory().unwrap();
+        assert!(rotate_refresh_token_in_db(&broken_db, &old_at, &old_rt, "cli-a", &new_at, &new_rt, 4600, 1000).is_err());
     }
 }

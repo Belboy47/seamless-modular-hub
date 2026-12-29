@@ -888,9 +888,10 @@ pub fn list_messages_in_db(
 ///    or marks them `failed` when retries are exhausted.
 ///
 /// `acknowledged` and `in_progress` messages are never requeued to preserve idempotency.
-pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize)> {
+pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize, usize)> {
     let now = now_ms();
-    let expired = db
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    let expired = tx
         .execute(
             "UPDATE agent_messages
              SET state = 'expired', error_text = 'message TTL expired', next_retry_at = NULL, updated_at = ?1
@@ -898,7 +899,7 @@ pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize)> {
             [now],
         )
         .map_err(io::Error::other)?;
-    let requeued = db
+    let requeued = tx
         .execute(
             "UPDATE agent_messages
              SET state = 'accepted', next_retry_at = ?1, updated_at = ?1
@@ -906,7 +907,7 @@ pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize)> {
             [now],
         )
         .map_err(io::Error::other)?;
-    let _exhausted = db
+    let exhausted = tx
         .execute(
             "UPDATE agent_messages
              SET state = 'failed', error_text = 'delivery interrupted on hub restart; max retries exhausted', next_retry_at = NULL, updated_at = ?1
@@ -914,7 +915,8 @@ pub fn reconcile_on_startup(db: &Connection) -> io::Result<(usize, usize)> {
             [now],
         )
         .map_err(io::Error::other)?;
-    Ok((expired, requeued))
+    tx.commit().map_err(io::Error::other)?;
+    Ok((expired, requeued, exhausted))
 }
 
 #[cfg(test)]
@@ -1105,9 +1107,10 @@ mod tests {
         )
         .unwrap();
 
-        let (expired, requeued) = reconcile_on_startup(&db).unwrap();
+        let (expired, requeued, exhausted) = reconcile_on_startup(&db).unwrap();
         assert_eq!(expired, 1);
         assert_eq!(requeued, 1);
+        assert_eq!(exhausted, 1);
 
         assert_eq!(
             get_message_in_db(&db, "msg-expired")
@@ -1134,5 +1137,47 @@ mod tests {
             get_message_in_db(&db, "msg-acked").unwrap().unwrap().state,
             "acknowledged"
         );
+    }
+
+    #[test]
+    fn reconcile_on_startup_rolls_back_all_updates_on_trigger_failure() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let future = now_ms() + 60_000;
+        let past = 1i64;
+        for (id, state, att, max_r, exp) in [
+            ("m-exp", "accepted", 0i64, 3i64, past),
+            ("m-req", "delivered", 1i64, 3i64, future),
+            ("m-exh", "delivered", 4i64, 3i64, future),
+            ("m-ip", "in_progress", 1i64, 3i64, future),
+            ("m-ack", "acknowledged", 1i64, 3i64, future),
+        ] {
+            db.execute(
+                "INSERT INTO agent_messages(message_id, correlation_id, from_agent, to_agent, kind, payload_json, state, attempt_count, max_retries, expires_at, accepted_at, updated_at)
+                 VALUES (?1, 'c1', 'a1', 'a2', 'task', '{}', ?2, ?3, ?4, ?5, 100, 100)",
+                params![id, state, att, max_r, exp],
+            )
+            .unwrap();
+        }
+        // Fail on the 3rd UPDATE (marking exhausted row 'failed').
+        db.execute_batch(
+            "CREATE TRIGGER fail_exhausted BEFORE UPDATE ON agent_messages
+             WHEN NEW.state = 'failed'
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .unwrap();
+
+        assert!(reconcile_on_startup(&db).is_err());
+
+        // Every prior UPDATE MUST be rolled back; m-ip and m-ack untouched.
+        for (id, want) in [
+            ("m-exp", "accepted"),
+            ("m-req", "delivered"),
+            ("m-exh", "delivered"),
+            ("m-ip", "in_progress"),
+            ("m-ack", "acknowledged"),
+        ] {
+            assert_eq!(get_message_in_db(&db, id).unwrap().unwrap().state, want, "{id}");
+        }
     }
 }

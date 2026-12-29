@@ -164,8 +164,21 @@ pub fn parse_agent_acl(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+pub(super) fn table_columns(db: &Connection, table: &str) -> io::Result<Vec<String>> {
+    let mut stmt = db.prepare("SELECT name FROM pragma_table_info(?1)").map_err(io::Error::other)?;
+    let rows = stmt
+        .query_map([table], |r| r.get::<_, String>(0))
+        .map_err(io::Error::other)?;
+    let mut cols = Vec::new();
+    for col in rows {
+        cols.push(col.map_err(io::Error::other)?);
+    }
+    Ok(cols)
+}
+
 pub fn init(db: &Connection) -> io::Result<()> {
-    db.execute_batch(
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS integrations(name TEXT PRIMARY KEY NOT NULL, token_hash BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS integration_acls(
              name TEXT PRIMARY KEY NOT NULL,
@@ -175,10 +188,15 @@ pub fn init(db: &Connection) -> io::Result<()> {
          )",
     )
     .map_err(io::Error::other)?;
-    let _ = db.execute(
-        "ALTER TABLE integration_acls ADD COLUMN allowed_agents TEXT NOT NULL DEFAULT ''",
-        [],
-    );
+    let cols = table_columns(&tx, "integration_acls")?;
+    if !cols.iter().any(|c| c == "allowed_agents") {
+        tx.execute(
+            "ALTER TABLE integration_acls ADD COLUMN allowed_agents TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -760,6 +778,9 @@ fn err_response_with_data(
 pub fn handle_rpc(auth: &IntegrationInfo, body: &[u8]) -> (u16, String) {
     let req = match serde_json::from_slice::<JsonRpcRequest>(body) {
         Ok(r) if r.jsonrpc == "2.0" => r,
+        Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() => {
+            return (400, err_response(Value::Null, -32700, "Parse error").1);
+        }
         _ => return (400, err_response(Value::Null, -32600, "Invalid Request").1),
     };
     if req.method == "notifications/initialized" {
@@ -1415,27 +1436,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(input)
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -1953,5 +1955,102 @@ mod tests {
         assert_eq!(decode_base64(&encoded).unwrap(), png);
         assert!(decode_base64("not!valid@b64").is_err());
         assert!(decode_base64("abc").is_err());
+    }
+
+    fn legacy_encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn encode_base64_matches_legacy_and_decode_preserves_contract() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        for len in [0usize, 1, 2, 3, 4, 5, 6, 31, 32, 33, 256] {
+            let input: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let got = encode_base64(&input);
+            assert_eq!(got, legacy_encode_base64(&input), "mismatch at len={len}");
+            assert_eq!(decode_base64(&got).unwrap(), input);
+            assert_eq!(STANDARD.decode(&got).unwrap(), input);
+        }
+
+        // Empty input accepted by mcp.rs::decode_base64 (unlike mcp_events::b64_decode)
+        assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+        // Strict standard alphabet: URL-safe chars rejected
+        assert!(decode_base64("-_==").is_err());
+        // Non-final padding rejected
+        assert!(decode_base64("AA==AAAA").is_err());
+        // Non-zero trailing bits still accepted by existing decoder (unlike default STANDARD)
+        assert_eq!(decode_base64("AB==").unwrap(), vec![0]);
+        assert!(STANDARD.decode("AB==").is_err());
+        // All 256 byte values exercise '+' and '/'
+        let all: Vec<u8> = (0..=255u8).collect();
+        let all_enc = encode_base64(&all);
+        assert_eq!(all_enc.len(), 344);
+        assert!(all_enc.ends_with("/P3+/w=="));
+    }
+
+    #[test]
+    fn init_migrates_legacy_integration_acls_and_fails_closed_on_ddl_error() {
+        // Fresh DB idempotent
+        let fresh = Connection::open_in_memory().unwrap();
+        init(&fresh).unwrap();
+        init(&fresh).unwrap();
+        let cols = table_columns(&fresh, "integration_acls").unwrap();
+        assert!(cols.iter().any(|c| c == "allowed_agents"));
+
+        // Legacy DB missing allowed_agents preserves existing ACL rows
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE integration_acls(
+                    name TEXT PRIMARY KEY NOT NULL,
+                    allowed_devices TEXT NOT NULL DEFAULT '',
+                    allowed_plugins TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO integration_acls(name, allowed_devices, allowed_plugins)
+                VALUES ('client-a', 'dev-1', 'files');",
+            )
+            .unwrap();
+        init(&legacy).unwrap();
+        let (devs, plugs, agents) = load_acl_in_db(&legacy, "client-a").unwrap();
+        assert_eq!(devs, vec!["dev-1"]);
+        assert_eq!(plugs, vec!["files"]);
+        assert!(agents.is_empty());
+
+        // Read-only DB fails closed instead of swallowing ALTER error
+        let ro = Connection::open_in_memory().unwrap();
+        ro.execute_batch(
+            "CREATE TABLE integration_acls(
+                name TEXT PRIMARY KEY NOT NULL,
+                allowed_devices TEXT NOT NULL DEFAULT '',
+                allowed_plugins TEXT NOT NULL DEFAULT ''
+            );
+            PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert!(init(&ro).is_err());
+        let ro_cols = table_columns(&ro, "integration_acls").unwrap();
+        assert!(!ro_cols.iter().any(|c| c == "allowed_agents"));
     }
 }

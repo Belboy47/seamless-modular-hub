@@ -150,26 +150,127 @@ fn hash_key_hex(s: &str) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(val)
-        .map_err(|e| format!("failed to serialize json: {e}"))?;
-    let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, &bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
+struct TempFileGuard {
+    path: PathBuf,
+    file: Option<File>,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf, file: File) -> Self {
+        Self {
+            path,
+            file: Some(file),
+            active: true,
+        }
+    }
+
+    fn close_file(&mut self) {
+        // Explicitly drop the OS handle before any rename or remove_file (required on Windows).
+        let _ = self.file.take();
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        // Always close the handle before attempting remove_file, including on early Err or panic.
+        let _ = self.file.take();
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes `bytes` exclusively to `tmp`, syncs file data before rename, closes the handle,
+/// and atomically replaces `path` with bounded retry for transient Windows reader locks.
+/// Never removes `tmp` if `create_new(true)` fails (so unowned/stale files stay intact).
+/// Note: `file.sync_all()` flushes the file itself; without parent-directory fsync (Unix)
+/// or filesystem transaction guarantees, full power-loss durability of the rename entry
+/// is not guaranteed.
+fn commit_bytes_with_tmp(path: &Path, bytes: &[u8], tmp: PathBuf) -> Result<(), (bool, String)> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let already_exists = e.kind() == io::ErrorKind::AlreadyExists;
+            return Err((
+                already_exists,
+                format!("failed to create temp file '{}': {e}", tmp.display()),
+            ));
+        }
+    };
+
+    // Ownership established only after create_new succeeded.
+    let mut guard = TempFileGuard::new(tmp.clone(), file);
+
+    let write_sync_res = match guard.file.as_mut() {
+        Some(f) => f.write_all(bytes).and_then(|()| f.sync_all()),
+        None => Err(io::Error::other("temp file handle unexpectedly missing")),
+    };
+    // Always close handle before rename or cleanup on error.
+    guard.close_file();
+    if let Err(e) = write_sync_res {
+        return Err((false, format!("failed to write/sync '{}': {e}", tmp.display())));
+    }
+
+    let mut last_err: Option<io::Error> = None;
     for attempt in 0..5 {
         match fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(_) if attempt < 4 => thread::sleep(Duration::from_millis(10)),
-            Err(_) => {
-                // Fallback direct write on Windows if reader transiently held the file.
-                let res = fs::write(path, &bytes);
-                let _ = fs::remove_file(&tmp);
-                return res.map_err(|e| format!("failed to commit '{}': {e}", path.display()));
+            Ok(()) => {
+                guard.disarm();
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
-    Ok(())
+    let err_msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown error".to_string());
+    Err((
+        false,
+        format!(
+            "failed to atomically replace '{}' (previous contents preserved): {err_msg}",
+            path.display()
+        ),
+    ))
+}
+
+fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(val)
+        .map_err(|e| format!("failed to serialize json: {e}"))?;
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("tmp.{pid}.{seq}.{nanos}"));
+        match commit_bytes_with_tmp(path, &bytes, tmp) {
+            Ok(()) => return Ok(()),
+            Err((true, _)) => {
+                // AlreadyExists: do NOT remove `tmp`; retry with a fresh unique name.
+                continue;
+            }
+            Err((false, msg)) => return Err(msg),
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for '{}' after 8 attempts",
+        path.display()
+    ))
 }
 
 fn read_json_file(path: &Path) -> Result<Value, String> {
@@ -346,7 +447,7 @@ fn load_and_reconcile_job(job_dir: &Path) -> Result<Value, String> {
                         }
                         meta["finished_at_ms"] = json!(now);
                         meta["duration_ms"] = json!(now.saturating_sub(started));
-                        let _ = write_json_atomic(&meta_path, &meta);
+                        write_json_atomic(&meta_path, &meta).map_err(|e| format!("failed to persist reconciled metadata for '{}': {e}", job_dir.display()))?;
                     }
                 }
             }
@@ -529,7 +630,9 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
                 "stdout_truncated_on_disk": false,
                 "stderr_truncated_on_disk": false
             });
-            let _ = write_json_atomic(&meta_path, &err_meta);
+            if let Err(pe) = write_json_atomic(&meta_path, &err_meta) {
+                return Err(format!("failed to spawn shell: {e}; also failed to persist failure metadata: {pe}"));
+            }
             return Err(format!("failed to spawn shell: {e}"));
         }
     };
@@ -558,7 +661,10 @@ pub fn run_job_runner(job_dir: &Path) -> Result<(), String> {
         "stdout_truncated_on_disk": false,
         "stderr_truncated_on_disk": false
     });
-    write_json_atomic(&meta_path, &running_meta)?;
+    if let Err(e) = write_json_atomic(&meta_path, &running_meta) {
+        terminate_child_tree(&mut child);
+        return Err(format!("failed to persist running metadata (terminated child): {e}"));
+    }
 
     let stdout_rx = child
         .stdout
@@ -1167,7 +1273,7 @@ pub fn handle_cancel_job(
         final_meta["cancelled"] = json!(true);
         final_meta["finished_at_ms"] = json!(now);
         final_meta["duration_ms"] = json!(now.saturating_sub(started));
-        let _ = write_json_atomic(&job_dir.join("meta.json"), &final_meta);
+        write_json_atomic(&job_dir.join("meta.json"), &final_meta).map_err(|e| format!("failed to persist cancelled job metadata for '{}': {e}", job_dir.display()))?;
     }
     final_meta["cancel_requested"] = json!(true);
     final_meta["already_finished"] = json!(false);
@@ -1511,5 +1617,174 @@ mod tests {
         assert!(handle_job_status(&cfg, &json!({ "job_id": "../secret" }), Some(&dir.0)).is_err());
         assert!(handle_job_status(&cfg, &json!({ "job_id": "a/b" }), Some(&dir.0)).is_err());
         assert!(handle_job_status(&cfg, &json!({ "job_id": "" }), Some(&dir.0)).is_err());
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_existing_without_orphan_tmp() {
+        let dir = make_temp_dir("atomic-replace");
+        let target = dir.0.join("meta.json");
+        let v1 = json!({ "job_id": "job-syn-1", "status": "starting", "seq": 1 });
+        let v2 = json!({ "job_id": "job-syn-1", "status": "ok", "seq": 2 });
+
+        write_json_atomic(&target, &v1).unwrap();
+        assert_eq!(read_json_file(&target).unwrap(), v1);
+        write_json_atomic(&target, &v2).unwrap();
+        assert_eq!(read_json_file(&target).unwrap(), v2);
+
+        let entries: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().to_string()))
+            .collect();
+        assert_eq!(entries, vec!["meta.json".to_string()]);
+    }
+
+    #[test]
+    fn write_json_atomic_fails_closed_when_target_is_directory_and_cleans_tmp() {
+        let dir = make_temp_dir("atomic-fail-closed");
+        let target = dir.0.join("meta.json");
+        fs::create_dir_all(&target).unwrap();
+        let err = write_json_atomic(&target, &json!({ "job_id": "job-syn-2" })).unwrap_err();
+        assert!(err.contains("previous contents preserved"), "unexpected error: {err}");
+        assert!(target.is_dir());
+
+        let leftovers: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().to_string()))
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "orphan tmp files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_json_atomic_concurrent_readers_never_see_partial_json() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = make_temp_dir("atomic-concurrent");
+        let target = dir.0.join("meta.json");
+        write_json_atomic(
+            &target,
+            &json!({ "job_id": "job-syn-conc", "seq": 0, "pad": "x".repeat(256) }),
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let target_reader = target.clone();
+        let reader = thread::spawn(move || {
+            let mut valid_reads = 0usize;
+            while !done_reader.load(Ordering::Acquire) {
+                match fs::read_to_string(&target_reader) {
+                    Ok(raw) => {
+                        let parsed: Value = serde_json::from_str(&raw)
+                            .expect("concurrent reader observed partial or corrupt JSON");
+                        assert_eq!(parsed["job_id"], "job-syn-conc");
+                        assert!(parsed["seq"].as_u64().is_some());
+                        valid_reads += 1;
+                    }
+                    Err(e) => {
+                        // On Windows, transient sharing violations are possible during rename;
+                        // partial/empty JSON is what must never occur.
+                        let _ = e;
+                    }
+                }
+            }
+            valid_reads
+        });
+
+        for seq in 1..=100u64 {
+            let val = json!({
+                "job_id": "job-syn-conc",
+                "seq": seq,
+                "pad": "x".repeat((seq as usize % 8) * 64 + 128)
+            });
+            // On Windows, if the reader momentarily holds a share handle, fail-closed Err is
+            // permitted and must leave the previous valid file intact.
+            let _ = write_json_atomic(&target, &val);
+        }
+        done.store(true, Ordering::Release);
+        let _valid_reads = reader.join().unwrap();
+
+        // Final file must still be valid JSON with intact schema.
+        let final_val = read_json_file(&target).unwrap();
+        assert_eq!(final_val["job_id"], "job-syn-conc");
+        assert!(final_val["seq"].as_u64().is_some());
+    }
+
+    #[test]
+    fn write_json_atomic_collision_never_deletes_preexisting_unowned_tmp() {
+        let dir = make_temp_dir("atomic-collision");
+        let target = dir.0.join("meta.json");
+        let original = json!({ "job_id": "job-orig", "status": "running" });
+        write_json_atomic(&target, &original).unwrap();
+
+        let pre_existing_tmp = dir.0.join("meta.tmp.collision");
+        let sentinel = b"UNOWNED_TEMP_CONTENT_DO_NOT_DELETE";
+        fs::write(&pre_existing_tmp, sentinel).unwrap();
+
+        let bytes = serde_json::to_vec_pretty(&json!({ "job_id": "job-new", "status": "ok" }))
+            .unwrap();
+        let (already_exists, err) =
+            commit_bytes_with_tmp(&target, &bytes, pre_existing_tmp.clone()).unwrap_err();
+        assert!(already_exists, "expected already_exists=true on collision");
+        assert!(err.contains("failed to create temp file"), "unexpected err: {err}");
+        // Pre-existing unowned temp file MUST survive untouched.
+        assert_eq!(fs::read(&pre_existing_tmp).unwrap(), sentinel);
+        // Previous committed target MUST survive untouched.
+        assert_eq!(read_json_file(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn write_json_atomic_preserves_target_on_windows_exclusive_lock() {
+        let dir = make_temp_dir("atomic-locked");
+        let target = dir.0.join("meta.json");
+        let original = json!({ "job_id": "job-locked", "status": "starting" });
+        write_json_atomic(&target, &original).unwrap();
+
+        // Use an explicit Windows sharing mode that denies FILE_SHARE_DELETE.
+        // Rust's default File::open shares deletion, so it is not a lock fixture.
+        #[cfg(windows)]
+        let _reader_hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(0x00000001 | 0x00000002).open(&target).unwrap()
+        };
+        #[cfg(not(windows))]
+        let _reader_hold = File::open(&target).unwrap();
+        let res = write_json_atomic(&target, &json!({ "job_id": "job-locked", "status": "ok" }));
+        #[cfg(windows)]
+        {
+            let err = res.expect_err("expected fail-closed Err while destination is locked");
+            assert!(err.contains("previous contents preserved"));
+            drop(_reader_hold);
+            assert_eq!(read_json_file(&target).unwrap(), original);
+        }
+        #[cfg(not(windows))]
+        {
+            // POSIX rename(2) atomically replaces the directory entry while old fd stays valid.
+            res.unwrap();
+            drop(_reader_hold);
+            assert_eq!(read_json_file(&target).unwrap()["status"], "ok");
+        }
+
+        let leftovers: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().to_string()))
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "orphan tmp files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_json_atomic_survives_stale_temp_file_with_different_name() {
+        let dir = make_temp_dir("atomic-stale-tmp");
+        let target = dir.0.join("meta.json");
+        let stale = target.with_extension(format!("tmp.{}.0.0", std::process::id()));
+        fs::write(&stale, b"STALE_PID_REUSE_FILE").unwrap();
+
+        let payload = json!({ "job_id": "job-stale", "status": "ok" });
+        write_json_atomic(&target, &payload).unwrap();
+        assert_eq!(read_json_file(&target).unwrap(), payload);
+        // Stale unowned file must NOT have been deleted.
+        assert_eq!(fs::read(&stale).unwrap(), b"STALE_PID_REUSE_FILE");
     }
 }

@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod public_mcp;
 pub mod sessions;
 pub mod tasks;
+pub(super) mod url_authority;
 
 pub struct PublicMcpOpts {
     pub listen: Option<SocketAddr>,
@@ -110,8 +111,8 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
             &format!("requeued_deliveries={recovered_deliveries}"),
         );
     }
-    let (expired_msgs, requeued_msgs) = agents::reconcile_on_startup(&db)?;
-    if expired_msgs > 0 || requeued_msgs > 0 {
+    let (expired_msgs, requeued_msgs, exhausted_msgs) = agents::reconcile_on_startup(&db)?;
+    if expired_msgs > 0 || requeued_msgs > 0 || exhausted_msgs > 0 {
         metrics::log_event(
             "warn",
             "agent_messages_startup_reconcile",
@@ -119,7 +120,7 @@ pub fn start(public_opts: PublicMcpOpts) -> io::Result<(String, Option<SocketAdd
             None,
             None,
             None,
-            &format!("expired={expired_msgs} requeued={requeued_msgs}"),
+            &format!("expired={expired_msgs} requeued={requeued_msgs} exhausted={exhausted_msgs}"),
         );
     }
     {

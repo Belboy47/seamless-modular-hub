@@ -21,9 +21,43 @@ type PendingRpc = HashMap<
     u64,
     (
         std::time::Instant,
+        Duration,
         std::sync::mpsc::Sender<io::Result<Vec<u8>>>,
     ),
 >;
+
+/// Evicts in-flight RPCs whose deadline has elapsed and explicitly sends the
+/// honest post-send timeout error before dropping the reply channel, so callers
+/// never misclassify deadline eviction as a device disconnect.
+fn expire_pending_rpcs(pending: &mut PendingRpc, now: std::time::Instant) {
+    pending.retain(|_, (deadline, timeout, reply)| {
+        if now < *deadline {
+            return true;
+        }
+        let msg = dashboard::pair::classify_rpc_wait_error(
+            std::sync::mpsc::RecvTimeoutError::Timeout,
+            *timeout,
+        );
+        let _ = reply.send(Err(io::Error::new(io::ErrorKind::TimedOut, msg)));
+        false
+    });
+}
+
+/// Rejects queued RPCs whose monotonic absolute deadline has already passed
+/// before writing anything to the device socket (preventing post-timeout side effects).
+fn filter_expired_queued_rpc(
+    call: dashboard::pair::RpcCall,
+    now: std::time::Instant,
+) -> Option<dashboard::pair::RpcCall> {
+    if call.is_expired(now) {
+        let _ = call.reply.send(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "hub rpc expired in queue before dispatch (request not sent)",
+        )));
+        return None;
+    }
+    Some(call)
+}
 
 fn extract_rpc_id(payload: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(payload)
@@ -49,6 +83,10 @@ impl Drop for Device {
 mod ctl;
 mod dashboard;
 mod tls;
+#[cfg(not(feature = "ws-tungstenite"))]
+mod ws;
+#[cfg(feature = "ws-tungstenite")]
+#[path = "ws_tungstenite.rs"]
 mod ws;
 fn valid_id(name: &str) -> bool {
     (1..=32).contains(&name.len())
@@ -167,7 +205,7 @@ fn handle_client_io<S: BlockingStream>(
                             stream.write_all(b".")?;
                         }
                     }
-                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (tx, rx) = std::sync::mpsc::sync_channel(dashboard::pair::MAX_QUEUED_RPC);
                     rpc_rx = Some(rx);
                     proof.attach(
                         dashboard::pair::Stop::Blocking(stream.clone_stop_socket()?, tx),
@@ -210,15 +248,20 @@ fn handle_client_io<S: BlockingStream>(
         let mut used = 0;
         let mut last = std::time::Instant::now();
         while last.elapsed() < IDLE && dashboard::pair::active(&device.0) {
-            pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
-            if pending.len() < MAX_INFLIGHT_RPC {
-                if let Ok(call) = rx.try_recv() {
-                    stream.write_all(CALL)?;
-                    stream.write_all(&(call.req_json.len() as u32).to_be_bytes())?;
-                    stream.write_all(&call.req_json)?;
-                    stream.flush()?;
-                    pending.insert(call.id, (std::time::Instant::now(), call.reply));
-                }
+            let now = std::time::Instant::now();
+            expire_pending_rpcs(&mut pending, now);
+            while pending.len() < MAX_INFLIGHT_RPC {
+                let Ok(call) = rx.try_recv() else {
+                    break;
+                };
+                let Some(call) = filter_expired_queued_rpc(call, std::time::Instant::now()) else {
+                    continue;
+                };
+                stream.write_all(CALL)?;
+                stream.write_all(&(call.req_json.len() as u32).to_be_bytes())?;
+                stream.write_all(&call.req_json)?;
+                stream.flush()?;
+                pending.insert(call.id, (call.deadline, call.timeout, call.reply));
             }
             match stream.read(&mut frame[used..]) {
                 Ok(0) => break,
@@ -256,7 +299,7 @@ fn handle_client_io<S: BlockingStream>(
                     let mut payload = vec![0u8; len];
                     stream.read_exact(&mut payload)?;
                     if let Some(resp_id) = extract_rpc_id(&payload) {
-                        if let Some((_, reply)) = pending.remove(&resp_id) {
+                        if let Some((_, _, reply)) = pending.remove(&resp_id) {
                             let _ = reply.send(Ok(payload));
                         }
                     }
@@ -341,7 +384,8 @@ where
                         }
                     }
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let (rpc_tx, rx_rpc) = tokio::sync::mpsc::unbounded_channel();
+                    let (rpc_tx, rx_rpc) =
+                        tokio::sync::mpsc::channel(dashboard::pair::MAX_QUEUED_RPC);
                     cancel = Some(rx);
                     rpc_rx = Some(rx_rpc);
                     proof.attach(dashboard::pair::Stop::Async(tx, rpc_tx), id)
@@ -380,15 +424,19 @@ where
             let mut buf = [0; PING.len()];
             let mut used = 0usize;
             loop {
-                pending.retain(|_, (sent, _)| sent.elapsed() < dashboard::pair::rpc_timeout());
+                let now = std::time::Instant::now();
+                expire_pending_rpcs(&mut pending, now);
                 let can_accept = pending.len() < MAX_INFLIGHT_RPC;
                 let n = tokio::select! {
                     Some(call) = rx_rpc.recv(), if can_accept => {
+                        let Some(call) = filter_expired_queued_rpc(call, std::time::Instant::now()) else {
+                            continue;
+                        };
                         timeout(IO_TIMEOUT, stream.write_all(CALL)).await??;
                         timeout(IO_TIMEOUT, stream.write_all(&(call.req_json.len() as u32).to_be_bytes())).await??;
                         timeout(IO_TIMEOUT, stream.write_all(&call.req_json)).await??;
                         timeout(IO_TIMEOUT, stream.flush()).await??;
-                        pending.insert(call.id, (std::time::Instant::now(), call.reply));
+                        pending.insert(call.id, (call.deadline, call.timeout, call.reply));
                         continue;
                     }
                     res = timeout(IDLE, stream.read(&mut buf[used..])) => res??,
@@ -417,7 +465,7 @@ where
                     let mut payload = vec![0u8; len];
                     timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await??;
                     if let Some(resp_id) = extract_rpc_id(&payload) {
-                        if let Some((_, reply)) = pending.remove(&resp_id) {
+                        if let Some((_, _, reply)) = pending.remove(&resp_id) {
                             let _ = reply.send(Ok(payload));
                         }
                     }
@@ -624,6 +672,87 @@ mod tests {
             server.join().unwrap().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn expired_queued_rpc_is_dropped_before_dispatch_without_side_effects() {
+        let now = std::time::Instant::now();
+
+        // Past deadline -> dropped before wire send with honest pre-dispatch error.
+        let (tx_past, rx_past) = std::sync::mpsc::channel();
+        let past_call = dashboard::pair::RpcCall {
+            id: 1,
+            req_json: b"{}".to_vec(),
+            reply: tx_past,
+            deadline: now - Duration::from_millis(1),
+            timeout: Duration::from_millis(1000),
+        };
+        assert!(filter_expired_queued_rpc(past_call, now).is_none());
+        let err = rx_past.try_recv().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("request not sent"));
+        assert!(!err.to_string().contains("delivery state unknown"));
+
+        // Exact boundary (now == deadline) -> fails closed, not dispatched.
+        let (tx_eq, rx_eq) = std::sync::mpsc::channel();
+        let eq_call = dashboard::pair::RpcCall {
+            id: 2,
+            req_json: b"{}".to_vec(),
+            reply: tx_eq,
+            deadline: now,
+            timeout: Duration::from_millis(1000),
+        };
+        assert!(filter_expired_queued_rpc(eq_call, now).is_none());
+        assert_eq!(
+            rx_eq.try_recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        // Future deadline -> dispatched normally.
+        let (tx_ok, _rx_ok) = std::sync::mpsc::channel();
+        let ok_call = dashboard::pair::RpcCall {
+            id: 3,
+            req_json: b"{}".to_vec(),
+            reply: tx_ok,
+            deadline: now + Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+        };
+        let returned = filter_expired_queued_rpc(ok_call, now).unwrap();
+        assert_eq!(returned.id, 3);
+    }
+
+    #[test]
+    fn expire_pending_rpcs_sends_honest_timeout_and_preserves_disconnect() {
+        let now = std::time::Instant::now();
+        let mut pending = PendingRpc::new();
+
+        // Expired in-flight call -> evicted with explicit TimedOut post-send message
+        // (never RecvTimeoutError::Disconnected even when caller polls after eviction).
+        let (tx_exp, rx_exp) = std::sync::mpsc::channel();
+        let timeout = Duration::from_millis(1000);
+        pending.insert(1, (now, timeout, tx_exp));
+
+        // Active call -> retained untouched.
+        let (tx_live, rx_live) = std::sync::mpsc::channel();
+        pending.insert(2, (now + Duration::from_secs(5), timeout, tx_live));
+
+        expire_pending_rpcs(&mut pending, now);
+        assert!(!pending.contains_key(&1));
+        assert!(pending.contains_key(&2));
+
+        let err = rx_exp.recv_timeout(Duration::from_millis(10)).unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("timed out"));
+        assert!(err.to_string().contains("1000 ms"));
+        assert!(err.to_string().contains("delivery state unknown"));
+        assert!(!err.to_string().contains("disconnected"));
+
+        // Genuine early disconnect (dropping sender without expiry) still classifies as disconnected.
+        pending.remove(&2);
+        let disc_err = rx_live.recv_timeout(Duration::from_secs(1)).unwrap_err();
+        let disc_msg = dashboard::pair::classify_rpc_wait_error(disc_err, timeout);
+        assert!(disc_msg.contains("device disconnected after request was sent"));
+        assert!(!disc_msg.contains("timed out"));
     }
 }
 

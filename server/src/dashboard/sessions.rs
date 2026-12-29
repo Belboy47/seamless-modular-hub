@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::io;
 
 pub fn init(db: &Connection) -> io::Result<()> {
-    db.execute_batch(
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS agent_sessions(
             smh_session_id TEXT PRIMARY KEY NOT NULL,
             agent_id TEXT NOT NULL,
@@ -29,42 +30,36 @@ pub fn init(db: &Connection) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     // Non-destructive migration for pre-existing databases that used external_session_id.
-    let mut cols = Vec::new();
-    {
-        let mut stmt = db
-            .prepare("PRAGMA table_info(agent_sessions)")
-            .map_err(io::Error::other)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(io::Error::other)?;
-        for col in rows {
-            cols.push(col.map_err(io::Error::other)?);
-        }
-    }
+    let cols = super::mcp::table_columns(&tx, "agent_sessions")?;
     if !cols.iter().any(|c| c == "mcp_transport_session_id") {
-        let _ = db.execute(
+        tx.execute(
             "ALTER TABLE agent_sessions ADD COLUMN mcp_transport_session_id TEXT",
             [],
-        );
+        )
+        .map_err(io::Error::other)?;
     }
     if !cols.iter().any(|c| c == "event_subscription_id") {
-        let _ = db.execute(
+        tx.execute(
             "ALTER TABLE agent_sessions ADD COLUMN event_subscription_id TEXT",
             [],
-        );
+        )
+        .map_err(io::Error::other)?;
     }
     if !cols.iter().any(|c| c == "provider_thread_id") {
-        let _ = db.execute(
+        tx.execute(
             "ALTER TABLE agent_sessions ADD COLUMN provider_thread_id TEXT",
             [],
-        );
+        )
+        .map_err(io::Error::other)?;
         if cols.iter().any(|c| c == "external_session_id") {
-            let _ = db.execute(
+            tx.execute(
                 "UPDATE agent_sessions SET provider_thread_id = external_session_id WHERE provider_thread_id IS NULL",
                 [],
-            );
+            )
+            .map_err(io::Error::other)?;
         }
     }
+    tx.commit().map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -664,5 +659,97 @@ mod tests {
             bad.outcome,
             SessionRouteOutcome::BindingMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn init_migrates_legacy_partial_and_fails_closed_on_ddl_error() {
+        // Fresh DB idempotent
+        let fresh = Connection::open_in_memory().unwrap();
+        init(&fresh).unwrap();
+        init(&fresh).unwrap();
+        let cols = super::super::mcp::table_columns(&fresh, "agent_sessions").unwrap();
+        assert!(cols.iter().any(|c| c == "mcp_transport_session_id"));
+        assert!(cols.iter().any(|c| c == "event_subscription_id"));
+        assert!(cols.iter().any(|c| c == "provider_thread_id"));
+
+        // Legacy DB with external_session_id backfills provider_thread_id
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE agent_sessions(
+                    smh_session_id TEXT PRIMARY KEY NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    adapter_kind TEXT NOT NULL,
+                    external_session_id TEXT,
+                    binding_status TEXT NOT NULL,
+                    continuation_status TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO agent_sessions VALUES ('s1','a1','local_cli','ext-legacy','verified','new','{}',1,1);",
+            )
+            .unwrap();
+        init(&legacy).unwrap();
+        let backfilled: Option<String> = legacy
+            .query_row(
+                "SELECT provider_thread_id FROM agent_sessions WHERE smh_session_id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(backfilled.as_deref(), Some("ext-legacy"));
+
+        // Partial DB keeps newer provider_thread_id value untouched
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE agent_sessions(
+                    smh_session_id TEXT PRIMARY KEY NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    adapter_kind TEXT NOT NULL,
+                    external_session_id TEXT,
+                    provider_thread_id TEXT,
+                    binding_status TEXT NOT NULL,
+                    continuation_status TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO agent_sessions VALUES ('s2','a1','local_cli','ext-old','thread-new','verified','new','{}',1,1);",
+            )
+            .unwrap();
+        init(&partial).unwrap();
+        let preserved: Option<String> = partial
+            .query_row(
+                "SELECT provider_thread_id FROM agent_sessions WHERE smh_session_id='s2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved.as_deref(), Some("thread-new"));
+        let pcols = super::super::mcp::table_columns(&partial, "agent_sessions").unwrap();
+        assert!(pcols.iter().any(|c| c == "mcp_transport_session_id"));
+        assert!(pcols.iter().any(|c| c == "event_subscription_id"));
+
+        // Read-only DB fails closed and rolls back without adding columns
+        let ro = Connection::open_in_memory().unwrap();
+        ro.execute_batch(
+            "CREATE TABLE agent_sessions(
+                smh_session_id TEXT PRIMARY KEY NOT NULL,
+                agent_id TEXT NOT NULL,
+                adapter_kind TEXT NOT NULL,
+                binding_status TEXT NOT NULL,
+                continuation_status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert!(init(&ro).is_err());
+        let ro_cols = super::super::mcp::table_columns(&ro, "agent_sessions").unwrap();
+        assert!(!ro_cols.iter().any(|c| c == "mcp_transport_session_id"));
     }
 }

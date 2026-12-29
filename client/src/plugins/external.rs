@@ -1,11 +1,15 @@
 use super::{Plugin, PluginHealth, PluginManifest};
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(not(windows))]
+use std::process::{Child, Command};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -126,7 +130,108 @@ pub struct StdioJsonRpcRuntime {
     command: Vec<String>,
 }
 
-fn wait_child_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+#[cfg(windows)]
+type PluginChild = Box<dyn ChildWrapper>;
+#[cfg(not(windows))]
+type PluginChild = Child;
+
+#[cfg(windows)]
+fn spawn_plugin_child(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    staging_dir: Option<&Path>,
+    request_id: Option<&str>,
+) -> io::Result<PluginChild> {
+    let mut cmd = CommandWrap::with_new(program, |c| {
+        for arg in args {
+            c.arg(arg);
+        }
+        if let Some(d) = staging_dir {
+            c.env("SMH_ARTIFACT_STAGING_DIR", d);
+        } else {
+            c.env_remove("SMH_ARTIFACT_STAGING_DIR");
+        }
+        if let Some(rid) = request_id.filter(|s| !s.trim().is_empty()) {
+            c.env("SMH_REQUEST_ID", rid);
+        } else {
+            c.env_remove("SMH_REQUEST_ID");
+        }
+        c.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    });
+    // Wrap JobObject inside KillOnDrop so dropping the handle closes the job
+    // with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and start_kill calls TerminateJobObject.
+    cmd.wrap(JobObject);
+    cmd.wrap(KillOnDrop);
+    cmd.spawn()
+}
+
+#[cfg(not(windows))]
+fn spawn_plugin_child(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    staging_dir: Option<&Path>,
+    request_id: Option<&str>,
+) -> io::Result<PluginChild> {
+    let mut cmd = Command::new(program);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    if let Some(d) = staging_dir {
+        cmd.env("SMH_ARTIFACT_STAGING_DIR", d);
+    } else {
+        cmd.env_remove("SMH_ARTIFACT_STAGING_DIR");
+    }
+    if let Some(rid) = request_id.filter(|s| !s.trim().is_empty()) {
+        cmd.env("SMH_REQUEST_ID", rid);
+    } else {
+        cmd.env_remove("SMH_REQUEST_ID");
+    }
+    cmd.current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+fn take_child_stderr(child: &mut PluginChild) -> Option<ChildStderr> {
+    #[cfg(windows)]
+    {
+        child.stderr().take()
+    }
+    #[cfg(not(windows))]
+    {
+        child.stderr.take()
+    }
+}
+
+fn take_child_stdin(child: &mut PluginChild) -> Option<ChildStdin> {
+    #[cfg(windows)]
+    {
+        child.stdin().take()
+    }
+    #[cfg(not(windows))]
+    {
+        child.stdin.take()
+    }
+}
+
+fn take_child_stdout(child: &mut PluginChild) -> Option<ChildStdout> {
+    #[cfg(windows)]
+    {
+        child.stdout().take()
+    }
+    #[cfg(not(windows))]
+    {
+        child.stdout.take()
+    }
+}
+
+fn wait_child_until(child: &mut PluginChild, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
@@ -139,7 +244,10 @@ fn wait_child_until(child: &mut Child, deadline: Instant) -> io::Result<Option<E
     }
 }
 
-fn reap_child(child: &mut Child) {
+fn reap_child(child: &mut PluginChild) {
+    #[cfg(windows)]
+    let _ = child.start_kill();
+    #[cfg(not(windows))]
     let _ = child.kill();
     let _ = wait_child_until(child, Instant::now() + REAP_GRACE_PERIOD);
 }
@@ -330,31 +438,18 @@ impl StdioJsonRpcRuntime {
         let deadline = Instant::now() + timeout;
         let program = &self.command[0];
         let resolved_program = resolve_program_path(&self.dir, program);
-        let mut cmd = Command::new(&resolved_program);
-        for arg in &self.command[1..] {
-            cmd.arg(arg);
-        }
-        if let Some(dir) = staging_dir {
-            cmd.env("SMH_ARTIFACT_STAGING_DIR", dir);
-        } else {
-            cmd.env_remove("SMH_ARTIFACT_STAGING_DIR");
-        }
-        if let Some(rid) = request_id.filter(|s| !s.trim().is_empty()) {
-            cmd.env("SMH_REQUEST_ID", rid);
-        } else {
-            cmd.env_remove("SMH_REQUEST_ID");
-        }
         let t_spawn = Instant::now();
-        let mut child = cmd
-            .current_dir(&self.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn plugin process ({program}): {e}"))?;
+        let mut child = spawn_plugin_child(
+            &resolved_program,
+            &self.command[1..],
+            &self.dir,
+            staging_dir,
+            request_id,
+        )
+        .map_err(|e| format!("failed to spawn plugin process ({program}): {e}"))?;
         let spawn_ms = t_spawn.elapsed().as_millis() as u64;
 
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = take_child_stderr(&mut child) {
             std::thread::spawn(move || {
                 let mut err_out = io::stderr();
                 drain_and_forward_operator_stderr(stderr, &mut err_out);
@@ -363,7 +458,7 @@ impl StdioJsonRpcRuntime {
 
         let req_line = format!("{}\n", json!({ "op": op, "args": args }));
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = take_child_stdin(&mut child) {
             std::thread::spawn(move || {
                 let res = stdin
                     .write_all(req_line.as_bytes())
@@ -375,7 +470,7 @@ impl StdioJsonRpcRuntime {
             let _ = stdin_tx.send(Ok(()));
         }
 
-        let stdout = match child.stdout.take() {
+        let stdout = match take_child_stdout(&mut child) {
             Some(s) => s,
             None => {
                 reap_child(&mut child);
@@ -683,6 +778,113 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "hung plugin took too long to reap: {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn win_pid_is_running(pid: u32) -> bool {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn times_out_and_kills_child_and_grandchild_tree_holding_stdout() {
+        let marker = std::env::temp_dir().join(format!(
+            "smh-reuse005f-grandchild-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&marker);
+        let marker_py = marker.to_string_lossy().replace('\\', "\\\\");
+        let script = format!(
+            "import subprocess, sys, time\n\
+             gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout)\n\
+             open('{marker_py}', 'w').write(str(gc.pid))\n\
+             time.sleep(15)\n"
+        );
+        let rt = StdioJsonRpcRuntime::new(std::env::temp_dir(), python_cmd(&script));
+        let start = Instant::now();
+        let res = rt.call_with_timeout("tree_hang", &json!({}), Duration::from_millis(600));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("timed out") && err.contains("delivery state unknown"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "process tree took too long to reap: {elapsed:?}"
+        );
+        let raw_pid = fs::read_to_string(&marker).expect("grandchild pid marker should exist");
+        let gc_pid: u32 = raw_pid.trim().parse().expect("valid grandchild pid");
+        let _ = fs::remove_file(&marker);
+
+        // Allow OS brief teardown window after TerminateJobObject.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !win_pid_is_running(gc_pid),
+            "grandchild PID {gc_pid} survived JobObject timeout kill!"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replies_then_exits_leaving_lingering_grandchild_killed_on_timeout() {
+        let marker = std::env::temp_dir().join(format!(
+            "smh-reuse007f-reply-gc-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&marker);
+        let marker_py = marker.to_string_lossy().replace('\\', "\\\\");
+        // Parent reads request, spawns detached-stdio grandchild, replies with valid JSON,
+        // and exits immediately. stdout hits EOF cleanly, so only JobObject's ActiveProcesses
+        // check keeps wait_child_until waiting until deadline and terminating the grandchild.
+        let script = format!(
+            "import subprocess, sys\n\
+             sys.stdin.readline()\n\
+             gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\
+             open('{marker_py}', 'w').write(str(gc.pid))\n\
+             sys.stdout.write('{{\"ok\":true,\"result\":{{\"x\":1}}}}\\n')\n\
+             sys.stdout.flush()\n"
+        );
+        let rt = StdioJsonRpcRuntime::new(std::env::temp_dir(), python_cmd(&script));
+        let start = Instant::now();
+        let res = rt.call_with_timeout("reply_exit_gc", &json!({}), Duration::from_millis(600));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("timed out") && err.contains("delivery state unknown"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "lingering grandchild took too long to reap: {elapsed:?}"
+        );
+        let raw_pid = fs::read_to_string(&marker).expect("grandchild pid marker should exist");
+        let gc_pid: u32 = raw_pid.trim().parse().expect("valid grandchild pid");
+        let _ = fs::remove_file(&marker);
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !win_pid_is_running(gc_pid),
+            "lingering grandchild PID {gc_pid} survived JobObject timeout kill after parent exit!"
         );
     }
 

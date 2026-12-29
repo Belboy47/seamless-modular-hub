@@ -4,6 +4,7 @@
 //! opaque artifact descriptors from plugin calls and serving fixed-cap base64
 //! chunks (32 KiB raw -> ~43.7 KiB base64) via `read_artifact`.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,27 +56,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    STANDARD.encode(input)
 }
 
 /// RAII guard for a per-invocation temporary staging directory passed to external plugins
@@ -359,6 +340,81 @@ mod tests {
         assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
         assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0xfb, 0xff, 0xbf]), "+/+/");
+    }
+
+    fn legacy_encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_boundary_sizes_and_legacy_parity() {
+        let sizes = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            256,
+            MAX_ARTIFACT_CHUNK_BYTES - 2,
+            MAX_ARTIFACT_CHUNK_BYTES - 1,
+            MAX_ARTIFACT_CHUNK_BYTES,
+        ];
+        for len in sizes {
+            let input: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let got = encode_base64(&input);
+            let legacy = legacy_encode_base64(&input);
+            assert_eq!(got, legacy, "parity mismatch at len={len}");
+            assert_eq!(got.len(), len.div_ceil(3) * 4);
+            assert_eq!(STANDARD.decode(&got).unwrap(), input);
+        }
+
+        let all_bytes: Vec<u8> = (0..=255u8).collect();
+        let all_enc = encode_base64(&all_bytes);
+        assert_eq!(all_enc.len(), 344);
+        assert!(all_enc.contains('+'));
+        assert!(all_enc.contains('/'));
+        assert!(all_enc.ends_with("/P3+/w=="));
+
+        let max_chunk_enc = encode_base64(&vec![0u8; MAX_ARTIFACT_CHUNK_BYTES]);
+        assert_eq!(max_chunk_enc.len(), 43_692);
+        assert_eq!(
+            encode_base64(&vec![0u8; MAX_ARTIFACT_CHUNK_BYTES - 1]).len(),
+            43_692
+        );
+        assert_eq!(
+            encode_base64(&vec![0u8; MAX_ARTIFACT_CHUNK_BYTES - 2]).len(),
+            43_688
+        );
     }
 
     #[test]
