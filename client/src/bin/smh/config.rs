@@ -14,6 +14,9 @@ pub struct SshTunnelConfig {
     pub local_port: u16,
     pub remote_port: u16,
     pub identity_file: Option<String>,
+    pub forward_admin_panel: bool,
+    pub admin_local_port: u16,
+    pub admin_remote_port: u16,
 }
 
 impl Default for SshTunnelConfig {
@@ -26,6 +29,9 @@ impl Default for SshTunnelConfig {
             local_port: 17878,
             remote_port: 17878,
             identity_file: None,
+            forward_admin_panel: true,
+            admin_local_port: 8787,
+            admin_remote_port: 8787,
         }
     }
 }
@@ -386,6 +392,9 @@ mod tests {
                 local_port: 17878,
                 remote_port: 17878,
                 identity_file: None,
+                forward_admin_panel: true,
+                admin_local_port: 8787,
+                admin_remote_port: 8787,
             },
         });
         save_config(&paths, &cfg).expect("save");

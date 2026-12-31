@@ -3,7 +3,7 @@ mod process;
 mod ui;
 
 use config::{load_config, save_config, ManagerConfig, ServerProfile, SmhPaths, SshTunnelConfig};
-use process::{format_uptime, get_status, read_log_tail, start_session, stop_session};
+use process::{format_uptime, get_status, is_local_port_open, open_browser_url, read_log_tail, start_session, stop_session};
 use std::env;
 use std::process::ExitCode;
 use ui::Ui;
@@ -74,6 +74,19 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "panel" => {
+            let (cfg, _) = load_config(&paths);
+            let t = &cfg.active().ssh_tunnel;
+            let url = format!("{}://127.0.0.1:{}", "http", t.admin_local_port);
+            if !is_local_port_open(t.admin_local_port) {
+                ui.warn(&format!("Admin panel port {} is not open yet. Start client with SSH tunnel + Admin Panel enabled first.", t.admin_local_port));
+            }
+            match open_browser_url(&url) {
+                Ok(()) => ui.ok(&format!("Opened {url}")),
+                Err(e) => ui.err(&e),
+            }
+            ExitCode::SUCCESS
+        }
         "config" => {
             let (cfg, warn) = load_config(&paths);
             if let Some(w) = warn {
@@ -102,6 +115,7 @@ fn print_help() {
     println!("  smh restart           Restart managed session");
     println!("  smh status            Show live client, tunnel, and profile status");
     println!("  smh logs [N]          Show last N log lines (default 40)");
+    println!("  smh panel             Open the forwarded Admin Panel in your browser");
     println!("  smh config            Show config file path and JSON");
 }
 
@@ -177,6 +191,15 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
     ui.kv("Device ID", &ui.c(&prof.device_id, "1;97"));
     ui.kv("Hub Address", &ui.c(&prof.effective_hub_address(), "37"));
     ui.kv("Hub Pin", &ui.c(&short_fp(&prof.hub_fingerprint), "37"));
+    let panel_url = format!("{}://127.0.0.1:{}", "http", prof.ssh_tunnel.admin_local_port);
+    let panel_text = if !prof.ssh_tunnel.forward_admin_panel {
+        ui.c("disabled (toggle in menu 3)", "90")
+    } else if is_local_port_open(prof.ssh_tunnel.admin_local_port) {
+        ui.c(&format!("UP ({panel_url})"), "1;92")
+    } else {
+        ui.c(&format!("enabled ({panel_url} on start)"), "37")
+    };
+    ui.kv("Admin Panel", &panel_text);
     ui.kv("Plugins", &plugins_text);
 }
 
@@ -204,6 +227,7 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
         ui.opt("3", "Connection & SSH Tunnel", "edit active profile host, tunnel, pin, device");
         ui.opt("4", "Plugins & Scope", "toggle plugins, terminal root, detach mode");
         ui.opt("5", "Logs & Control", "logs, restart, foreground start, paths");
+        ui.opt("p", "Open Admin Panel", "open forwarded admin panel in browser");
         println!();
         ui.opt("6", "Stop All & Exit", "stop client + managed tunnel then quit");
         ui.opt("0", "Exit", "leave running client active");
@@ -225,6 +249,20 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
             Ok(Some('3')) => menu_connection(paths, &mut cfg, ui),
             Ok(Some('4')) => menu_plugins(paths, &mut cfg, ui),
             Ok(Some('5')) => menu_logs_and_control(paths, &cfg, ui),
+            Ok(Some('p')) | Ok(Some('P')) => {
+                println!();
+                let t = &cfg.active().ssh_tunnel;
+                let url = format!("{}://127.0.0.1:{}", "http", t.admin_local_port);
+                if !is_local_port_open(t.admin_local_port) {
+                    ui.warn(&format!("Port {} is not listening yet — enable Admin Panel (menu 3) and Start Client first.", t.admin_local_port));
+                } else {
+                    match open_browser_url(&url) {
+                        Ok(()) => ui.ok(&format!("Opened {url}")),
+                        Err(e) => ui.err(&e),
+                    }
+                }
+                ui.pause();
+            }
             Ok(Some('6')) => {
                 let out = stop_session(paths);
                 if out.client_stopped || out.tunnel_stopped {
@@ -292,7 +330,7 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                         device_id,
                         hub_fingerprint: hub_fp,
                         transport: "tls".to_string(),
-                        ssh_tunnel: SshTunnelConfig { enabled: true, host: ssh_host, port: ssh_port, user: ssh_user, local_port, remote_port, identity_file: None },
+                        ssh_tunnel: SshTunnelConfig { enabled: true, host: ssh_host, port: ssh_port, user: ssh_user, local_port, remote_port, identity_file: None, forward_admin_panel: true, admin_local_port: 8787, admin_remote_port: 8787 },
                     }
                 };
                 cfg.add_or_replace_profile(profile);
@@ -336,6 +374,12 @@ fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
         ui.opt("4", "Toggle SSH Tunnel", &ssh_badge);
         ui.opt("5", "Configure SSH Tunnel", &ssh_summary);
         ui.opt("6", "SSH Identity Key", p.ssh_tunnel.identity_file.as_deref().unwrap_or("(default / password)"));
+        let panel_badge = if p.ssh_tunnel.forward_admin_panel {
+            ui.c(&format!("ENABLED (127.0.0.1:{} -> {})", p.ssh_tunnel.admin_local_port, p.ssh_tunnel.admin_remote_port), "1;92")
+        } else {
+            ui.c("DISABLED", "90")
+        };
+        ui.opt("7", "Admin Panel Forward", &panel_badge);
         println!();
         ui.opt("0", "Back", "return to main menu");
         println!();
@@ -380,6 +424,10 @@ fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                     cfg.active_mut().ssh_tunnel.identity_file = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
                     save_with_feedback(paths, cfg, ui);
                 }
+            }
+            Ok(Some('7')) => {
+                cfg.active_mut().ssh_tunnel.forward_admin_panel = !p.ssh_tunnel.forward_admin_panel;
+                save_with_feedback(paths, cfg, ui);
             }
             Ok(Some('0')) | Ok(Some('\r')) | Ok(Some('\n')) | Ok(None) => return,
             _ => {}

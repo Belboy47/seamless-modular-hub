@@ -140,6 +140,20 @@ pub fn build_ssh_args(tunnel: &SshTunnelConfig, detached: bool) -> Vec<String> {
         "127.0.0.1:{}:127.0.0.1:{}",
         tunnel.local_port, tunnel.remote_port
     ));
+    if tunnel.forward_admin_panel && tunnel.admin_local_port > 0 && tunnel.admin_remote_port > 0 {
+        args.push("-L".to_string());
+        args.push(format!(
+            "127.0.0.1:{}:127.0.0.1:{}",
+            tunnel.admin_local_port, tunnel.admin_remote_port
+        ));
+    }
+    if tunnel.forward_admin_panel && tunnel.admin_local_port > 0 && tunnel.admin_remote_port > 0 {
+        args.push("-L".to_string());
+        args.push(format!(
+            "127.0.0.1:{}:127.0.0.1:{}",
+            tunnel.admin_local_port, tunnel.admin_remote_port
+        ));
+    }
     if let Some(key) = tunnel
         .identity_file
         .as_deref()
@@ -303,9 +317,13 @@ pub fn start_session(
                     .stderr(Stdio::from(log_err));
                 configure_detached(&mut cmd);
             } else {
-                cmd.stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit());
+                if detached {
+                    configure_new_console(&mut cmd);
+                } else {
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                }
             }
 
             let mut child = cmd
@@ -314,7 +332,7 @@ pub fn start_session(
             let pid = child.id();
             let creation = get_process_creation_time(pid);
 
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(45);
             let mut ready = false;
             while Instant::now() < deadline {
                 if let Ok(Some(exit)) = child.try_wait() {
@@ -582,6 +600,43 @@ fn configure_detached(cmd: &mut Command) {
 fn configure_detached(_cmd: &mut Command) {}
 
 #[cfg(windows)]
+fn configure_new_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
+}
+
+#[cfg(not(windows))]
+fn configure_new_console(_cmd: &mut Command) {}
+
+pub fn open_browser_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let status = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = Command::new("xdg-open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("browser opener exited with {s}")),
+        Err(e) => Err(format!("failed to open browser: {e}")),
+    }
+}
+
+#[cfg(windows)]
 mod win_proc {
     use std::ffi::c_void;
 
@@ -745,6 +800,9 @@ mod tests {
             local_port: 17878,
             remote_port: 17878,
             identity_file: Some("/home/alice/.ssh/id_ed25519".to_string()),
+            forward_admin_panel: true,
+            admin_local_port: 8787,
+            admin_remote_port: 8787,
         };
         let detached = build_ssh_args(&tunnel, true);
         assert!(detached.contains(&"BatchMode=yes".to_string()));
