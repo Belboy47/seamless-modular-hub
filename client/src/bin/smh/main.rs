@@ -2,13 +2,113 @@ mod config;
 mod process;
 mod ui;
 
-use config::{load_config, save_config, ManagerConfig, ServerProfile, SmhPaths, SshTunnelConfig};
-use process::{format_uptime, get_status, is_local_port_open, open_browser_url, read_log_tail, start_session, stop_session};
+use config::{
+    load_config, normalize_relay_input, profile_name_from_relay, save_config, ManagerConfig,
+    ServerProfile, SmhPaths, SshTunnelConfig,
+};
+use process::{
+    format_uptime, get_status, is_local_port_open, open_browser_url, read_log_tail, start_session,
+    stop_session,
+};
 use std::env;
+use std::fs;
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 use ui::Ui;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default)]
+struct StartFlags {
+    relay: Option<String>,
+    name: Option<String>,
+    foreground: bool,
+    no_browser: bool,
+}
+
+fn parse_start_flags(args: &[String]) -> Result<StartFlags, String> {
+    let mut out = StartFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-f" || a == "--foreground" {
+            out.foreground = true;
+            i += 1;
+        } else if a == "--no-browser" {
+            out.no_browser = true;
+            i += 1;
+        } else if a == "--relay" || a == "-r" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --relay".to_string())?;
+            out.relay = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--relay=") {
+            out.relay = Some(val.to_string());
+            i += 1;
+        } else if a == "--name" || a == "--device" || a == "-n" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("Missing value for {a}"))?;
+            out.name = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--name=").or_else(|| a.strip_prefix("--device=")) {
+            out.name = Some(val.to_string());
+            i += 1;
+        } else {
+            return Err(format!("Unknown flag: {a}"));
+        }
+    }
+    Ok(out)
+}
+
+fn apply_start_flags(paths: &SmhPaths, cfg: &mut ManagerConfig, flags: &StartFlags, ui: &Ui) {
+    let mut changed = false;
+    if let Some(relay_raw) = flags.relay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (hub_address, webpki, transport) = normalize_relay_input(relay_raw);
+        let prof_name = profile_name_from_relay(&hub_address);
+        let device_id = flags
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| cfg.active().device_id.clone());
+
+        if let Some(existing) = cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.hub_address.eq_ignore_ascii_case(&hub_address) && !p.ssh_tunnel.enabled)
+        {
+            existing.device_id = device_id;
+            existing.webpki = webpki;
+            existing.transport = transport;
+            let sel = existing.name.clone();
+            cfg.active_profile = sel;
+        } else {
+            cfg.add_or_replace_profile(ServerProfile {
+                name: prof_name,
+                hub_address,
+                device_id,
+                hub_fingerprint: String::new(),
+                transport,
+                webpki,
+                ssh_tunnel: SshTunnelConfig::default(),
+            });
+        }
+        changed = true;
+    } else if let Some(name) = flags.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.active_mut().device_id = name.to_string();
+        changed = true;
+    }
+
+    if changed {
+        if let Err(e) = save_config(paths, cfg) {
+            ui.warn(&format!("Could not save updated profile: {e}"));
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -17,6 +117,42 @@ fn main() -> ExitCode {
 
     if args.is_empty() {
         return run_interactive(&paths, &ui);
+    }
+
+    if args[0].starts_with("--relay")
+        || args[0] == "-r"
+        || args[0].starts_with("--name")
+        || args[0].starts_with("--device")
+        || args[0] == "-n"
+        || args[0] == "--no-browser"
+        || args[0] == "-f"
+        || args[0] == "--foreground"
+    {
+        let flags = match parse_start_flags(&args) {
+            Ok(f) => f,
+            Err(e) => {
+                ui.err(&e);
+                print_help();
+                return ExitCode::from(2);
+            }
+        };
+        let (mut cfg, warn) = load_config(&paths);
+        if let Some(w) = warn {
+            ui.warn(&w);
+        }
+        let has_override = flags.relay.is_some() || flags.name.is_some();
+        apply_start_flags(&paths, &mut cfg, &flags, &ui);
+        if has_override && get_status(&paths, &cfg).client_running {
+            let out = stop_session(&paths);
+            ui.info(&out.message);
+        }
+        return cli_start(
+            &paths,
+            &cfg,
+            &ui,
+            flags.foreground || !cfg.detach_by_default,
+            !flags.no_browser,
+        );
     }
 
     match args[0].as_str() {
@@ -29,12 +165,31 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "start" => {
-            let fg = args.iter().any(|a| a == "--foreground" || a == "-f");
-            let (cfg, warn) = load_config(&paths);
+            let flags = match parse_start_flags(&args[1..]) {
+                Ok(f) => f,
+                Err(e) => {
+                    ui.err(&e);
+                    print_help();
+                    return ExitCode::from(2);
+                }
+            };
+            let (mut cfg, warn) = load_config(&paths);
             if let Some(w) = warn {
                 ui.warn(&w);
             }
-            cli_start(&paths, &cfg, &ui, fg || !cfg.detach_by_default)
+            let has_override = flags.relay.is_some() || flags.name.is_some();
+            apply_start_flags(&paths, &mut cfg, &flags, &ui);
+            if has_override && get_status(&paths, &cfg).client_running {
+                let out = stop_session(&paths);
+                ui.info(&out.message);
+            }
+            cli_start(
+                &paths,
+                &cfg,
+                &ui,
+                flags.foreground || !cfg.detach_by_default,
+                !flags.no_browser,
+            )
         }
         "stop" => {
             let out = stop_session(&paths);
@@ -52,7 +207,7 @@ fn main() -> ExitCode {
             }
             let out = stop_session(&paths);
             ui.info(&out.message);
-            cli_start(&paths, &cfg, &ui, !cfg.detach_by_default)
+            cli_start(&paths, &cfg, &ui, !cfg.detach_by_default, true)
         }
         "status" => {
             let (cfg, warn) = load_config(&paths);
@@ -115,17 +270,88 @@ fn main() -> ExitCode {
 fn print_help() {
     println!("SMH Manager v{VERSION} — Seamless Modular Hub\n");
     println!("Usage:");
-    println!("  smh                   Open interactive manager TUI");
-    println!("  smh start [-f]        Start active profile (SSH tunnel + smh-client)");
-    println!("  smh stop              Stop managed smh-client and SSH tunnel");
-    println!("  smh restart           Restart managed session");
-    println!("  smh status            Show live client, tunnel, and profile status");
-    println!("  smh logs [N]          Show last N log lines (default 40)");
-    println!("  smh panel             Open the forwarded Admin Panel in your browser");
-    println!("  smh config            Show config file path and JSON");
+    println!("  smh                                     Open interactive manager TUI");
+    println!("  smh --relay <url> --name <device>       Save relay & device and connect immediately");
+    println!("  smh start [--relay <url>] [--name <id>] [--no-browser] [-f]");
+    println!("  smh stop                                Stop managed smh-client");
+    println!("  smh restart                             Restart managed session");
+    println!("  smh status                              Show live client and profile status");
+    println!("  smh logs [N]                            Show last N log lines (default 40)");
+    println!("  smh panel                               Open the Admin Panel in your browser");
+    println!("  smh config                              Show config file path and JSON");
 }
 
-fn cli_start(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, foreground: bool) -> ExitCode {
+fn watch_client_startup(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, open_browser: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let https_prefix = format!("{}{}", "https", "://");
+    let http_prefix = format!("{}{}", "http", "://");
+    let mut pair_code: Option<String> = None;
+    let mut pair_url: Option<String> = None;
+
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&paths.client_log) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("ONLINE ") || trimmed == "ONLINE" {
+                    ui.ok(&format!("Connected: {trimmed}"));
+                    return;
+                }
+                if let Some(rest) = trimmed.strip_prefix("PAIR ") {
+                    let code = rest.split_whitespace().next().unwrap_or("").trim();
+                    if !code.is_empty() {
+                        pair_code = Some(code.to_string());
+                    }
+                }
+                if let Some(pos) = trimmed
+                    .find(&https_prefix)
+                    .or_else(|| trimmed.find(&http_prefix))
+                {
+                    let candidate = trimmed[pos..].split_whitespace().next().unwrap_or("");
+                    if candidate.contains("/pair?code=") {
+                        pair_url = Some(candidate.to_string());
+                    }
+                }
+            }
+            if pair_code.is_some() && pair_url.is_some() {
+                break;
+            }
+            if !get_status(paths, cfg).client_running && !text.trim().is_empty() {
+                ui.err("smh-client exited during startup:");
+                println!("{}", read_log_tail(&paths.client_log, 10));
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if let Some(code) = pair_code {
+        let url = pair_url.or_else(|| {
+            cfg.active()
+                .admin_panel_url()
+                .map(|base| format!("{}pair?code={code}", base))
+        });
+        println!();
+        ui.warn("Device not approved yet — approve it in the Admin Panel:");
+        ui.kv("Pairing Code", &ui.c(&code, "1;93"));
+        if let Some(ref u) = url {
+            ui.kv("Approve URL", &ui.c(u, "1;96"));
+            if open_browser {
+                match open_browser_url(u) {
+                    Ok(()) => ui.ok("Opened approval page in your browser."),
+                    Err(e) => ui.warn(&format!("Could not open browser automatically: {e}")),
+                }
+            }
+        }
+    }
+}
+
+fn cli_start(
+    paths: &SmhPaths,
+    cfg: &ManagerConfig,
+    ui: &Ui,
+    foreground: bool,
+    open_browser: bool,
+) -> ExitCode {
     match start_session(paths, cfg, foreground) {
         Ok(out) => {
             for note in &out.notes {
@@ -140,6 +366,7 @@ fn cli_start(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, foreground: bool) -
                     (None, false) => String::new(),
                 };
                 ui.ok(&format!("Started smh-client (PID {}){tunnel_part}.", out.client_pid));
+                watch_client_startup(paths, cfg, ui, open_browser);
             }
             ExitCode::SUCCESS
         }
@@ -153,7 +380,7 @@ fn cli_start(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, foreground: bool) -
 fn short_fp(fp: &str) -> String {
     let trimmed = fp.trim();
     if trimmed.is_empty() {
-        "(not set)".to_string()
+        "auto (via /info)".to_string()
     } else if trimmed.len() <= 16 {
         trimmed.to_string()
     } else {
@@ -172,19 +399,6 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
         ui.c("STOPPED", "1;93")
     };
 
-    let tunnel_text = if !prof.ssh_tunnel.enabled {
-        ui.c("direct (SSH tunnel off)", "90")
-    } else if st.tunnel_running {
-        let tpid = st.state.as_ref().and_then(|s| s.tunnel_pid).unwrap_or(0);
-        ui.c(&format!("UP (PID {}, 127.0.0.1:{})", tpid, prof.ssh_tunnel.local_port), "1;92")
-    } else if st.tunnel_port_open {
-        ui.c(&format!("EXTERNAL (127.0.0.1:{})", prof.ssh_tunnel.local_port), "1;96")
-    } else {
-        let u = if prof.ssh_tunnel.user.is_empty() { "?" } else { &prof.ssh_tunnel.user };
-        let h = if prof.ssh_tunnel.host.is_empty() { "?" } else { &prof.ssh_tunnel.host };
-        ui.c(&format!("DOWN ({u}@{h}:{})", prof.ssh_tunnel.port), "1;93")
-    };
-
     let plugins_text = if cfg.plugins.enabled.is_empty() {
         ui.c("(built-in only)", "90")
     } else {
@@ -192,14 +406,28 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
     };
 
     ui.kv("Profile", &ui.c(&format!("{} ({} saved)", prof.name, cfg.profiles.len()), "1;96"));
-    ui.kv("Client State", &client_text);
-    ui.kv("SSH Tunnel", &tunnel_text);
-    ui.kv("Device ID", &ui.c(&prof.device_id, "1;97"));
-    ui.kv("Hub Address", &ui.c(&prof.effective_hub_address(), "37"));
-    ui.kv("Hub Pin", &ui.c(&short_fp(&prof.hub_fingerprint), "37"));
+    ui.kv("Status", &client_text);
+    ui.kv("Device", &ui.c(&prof.device_id, "1;97"));
+    ui.kv("Relay", &ui.c(&prof.relay_display_url(), "37"));
+    if prof.ssh_tunnel.enabled {
+        let tunnel_text = if st.tunnel_running {
+            let tpid = st.state.as_ref().and_then(|s| s.tunnel_pid).unwrap_or(0);
+            ui.c(&format!("UP (PID {}, 127.0.0.1:{})", tpid, prof.ssh_tunnel.local_port), "1;92")
+        } else if st.tunnel_port_open {
+            ui.c(&format!("EXTERNAL (127.0.0.1:{})", prof.ssh_tunnel.local_port), "1;96")
+        } else {
+            let u = if prof.ssh_tunnel.user.is_empty() { "?" } else { &prof.ssh_tunnel.user };
+            let h = if prof.ssh_tunnel.host.is_empty() { "?" } else { &prof.ssh_tunnel.host };
+            ui.c(&format!("DOWN ({u}@{h}:{})", prof.ssh_tunnel.port), "1;93")
+        };
+        ui.kv("SSH Tunnel", &tunnel_text);
+    }
+    if !prof.hub_fingerprint.trim().is_empty() || !prof.webpki {
+        ui.kv("Hub Pin", &ui.c(&short_fp(&prof.hub_fingerprint), "37"));
+    }
     let panel_text = match prof.admin_panel_url() {
         None => ui.c("disabled (toggle in menu 3)", "90"),
-        Some(url) if !prof.ssh_tunnel.enabled => ui.c(&format!("DIRECT ({url})"), "1;92"),
+        Some(url) if !prof.ssh_tunnel.enabled => ui.c(&url, "1;92"),
         Some(url) if is_local_port_open(prof.ssh_tunnel.admin_local_port) => {
             ui.c(&format!("UP ({url})"), "1;92")
         }
@@ -225,17 +453,17 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
         println!("{}", ui.rule());
         println!();
         if st.client_running {
-            ui.opt("1", "Stop Client", "stop smh-client + managed SSH tunnel");
+            ui.opt("1", "Stop Client", "disconnect smh-client");
         } else {
-            ui.opt("1", "Start Client", "connect SSH tunnel + smh-client now");
+            ui.opt("1", "Start Client", "connect to relay now");
         }
-        ui.opt("2", "Host Profiles", "switch, add, or delete saved server profiles");
-        ui.opt("3", "Connection & SSH Tunnel", "edit active profile host, tunnel, pin, device");
+        ui.opt("2", "Relay Profiles", "switch, add, or delete saved relays");
+        ui.opt("3", "Connection Settings", "edit relay URL, device name, or advanced tunnel");
         ui.opt("4", "Plugins & Scope", "toggle plugins, terminal root, detach mode");
         ui.opt("5", "Logs & Control", "logs, restart, foreground start, paths");
-        ui.opt("p", "Open Admin Panel", "open forwarded admin panel in browser");
+        ui.opt("p", "Open Admin Panel", "open web admin panel in browser");
         println!();
-        ui.opt("6", "Stop All & Exit", "stop client + managed tunnel then quit");
+        ui.opt("6", "Stop All & Exit", "disconnect and quit");
         ui.opt("0", "Exit", "leave running client active");
         println!();
         println!("{}", ui.rule());
@@ -247,7 +475,7 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
                     let out = stop_session(paths);
                     ui.ok(&out.message);
                 } else {
-                    let _ = cli_start(paths, &cfg, ui, !cfg.detach_by_default);
+                    let _ = cli_start(paths, &cfg, ui, !cfg.detach_by_default, true);
                 }
                 ui.pause();
             }
@@ -322,31 +550,31 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
             }
             Ok(Some('a')) | Ok(Some('A')) => {
                 println!();
-                let Ok(Some(name)) = ui.ask_with_default("Profile Name", "new-host") else { continue };
-                let name = name.trim().to_string();
-                if name.is_empty() { continue; }
+                let Ok(Some(relay_raw)) =
+                    ui.ask_with_default("Relay URL or Domain", "smh.palang-soorati.ir")
+                else {
+                    continue;
+                };
+                if relay_raw.trim().is_empty() {
+                    continue;
+                }
+                let (hub_address, webpki, transport) = normalize_relay_input(&relay_raw);
+                let name = profile_name_from_relay(&hub_address);
                 let cur = cfg.active().clone();
-                let device_id = ui.ask_with_default("Device ID", &cur.device_id).ok().flatten().unwrap_or(cur.device_id);
-                let hub_fp = ui.ask_with_default("Hub SHA-256 Pin", &cur.hub_fingerprint).ok().flatten().unwrap_or_default();
-                let ssh_host = ui.ask_with_default("SSH Host (blank for direct)", "").ok().flatten().unwrap_or_default();
-                let profile = if ssh_host.trim().is_empty() {
-                    let hub_addr = ui.ask_with_default("Direct Hub Address", "smh.palang-soorati.ir:443").ok().flatten().unwrap_or_else(|| "smh.palang-soorati.ir:443".to_string());
-                    let is_https = hub_addr.ends_with(":443");
-                    ServerProfile { name, hub_address: hub_addr, device_id, hub_fingerprint: hub_fp, transport: if is_https { "ws" } else { "tls" }.to_string(), webpki: is_https, ssh_tunnel: SshTunnelConfig::default() }
-                } else {
-                    let ssh_user = ui.ask_with_default("SSH User", "root").ok().flatten().unwrap_or_else(|| "root".to_string());
-                    let ssh_port = ui.ask_with_default("SSH Port", "22").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(22);
-                    let local_port = ui.ask_with_default("Local Port", "17878").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(17878);
-                    let remote_port = ui.ask_with_default("Remote Port", "17878").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(17878);
-                    ServerProfile {
-                        name,
-                        hub_address: format!("127.0.0.1:{local_port}"),
-                        device_id,
-                        hub_fingerprint: hub_fp,
-                        transport: "tls".to_string(),
-                        webpki: false,
-                        ssh_tunnel: SshTunnelConfig { enabled: true, host: ssh_host, port: ssh_port, user: ssh_user, local_port, remote_port, identity_file: None, forward_admin_panel: true, admin_local_port: 8787, admin_remote_port: 8787 },
-                    }
+                let device_id = ui
+                    .ask_with_default("Device Name", &cur.device_id)
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(cur.device_id);
+                let profile = ServerProfile {
+                    name,
+                    hub_address,
+                    device_id,
+                    hub_fingerprint: String::new(),
+                    transport,
+                    webpki,
+                    ssh_tunnel: SshTunnelConfig::default(),
                 };
                 cfg.add_or_replace_profile(profile);
                 save_with_feedback(paths, cfg, ui);
@@ -412,8 +640,19 @@ fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                 }
             }
             Ok(Some('3')) => {
-                if let Ok(Some(v)) = ui.ask_with_default("Direct Hub Address", &p.hub_address) {
-                    if !v.trim().is_empty() { cfg.active_mut().hub_address = v.trim().to_string(); save_with_feedback(paths, cfg, ui); }
+                if let Ok(Some(v)) = ui.ask_with_default("Relay URL or Address", &p.relay_display_url()) {
+                    if !v.trim().is_empty() {
+                        let (addr, webpki, transport) = normalize_relay_input(&v);
+                        let active = cfg.active_mut();
+                        active.hub_address = addr;
+                        active.webpki = webpki;
+                        active.transport = transport;
+                        if webpki {
+                            active.hub_fingerprint.clear();
+                            active.ssh_tunnel.enabled = false;
+                        }
+                        save_with_feedback(paths, cfg, ui);
+                    }
                 }
             }
             Ok(Some('4')) => {
@@ -515,13 +754,13 @@ fn menu_logs_and_control(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
                 println!();
                 let out = stop_session(paths);
                 ui.info(&out.message);
-                let _ = cli_start(paths, cfg, ui, !cfg.detach_by_default);
+                let _ = cli_start(paths, cfg, ui, !cfg.detach_by_default, true);
                 ui.pause();
             }
             Ok(Some('2')) => {
                 println!();
                 ui.info("Running in foreground — press Ctrl+C to stop.");
-                let _ = cli_start(paths, cfg, ui, true);
+                let _ = cli_start(paths, cfg, ui, true, false);
                 ui.pause();
             }
             Ok(Some('3')) => {

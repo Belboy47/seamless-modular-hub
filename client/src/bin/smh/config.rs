@@ -54,8 +54,7 @@ impl Default for ServerProfile {
             name: "smh-cpanel".to_string(),
             hub_address: "smh.palang-soorati.ir:443".to_string(),
             device_id: default_device_id(),
-            hub_fingerprint: "cad9ad12cbb0c0b3a52f891f6286f4b373ebdd1ea947886ef132d5230efa0888"
-                .to_string(),
+            hub_fingerprint: String::new(),
             transport: "ws".to_string(),
             webpki: true,
             ssh_tunnel: SshTunnelConfig::default(),
@@ -63,10 +62,114 @@ impl Default for ServerProfile {
     }
 }
 
+pub fn normalize_relay_input(raw: &str) -> (String, bool, String) {
+    let mut s = raw.trim().to_string();
+    let https_prefix = format!("{}{}", "https", "://");
+    let wss_prefix = format!("{}{}", "wss", "://");
+    let http_prefix = format!("{}{}", "http", "://");
+    let ws_prefix = format!("{}{}", "ws", "://");
+
+    let explicit_tls = if let Some(rest) = s.strip_prefix(&https_prefix) {
+        s = rest.to_string();
+        Some(true)
+    } else if let Some(rest) = s.strip_prefix(&wss_prefix) {
+        s = rest.to_string();
+        Some(true)
+    } else if let Some(rest) = s.strip_prefix(&http_prefix) {
+        s = rest.to_string();
+        Some(false)
+    } else if let Some(rest) = s.strip_prefix(&ws_prefix) {
+        s = rest.to_string();
+        Some(false)
+    } else {
+        None
+    };
+
+    if let Some((host_port, _)) = s.split_once('/') {
+        s = host_port.to_string();
+    }
+    let s = s.trim().trim_end_matches('/').to_string();
+
+    if let Some(is_tls) = explicit_tls {
+        let addr = if s.contains(':') {
+            s
+        } else if is_tls {
+            format!("{s}:443")
+        } else {
+            format!("{s}:80")
+        };
+        return (addr, is_tls, "ws".to_string());
+    }
+
+    let is_local = s.starts_with("127.0.0.1") || s.starts_with("localhost");
+    if is_local {
+        let addr = if s.contains(':') {
+            s
+        } else {
+            format!("{s}:17878")
+        };
+        return (addr, false, "tls".to_string());
+    }
+
+    let addr = if s.contains(':') {
+        s
+    } else {
+        format!("{s}:443")
+    };
+    let webpki = addr.ends_with(":443");
+    let transport = if webpki { "ws" } else { "tls" }.to_string();
+    (addr, webpki, transport)
+}
+
+pub fn profile_name_from_relay(hub_address: &str) -> String {
+    let host = hub_address
+        .trim()
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(hub_address.trim());
+    let cleaned: String = host
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "relay".to_string()
+    } else {
+        cleaned
+    }
+}
+
 impl ServerProfile {
     pub fn effective_hub_address(&self) -> String {
         if self.ssh_tunnel.enabled {
             format!("127.0.0.1:{}", self.ssh_tunnel.local_port)
+        } else {
+            self.hub_address.clone()
+        }
+    }
+
+    pub fn relay_display_url(&self) -> String {
+        if self.ssh_tunnel.enabled {
+            format!(
+                "ssh {}@{}:{} -> 127.0.0.1:{}",
+                self.ssh_tunnel.user,
+                self.ssh_tunnel.host,
+                self.ssh_tunnel.port,
+                self.ssh_tunnel.local_port
+            )
+        } else if self.webpki {
+            let host = self
+                .hub_address
+                .trim()
+                .strip_suffix(":443")
+                .unwrap_or(self.hub_address.trim());
+            format!("{}://{host}", "https")
         } else {
             self.hub_address.clone()
         }

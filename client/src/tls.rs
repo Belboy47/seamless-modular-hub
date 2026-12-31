@@ -326,6 +326,33 @@ pub fn connect_with_webpki(
     Ok((StreamOwned::new(conn, stream), fp))
 }
 
+pub fn discover_hub_fingerprint_webpki(address: SocketAddr, sni: &str) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let stream = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(4)).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(4)));
+    let (mut tls_stream, _) = connect_with_webpki(stream, address, Some(sni)).ok()?;
+    let host_hdr = if address.port() == 443 {
+        sni.to_string()
+    } else {
+        format!("{sni}:{}", address.port())
+    };
+    let req = format!(
+        "GET /info HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    tls_stream.write_all(req.as_bytes()).ok()?;
+    tls_stream.flush().ok()?;
+    let mut buf = Vec::new();
+    let _ = tls_stream.take(8192).read_to_end(&mut buf);
+    let text = std::str::from_utf8(&buf).ok()?;
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    let json: serde_json::Value = serde_json::from_str(&body[start..=end]).ok()?;
+    let fp_str = json.get("hub_fingerprint")?.as_str()?;
+    parse_fingerprint(fp_str).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

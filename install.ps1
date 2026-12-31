@@ -35,11 +35,21 @@ New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 try {
     $zipPath = Join-Path $tmpDir $asset.name
     Write-Host "[*] Downloading $($asset.name) ($tag)..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath -UseBasicParsing
+    $curlBin = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curlBin) {
+        & curl.exe -fSL --retry 3 --retry-delay 2 -A 'smh-installer' -o $zipPath $asset.browser_download_url
+        if ($LASTEXITCODE -ne 0) { throw "curl.exe failed downloading $($asset.name) (exit $LASTEXITCODE)" }
+    } else {
+        Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath -UseBasicParsing
+    }
 
     if ($sumsAsset) {
         $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'
-        Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers $headers -OutFile $sumsPath -UseBasicParsing
+        if ($curlBin) {
+            & curl.exe -fSL --retry 3 --retry-delay 2 -A 'smh-installer' -o $sumsPath $sumsAsset.browser_download_url
+        } else {
+            Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers $headers -OutFile $sumsPath -UseBasicParsing
+        }
         $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match ([regex]::Escape($asset.name) + '$') } | Select-Object -First 1
         if ($expectedLine) {
             $expected = ($expectedLine.Trim() -split '\s+')[0].ToUpperInvariant()

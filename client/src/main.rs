@@ -35,25 +35,45 @@ struct ConnectOpts<'a> {
 }
 
 fn resolve_endpoint(raw: &str) -> io::Result<(SocketAddr, Option<String>)> {
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         return Ok((addr, None));
     }
-    let Some((host, _port)) = raw.rsplit_once(':') else {
+    let normalized = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else if !trimmed.is_empty() {
+        format!("{trimmed}:443")
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected host[:port] address, got '{raw}'"),
+        ));
+    };
+    let Some((host, _port)) = normalized.rsplit_once(':') else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("expected host:port address, got '{raw}'"),
         ));
     };
-    let mut addrs = raw.to_socket_addrs().map_err(|e| {
+    let mut addrs = normalized.to_socket_addrs().map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("failed to resolve '{raw}': {e}"),
+            format!("failed to resolve '{normalized}': {e}"),
         )
     })?;
     let addr = addrs.next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("no addresses resolved for '{raw}'"),
+            format!("no addresses resolved for '{normalized}'"),
         )
     })?;
     let clean_host = host.trim_matches(|c| c == '[' || c == ']');
@@ -233,8 +253,18 @@ fn session(
         let (mut tls_stream, leaf_fp) = tls::connect_with_webpki(stream, address, opts.sni)?;
         let auth_fp = match opts.hub_fingerprint {
             Some(raw) => tls::parse_fingerprint(raw)?,
-            None => leaf_fp,
+            None => opts
+                .sni
+                .and_then(|host| tls::discover_hub_fingerprint_webpki(address, host))
+                .unwrap_or(leaf_fp),
         };
+        let pair_origin = opts.sni.map(|h| {
+            if address.port() == 443 {
+                format!("https://{h}")
+            } else {
+                format!("https://{h}:{}", address.port())
+            }
+        });
         if opts.transport == Transport::Ws {
             let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
             return session_io(
@@ -242,6 +272,7 @@ fn session(
                 address,
                 device,
                 Some(auth_fp),
+                pair_origin.as_deref(),
                 registry,
                 attempt,
             );
@@ -251,6 +282,7 @@ fn session(
             address,
             device,
             Some(auth_fp),
+            pair_origin.as_deref(),
             registry,
             attempt,
         );
@@ -259,13 +291,14 @@ fn session(
         let (mut tls_stream, fp) = tls::connect_with_ca(stream, address, opts.sni, ca_path)?;
         if opts.transport == Transport::Ws {
             let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
-            return session_io(&mut ws_stream, address, device, Some(fp), registry, attempt);
+            return session_io(&mut ws_stream, address, device, Some(fp), None, registry, attempt);
         }
         return session_io(
             &mut tls_stream,
             address,
             device,
             Some(fp),
+            None,
             registry,
             attempt,
         );
@@ -277,22 +310,23 @@ fn session(
         }
         if opts.transport == Transport::Ws {
             let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
-            return session_io(&mut ws_stream, address, device, Some(fp), registry, attempt);
+            return session_io(&mut ws_stream, address, device, Some(fp), None, registry, attempt);
         }
         return session_io(
             &mut tls_stream,
             address,
             device,
             Some(fp),
+            None,
             registry,
             attempt,
         );
     }
     if opts.transport == Transport::Ws {
         let mut ws_stream = ws::WsClientStream::upgrade(stream, &ws_host)?;
-        return session_io(&mut ws_stream, address, device, None, registry, attempt);
+        return session_io(&mut ws_stream, address, device, None, None, registry, attempt);
     }
-    session_io(&mut stream, address, device, None, registry, attempt)
+    session_io(&mut stream, address, device, None, None, registry, attempt)
 }
 
 fn session_io<S: ClientStream>(
@@ -300,6 +334,7 @@ fn session_io<S: ClientStream>(
     address: SocketAddr,
     device: Option<&str>,
     hub_fp: Option<[u8; 32]>,
+    pair_origin: Option<&str>,
     registry: &mut plugins::PluginRegistry,
     attempt: &mut u32,
 ) -> io::Result<()> {
@@ -317,7 +352,7 @@ fn session_io<S: ClientStream>(
     stream.read_exact(&mut response)?;
     if let Some(id) = device {
         if &response == b"ID\n" {
-            authenticate(stream, address, id, hub_fp, &mut response)?;
+            authenticate(stream, address, id, hub_fp, pair_origin, &mut response)?;
         }
     }
     if device.is_some() && &response == b"NO\n" {
@@ -501,6 +536,7 @@ fn authenticate<S: Read + Write>(
     address: SocketAddr,
     id: &str,
     hub_fp: Option<[u8; 32]>,
+    pair_origin: Option<&str>,
     response: &mut [u8; 3],
 ) -> io::Result<()> {
     use ed25519_dalek::Signer;
@@ -527,7 +563,8 @@ fn authenticate<S: Read + Write>(
             return Err(io::Error::other("invalid pairing code"));
         }
         let code = std::str::from_utf8(&bytes).unwrap();
-        println!("PAIR {code}\nhttp://127.0.0.1:8787/pair?code={code}\nVerify the code before approving. Expires in five minutes.");
+        let origin = pair_origin.unwrap_or("http://127.0.0.1:8787");
+        println!("PAIR {code}\n{origin}/pair?code={code}\nVerify the code before approving. Expires in five minutes.");
         io::stdout().flush()?;
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -991,7 +1028,7 @@ mod tests {
             let mut stream = MockClientStream::new(steps);
             let mut attempt = 1u32;
 
-            let err = session_io(&mut stream, addr, Some("synth-dev"), Some([7u8; 32]), &mut registry, &mut attempt)
+            let err = session_io(&mut stream, addr, Some("synth-dev"), Some([7u8; 32]), None, &mut registry, &mut attempt)
                 .unwrap_err();
             assert_eq!(err.kind(), expected_kind, "case={label} err={err}");
 
@@ -1019,7 +1056,7 @@ mod tests {
             ReadStep::Bytes(b"BAD!!\n".to_vec()),
         ]);
         let mut attempt = 1u32;
-        let err1 = session_io(&mut s1, addr, Some("synth-dev"), Some([7u8; 32]), &mut registry, &mut attempt)
+        let err1 = session_io(&mut s1, addr, Some("synth-dev"), Some([7u8; 32]), None, &mut registry, &mut attempt)
             .unwrap_err();
         assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
         let stage_resp = parse_first_resp(&s1.written);
@@ -1036,7 +1073,7 @@ mod tests {
             ReadStep::Bytes(call_frame(read_req_json(2, &art_id, "owner_a"))),
             ReadStep::Eof,
         ]);
-        let err2 = session_io(&mut s2, addr, Some("synth-dev"), Some([7u8; 32]), &mut registry, &mut attempt)
+        let err2 = session_io(&mut s2, addr, Some("synth-dev"), Some([7u8; 32]), None, &mut registry, &mut attempt)
             .unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::UnexpectedEof);
         let read_resp = parse_first_resp(&s2.written);
@@ -1049,7 +1086,7 @@ mod tests {
             ReadStep::Bytes(call_frame(stage_req_json(3))),
             ReadStep::Eof,
         ]);
-        let _ = session_io(&mut s3, addr, Some("synth-dev"), Some([7u8; 32]), &mut registry, &mut attempt);
+        let _ = session_io(&mut s3, addr, Some("synth-dev"), Some([7u8; 32]), None, &mut registry, &mut attempt);
         let stage3 = parse_first_resp(&s3.written);
         let art3 = stage3["result"]["artifact"]["artifact_id"]
             .as_str()
@@ -1075,7 +1112,7 @@ mod tests {
         }
         let mut stream = MockClientStream::new(steps);
         let mut attempt = 1u32;
-        let err = session_io(&mut stream, addr, Some("synth-dev"), Some([7u8; 32]), &mut registry, &mut attempt)
+        let err = session_io(&mut stream, addr, Some("synth-dev"), Some([7u8; 32]), None, &mut registry, &mut attempt)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("heartbeat timed out"));
