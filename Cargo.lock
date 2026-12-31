@@ -906,6 +906,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tungstenite",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

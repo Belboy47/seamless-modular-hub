@@ -29,6 +29,7 @@ enum Transport {
 struct ConnectOpts<'a> {
     hub_fingerprint: Option<&'a str>,
     ca_cert: Option<&'a Path>,
+    webpki: bool,
     sni: Option<&'a str>,
     transport: Transport,
 }
@@ -200,18 +201,18 @@ fn session(
             "cannot specify both --hub-fingerprint and --ca-cert",
         ));
     }
-    let expected_hub = if opts.ca_cert.is_some() {
+    let expected_hub = if opts.ca_cert.is_some() || opts.webpki {
         None
     } else if device.is_some() || opts.hub_fingerprint.is_some() {
         tls::resolve_expected(address, opts.hub_fingerprint)?
     } else {
         None
     };
-    let tls_active = opts.ca_cert.is_some() || expected_hub.is_some();
+    let tls_active = opts.ca_cert.is_some() || opts.webpki || expected_hub.is_some();
     if !address.ip().is_loopback() && !tls_active {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "non-loopback connections require TLS (--hub-fingerprint, --ca-cert, or pinned hub identity)",
+            "non-loopback connections require TLS (--hub-fingerprint, --ca-cert, --webpki, or pinned hub identity)",
         ));
     }
     let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
@@ -220,8 +221,40 @@ fn session(
     println!("CONNECTED {address}");
     let ws_host = opts
         .sni
-        .map(|h| format!("{h}:{}", address.port()))
+        .map(|h| {
+            if address.port() == 443 {
+                h.to_string()
+            } else {
+                format!("{h}:{}", address.port())
+            }
+        })
         .unwrap_or_else(|| address.to_string());
+    if opts.webpki {
+        let (mut tls_stream, leaf_fp) = tls::connect_with_webpki(stream, address, opts.sni)?;
+        let auth_fp = match opts.hub_fingerprint {
+            Some(raw) => tls::parse_fingerprint(raw)?,
+            None => leaf_fp,
+        };
+        if opts.transport == Transport::Ws {
+            let mut ws_stream = ws::WsClientStream::upgrade(tls_stream, &ws_host)?;
+            return session_io(
+                &mut ws_stream,
+                address,
+                device,
+                Some(auth_fp),
+                registry,
+                attempt,
+            );
+        }
+        return session_io(
+            &mut tls_stream,
+            address,
+            device,
+            Some(auth_fp),
+            registry,
+            attempt,
+        );
+    }
     if let Some(ca_path) = opts.ca_cert {
         let (mut tls_stream, fp) = tls::connect_with_ca(stream, address, opts.sni, ca_path)?;
         if opts.transport == Transport::Ws {
@@ -531,6 +564,10 @@ fn main() -> io::Result<()> {
     let mut ca_cert = env::var_os("SMH_CA_CERT")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut webpki = matches!(
+        env::var("SMH_WEBPKI").ok().as_deref(),
+        Some("1") | Some("true")
+    );
     let mut sni = env::var("SMH_TLS_SNI").ok().filter(|v| !v.is_empty());
     let mut allow_dir = env::var_os("SMH_ALLOW_DIR")
         .filter(|v| !v.is_empty())
@@ -566,6 +603,8 @@ fn main() -> io::Result<()> {
             ca_cert = Some(std::path::PathBuf::from(args.next().ok_or_else(usage)?));
         } else if let Some(val) = arg.strip_prefix("--ca-cert=") {
             ca_cert = Some(std::path::PathBuf::from(val));
+        } else if arg == "--webpki" {
+            webpki = true;
         } else if arg == "--sni" {
             sni = Some(args.next().ok_or_else(usage)?);
         } else if let Some(val) = arg.strip_prefix("--sni=") {
@@ -634,6 +673,7 @@ fn main() -> io::Result<()> {
     let opts = ConnectOpts {
         hub_fingerprint: hub_fp.as_deref(),
         ca_cert: ca_cert.as_deref(),
+        webpki,
         sni: sni.as_deref(),
         transport,
     };
@@ -668,6 +708,7 @@ mod tests {
         let opts = ConnectOpts {
             hub_fingerprint: None,
             ca_cert: None,
+            webpki: false,
             sni: None,
             transport: Transport::Tls,
         };
@@ -695,6 +736,7 @@ mod tests {
         let opts = ConnectOpts {
             hub_fingerprint: None,
             ca_cert: None,
+            webpki: false,
             sni: None,
             transport: Transport::Tls,
         };
@@ -746,6 +788,7 @@ mod tests {
         let opts = ConnectOpts {
             hub_fingerprint: None,
             ca_cert: None,
+            webpki: false,
             sni: None,
             transport: Transport::Tls,
         };

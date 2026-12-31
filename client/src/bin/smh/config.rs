@@ -44,17 +44,20 @@ pub struct ServerProfile {
     pub device_id: String,
     pub hub_fingerprint: String,
     pub transport: String,
+    pub webpki: bool,
     pub ssh_tunnel: SshTunnelConfig,
 }
 
 impl Default for ServerProfile {
     fn default() -> Self {
         Self {
-            name: "default".to_string(),
-            hub_address: "127.0.0.1:17878".to_string(),
+            name: "smh-cpanel".to_string(),
+            hub_address: "smh.palang-soorati.ir:443".to_string(),
             device_id: default_device_id(),
-            hub_fingerprint: String::new(),
-            transport: "tls".to_string(),
+            hub_fingerprint: "cad9ad12cbb0c0b3a52f891f6286f4b373ebdd1ea947886ef132d5230efa0888"
+                .to_string(),
+            transport: "ws".to_string(),
+            webpki: true,
             ssh_tunnel: SshTunnelConfig::default(),
         }
     }
@@ -67,6 +70,28 @@ impl ServerProfile {
         } else {
             self.hub_address.clone()
         }
+    }
+
+    pub fn admin_panel_url(&self) -> Option<String> {
+        if !self.ssh_tunnel.enabled && self.webpki {
+            let host = self
+                .hub_address
+                .trim()
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(self.hub_address.trim());
+            if host.is_empty() {
+                return None;
+            }
+            return Some(format!("{}://{host}/", "https"));
+        }
+        if self.ssh_tunnel.enabled && self.ssh_tunnel.forward_admin_panel {
+            return Some(format!(
+                "{}://127.0.0.1:{}",
+                "http", self.ssh_tunnel.admin_local_port
+            ));
+        }
+        None
     }
 
     pub fn validate_for_start(&self) -> Result<(), String> {
@@ -89,7 +114,7 @@ impl ServerProfile {
         } else if self.hub_address.trim().is_empty() {
             return Err("Hub address is empty. Set it in Connection & SSH Tunnel.".to_string());
         }
-        if self.hub_fingerprint.trim().is_empty() {
+        if !self.webpki && self.hub_fingerprint.trim().is_empty() {
             return Err(
                 "Hub SHA-256 fingerprint is empty. Set it in Connection & SSH Tunnel.".to_string(),
             );
@@ -384,6 +409,7 @@ mod tests {
             device_id: "windows-laptop-stage".to_string(),
             hub_fingerprint: "abcd1234".to_string(),
             transport: "tls".to_string(),
+            webpki: false,
             ssh_tunnel: SshTunnelConfig {
                 enabled: true,
                 host: "example.invalid".to_string(),
@@ -403,7 +429,7 @@ mod tests {
         assert_eq!(loaded.active().name, "staging");
         assert_eq!(loaded.active().effective_hub_address(), "127.0.0.1:17878");
         assert!(loaded.active().validate_for_start().is_ok());
-        assert!(loaded.delete_profile("default").is_ok());
+        assert!(loaded.delete_profile("smh-cpanel").is_ok());
         assert!(loaded.delete_profile("staging").is_err());
         let _ = fs::remove_dir_all(&dir);
     }

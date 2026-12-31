@@ -286,6 +286,46 @@ pub fn connect_with_ca(
     Ok((StreamOwned::new(conn, stream), fp))
 }
 
+pub fn connect_with_webpki(
+    mut stream: TcpStream,
+    address: SocketAddr,
+    sni: Option<&str>,
+) -> io::Result<(StreamOwned<ClientConnection, TcpStream>, [u8; 32])> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = server_name_for(address, sni)?;
+    let mut conn =
+        ClientConnection::new(Arc::new(config), server_name).map_err(io::Error::other)?;
+    while conn.is_handshaking() {
+        if let Err(e) = conn.complete_io(&mut stream) {
+            if let Some(TlsError::InvalidCertificate(_)) = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<TlsError>())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "hub TLS certificate failed WebPKI CA verification",
+                ));
+            }
+            return Err(e);
+        }
+    }
+    let leaf = conn
+        .peer_certificates()
+        .and_then(|list| list.first())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "hub presented no certificate")
+        })?;
+    let fp: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
+    Ok((StreamOwned::new(conn, stream), fp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

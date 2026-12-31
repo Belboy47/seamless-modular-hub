@@ -169,9 +169,15 @@ pub fn build_client_args(cfg: &ManagerConfig, plugin_dir: Option<&Path>) -> Vec<
     let mut args = vec![
         prof.effective_hub_address(),
         prof.device_id.trim().to_string(),
-        "--hub-fingerprint".to_string(),
-        prof.hub_fingerprint.trim().to_string(),
     ];
+    let fp = prof.hub_fingerprint.trim();
+    if !fp.is_empty() {
+        args.push("--hub-fingerprint".to_string());
+        args.push(fp.to_string());
+    }
+    if prof.webpki {
+        args.push("--webpki".to_string());
+    }
     let transport = prof.transport.trim();
     if !transport.is_empty() && transport != "tls" {
         args.push("--transport".to_string());
@@ -827,6 +833,9 @@ mod tests {
     #[test]
     fn client_args_include_fingerprint_and_plugins() {
         let mut cfg = ManagerConfig::default();
+        cfg.active_mut().hub_address = "127.0.0.1:17878".to_string();
+        cfg.active_mut().transport = "tls".to_string();
+        cfg.active_mut().webpki = false;
         cfg.active_mut().device_id = "windows-laptop-stage".to_string();
         cfg.active_mut().hub_fingerprint = "deadbeef".to_string();
 

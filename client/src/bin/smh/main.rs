@@ -76,10 +76,16 @@ fn main() -> ExitCode {
         }
         "panel" => {
             let (cfg, _) = load_config(&paths);
-            let t = &cfg.active().ssh_tunnel;
-            let url = format!("{}://127.0.0.1:{}", "http", t.admin_local_port);
-            if !is_local_port_open(t.admin_local_port) {
-                ui.warn(&format!("Admin panel port {} is not open yet. Start client with SSH tunnel + Admin Panel enabled first.", t.admin_local_port));
+            let prof = cfg.active();
+            let Some(url) = prof.admin_panel_url() else {
+                ui.warn("Admin panel is disabled for the active profile.");
+                return ExitCode::SUCCESS;
+            };
+            if prof.ssh_tunnel.enabled && !is_local_port_open(prof.ssh_tunnel.admin_local_port) {
+                ui.warn(&format!(
+                    "Admin panel port {} is not open yet. Start client with SSH tunnel + Admin Panel enabled first.",
+                    prof.ssh_tunnel.admin_local_port
+                ));
             }
             match open_browser_url(&url) {
                 Ok(()) => ui.ok(&format!("Opened {url}")),
@@ -191,13 +197,13 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
     ui.kv("Device ID", &ui.c(&prof.device_id, "1;97"));
     ui.kv("Hub Address", &ui.c(&prof.effective_hub_address(), "37"));
     ui.kv("Hub Pin", &ui.c(&short_fp(&prof.hub_fingerprint), "37"));
-    let panel_url = format!("{}://127.0.0.1:{}", "http", prof.ssh_tunnel.admin_local_port);
-    let panel_text = if !prof.ssh_tunnel.forward_admin_panel {
-        ui.c("disabled (toggle in menu 3)", "90")
-    } else if is_local_port_open(prof.ssh_tunnel.admin_local_port) {
-        ui.c(&format!("UP ({panel_url})"), "1;92")
-    } else {
-        ui.c(&format!("enabled ({panel_url} on start)"), "37")
+    let panel_text = match prof.admin_panel_url() {
+        None => ui.c("disabled (toggle in menu 3)", "90"),
+        Some(url) if !prof.ssh_tunnel.enabled => ui.c(&format!("DIRECT ({url})"), "1;92"),
+        Some(url) if is_local_port_open(prof.ssh_tunnel.admin_local_port) => {
+            ui.c(&format!("UP ({url})"), "1;92")
+        }
+        Some(url) => ui.c(&format!("enabled ({url} on start)"), "37"),
     };
     ui.kv("Admin Panel", &panel_text);
     ui.kv("Plugins", &plugins_text);
@@ -251,15 +257,22 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
             Ok(Some('5')) => menu_logs_and_control(paths, &cfg, ui),
             Ok(Some('p')) | Ok(Some('P')) => {
                 println!();
-                let t = &cfg.active().ssh_tunnel;
-                let url = format!("{}://127.0.0.1:{}", "http", t.admin_local_port);
-                if !is_local_port_open(t.admin_local_port) {
-                    ui.warn(&format!("Port {} is not listening yet — enable Admin Panel (menu 3) and Start Client first.", t.admin_local_port));
-                } else {
-                    match open_browser_url(&url) {
+                let prof = cfg.active();
+                match prof.admin_panel_url() {
+                    None => ui.warn("Admin panel is disabled for the active profile."),
+                    Some(_url)
+                        if prof.ssh_tunnel.enabled
+                            && !is_local_port_open(prof.ssh_tunnel.admin_local_port) =>
+                    {
+                        ui.warn(&format!(
+                            "Port {} is not listening yet — enable Admin Panel (menu 3) and Start Client first.",
+                            prof.ssh_tunnel.admin_local_port
+                        ));
+                    }
+                    Some(url) => match open_browser_url(&url) {
                         Ok(()) => ui.ok(&format!("Opened {url}")),
                         Err(e) => ui.err(&e),
-                    }
+                    },
                 }
                 ui.pause();
             }
@@ -317,8 +330,9 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                 let hub_fp = ui.ask_with_default("Hub SHA-256 Pin", &cur.hub_fingerprint).ok().flatten().unwrap_or_default();
                 let ssh_host = ui.ask_with_default("SSH Host (blank for direct)", "").ok().flatten().unwrap_or_default();
                 let profile = if ssh_host.trim().is_empty() {
-                    let hub_addr = ui.ask_with_default("Direct Hub Address", "127.0.0.1:17878").ok().flatten().unwrap_or_else(|| "127.0.0.1:17878".to_string());
-                    ServerProfile { name, hub_address: hub_addr, device_id, hub_fingerprint: hub_fp, transport: "tls".to_string(), ssh_tunnel: SshTunnelConfig::default() }
+                    let hub_addr = ui.ask_with_default("Direct Hub Address", "smh.palang-soorati.ir:443").ok().flatten().unwrap_or_else(|| "smh.palang-soorati.ir:443".to_string());
+                    let is_https = hub_addr.ends_with(":443");
+                    ServerProfile { name, hub_address: hub_addr, device_id, hub_fingerprint: hub_fp, transport: if is_https { "ws" } else { "tls" }.to_string(), webpki: is_https, ssh_tunnel: SshTunnelConfig::default() }
                 } else {
                     let ssh_user = ui.ask_with_default("SSH User", "root").ok().flatten().unwrap_or_else(|| "root".to_string());
                     let ssh_port = ui.ask_with_default("SSH Port", "22").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(22);
@@ -330,6 +344,7 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                         device_id,
                         hub_fingerprint: hub_fp,
                         transport: "tls".to_string(),
+                        webpki: false,
                         ssh_tunnel: SshTunnelConfig { enabled: true, host: ssh_host, port: ssh_port, user: ssh_user, local_port, remote_port, identity_file: None, forward_admin_panel: true, admin_local_port: 8787, admin_remote_port: 8787 },
                     }
                 };
