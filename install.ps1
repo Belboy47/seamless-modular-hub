@@ -84,12 +84,16 @@ try {
         $src = Join-Path $sourceRoot $item
         if (Test-Path $src) {
             $dst = Join-Path $InstallDir $item
-            if (Test-Path $dst) {
-                Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
-            }
             if (Test-Path $src -PathType Container) {
+                if (Test-Path $dst) {
+                    Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
+                }
                 New-Item -ItemType Directory -Force -Path $dst | Out-Null
-                Copy-Item -Recurse -Force (Join-Path $src '*') $dst
+                $null = & robocopy.exe $src $dst /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP
+                if ($LASTEXITCODE -ge 8) {
+                    throw "robocopy failed copying $item to $dst (exit $LASTEXITCODE)"
+                }
+                $global:LASTEXITCODE = 0
             } else {
                 Copy-Item -Force $src $dst
             }
