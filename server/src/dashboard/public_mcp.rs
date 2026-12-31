@@ -489,7 +489,12 @@ pub fn start(cfg: PublicMcpConfig) -> io::Result<SocketAddr> {
         sessions: Mutex::new(HashMap::new()),
     });
     let server = Arc::new(server);
-    for i in 0..PUBLIC_HTTP_WORKERS {
+    let workers = std::env::var("SMH_HTTP_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, PUBLIC_HTTP_WORKERS))
+        .unwrap_or(PUBLIC_HTTP_WORKERS);
+    for i in 0..workers {
         let state = Arc::clone(&state);
         let server = Arc::clone(&server);
         std::thread::Builder::new()

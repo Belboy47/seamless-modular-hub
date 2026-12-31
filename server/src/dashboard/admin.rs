@@ -338,7 +338,12 @@ impl Admin {
         self.expected_origin = format!("{}://{bound}", "http");
         let admin = Arc::new(self);
         let server = Arc::new(server);
-        for i in 0..HTTP_WORKERS {
+        let workers = std::env::var("SMH_HTTP_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, HTTP_WORKERS))
+            .unwrap_or(HTTP_WORKERS);
+        for i in 0..workers {
             let admin = Arc::clone(&admin);
             let server = Arc::clone(&server);
             std::thread::Builder::new()
