@@ -51,8 +51,8 @@ pub struct ServerProfile {
 impl Default for ServerProfile {
     fn default() -> Self {
         Self {
-            name: "smh-cpanel".to_string(),
-            hub_address: "smh.palang-soorati.ir:443".to_string(),
+            name: String::new(),
+            hub_address: String::new(),
             device_id: default_device_id(),
             hub_fingerprint: String::new(),
             transport: "ws".to_string(),
@@ -270,10 +270,9 @@ pub struct ManagerConfig {
 
 impl Default for ManagerConfig {
     fn default() -> Self {
-        let p = ServerProfile::default();
         Self {
-            active_profile: p.name.clone(),
-            profiles: vec![p],
+            active_profile: String::new(),
+            profiles: Vec::new(),
             plugins: PluginConfig::default(),
             detach_by_default: true,
         }
@@ -283,30 +282,29 @@ impl Default for ManagerConfig {
 impl ManagerConfig {
     pub fn ensure_valid_profiles(&mut self) {
         if self.profiles.is_empty() {
-            let p = ServerProfile::default();
-            self.active_profile = p.name.clone();
-            self.profiles.push(p);
+            self.active_profile.clear();
+            return;
         }
         if !self.profiles.iter().any(|p| p.name == self.active_profile) {
             self.active_profile = self.profiles[0].name.clone();
         }
     }
 
-    pub fn active(&self) -> &ServerProfile {
+    pub fn active(&self) -> Option<&ServerProfile> {
         self.profiles
             .iter()
             .find(|p| p.name == self.active_profile)
-            .unwrap_or(&self.profiles[0])
+            .or_else(|| self.profiles.first())
     }
 
-    pub fn active_mut(&mut self) -> &mut ServerProfile {
+    pub fn active_mut(&mut self) -> Option<&mut ServerProfile> {
         self.ensure_valid_profiles();
         let idx = self
             .profiles
             .iter()
             .position(|p| p.name == self.active_profile)
-            .unwrap_or(0);
-        &mut self.profiles[idx]
+            .or_else(|| (!self.profiles.is_empty()).then_some(0))?;
+        Some(&mut self.profiles[idx])
     }
 
     pub fn select_profile(&mut self, name: &str) -> bool {
@@ -329,9 +327,6 @@ impl ManagerConfig {
     }
 
     pub fn delete_profile(&mut self, name: &str) -> Result<(), String> {
-        if self.profiles.len() <= 1 {
-            return Err("Cannot delete the last remaining profile.".to_string());
-        }
         let Some(pos) = self.profiles.iter().position(|p| p.name == name) else {
             return Err(format!("Profile '{name}' not found."));
         };
@@ -427,7 +422,7 @@ fn default_smh_home() -> PathBuf {
     PathBuf::from(".smh")
 }
 
-fn default_device_id() -> String {
+pub fn default_device_id() -> String {
     let raw = env::var("COMPUTERNAME")
         .or_else(|_| env::var("HOSTNAME"))
         .unwrap_or_else(|_| "smh-device".to_string());
@@ -529,11 +524,12 @@ mod tests {
         save_config(&paths, &cfg).expect("save");
         let (mut loaded, warn) = load_config(&paths);
         assert!(warn.is_none());
-        assert_eq!(loaded.active().name, "staging");
-        assert_eq!(loaded.active().effective_hub_address(), "127.0.0.1:17878");
-        assert!(loaded.active().validate_for_start().is_ok());
-        assert!(loaded.delete_profile("smh-cpanel").is_ok());
-        assert!(loaded.delete_profile("staging").is_err());
+        let active = loaded.active().expect("active profile");
+        assert_eq!(active.name, "staging");
+        assert_eq!(active.effective_hub_address(), "127.0.0.1:17878");
+        assert!(active.validate_for_start().is_ok());
+        assert!(loaded.delete_profile("staging").is_ok());
+        assert!(loaded.active().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

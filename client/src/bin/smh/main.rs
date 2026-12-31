@@ -3,8 +3,8 @@ mod process;
 mod ui;
 
 use config::{
-    load_config, normalize_relay_input, profile_name_from_relay, save_config, ManagerConfig,
-    ServerProfile, SmhPaths, SshTunnelConfig,
+    default_device_id, load_config, normalize_relay_input, profile_name_from_relay, save_config,
+    ManagerConfig, ServerProfile, SmhPaths, SshTunnelConfig,
 };
 use process::{
     format_uptime, get_status, is_local_port_open, open_browser_url, read_log_tail, start_session,
@@ -74,7 +74,11 @@ fn apply_start_flags(paths: &SmhPaths, cfg: &mut ManagerConfig, flags: &StartFla
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| cfg.active().device_id.clone());
+            .unwrap_or_else(|| {
+                cfg.active()
+                    .map(|p| p.device_id.clone())
+                    .unwrap_or_else(default_device_id)
+            });
 
         if let Some(existing) = cfg
             .profiles
@@ -99,8 +103,10 @@ fn apply_start_flags(paths: &SmhPaths, cfg: &mut ManagerConfig, flags: &StartFla
         }
         changed = true;
     } else if let Some(name) = flags.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        cfg.active_mut().device_id = name.to_string();
-        changed = true;
+        if let Some(active) = cfg.active_mut() {
+            active.device_id = name.to_string();
+            changed = true;
+        }
     }
 
     if changed {
@@ -231,14 +237,17 @@ fn main() -> ExitCode {
         }
         "panel" => {
             let (cfg, _) = load_config(&paths);
-            let prof = cfg.active();
+            let Some(prof) = cfg.active() else {
+                ui.warn("No relay configured yet. Run 'smh --relay <url> --name <device>' first.");
+                return ExitCode::SUCCESS;
+            };
             let Some(url) = prof.admin_panel_url() else {
-                ui.warn("Admin panel is disabled for the active profile.");
+                ui.warn("No web URL available for the active relay.");
                 return ExitCode::SUCCESS;
             };
             if prof.ssh_tunnel.enabled && !is_local_port_open(prof.ssh_tunnel.admin_local_port) {
                 ui.warn(&format!(
-                    "Admin panel port {} is not open yet. Start client with SSH tunnel + Admin Panel enabled first.",
+                    "Local port {} is not open yet. Start the client first.",
                     prof.ssh_tunnel.admin_local_port
                 ));
             }
@@ -327,11 +336,11 @@ fn watch_client_startup(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, open_bro
     if let Some(code) = pair_code {
         let url = pair_url.or_else(|| {
             cfg.active()
-                .admin_panel_url()
+                .and_then(|p| p.admin_panel_url())
                 .map(|base| format!("{}pair?code={code}", base))
         });
         println!();
-        ui.warn("Device not approved yet — approve it in the Admin Panel:");
+        ui.warn("Pairing required — approve this device in your browser:");
         ui.kv("Pairing Code", &ui.c(&code, "1;93"));
         if let Some(ref u) = url {
             ui.kv("Approve URL", &ui.c(u, "1;96"));
@@ -341,6 +350,28 @@ fn watch_client_startup(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui, open_bro
                     Err(e) => ui.warn(&format!("Could not open browser automatically: {e}")),
                 }
             }
+        }
+        if open_browser {
+            ui.info("Waiting for approval (expires in 5 minutes; Ctrl+C to leave running in background)...");
+            let approve_deadline = Instant::now() + Duration::from_secs(300);
+            while Instant::now() < approve_deadline {
+                thread::sleep(Duration::from_millis(400));
+                if let Ok(text) = fs::read_to_string(&paths.client_log) {
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("ONLINE ") || trimmed == "ONLINE" {
+                            ui.ok(&format!("Approved & connected: {trimmed}"));
+                            return;
+                        }
+                    }
+                }
+                if !get_status(paths, cfg).client_running {
+                    ui.err("smh-client stopped while waiting for approval:");
+                    println!("{}", read_log_tail(&paths.client_log, 10));
+                    return;
+                }
+            }
+            ui.warn("Timed out waiting for approval. Client is still running; check 'smh status' or 'smh logs'.");
         }
     }
 }
@@ -390,7 +421,6 @@ fn short_fp(fp: &str) -> String {
 
 fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
     let st = get_status(paths, cfg);
-    let prof = cfg.active();
 
     let client_text = if st.client_running {
         let s = st.state.as_ref().unwrap();
@@ -403,6 +433,13 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
         ui.c("(built-in only)", "90")
     } else {
         ui.c(&cfg.plugins.enabled.join(", "), "37")
+    };
+
+    let Some(prof) = cfg.active() else {
+        ui.kv("Status", &ui.c("NOT CONFIGURED", "1;93"));
+        ui.kv("Relay", &ui.c("(none — press 1 to add a relay)", "90"));
+        ui.kv("Plugins", &plugins_text);
+        return;
     };
 
     ui.kv("Profile", &ui.c(&format!("{} ({} saved)", prof.name, cfg.profiles.len()), "1;96"));
@@ -425,16 +462,42 @@ fn render_status_block(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) {
     if !prof.hub_fingerprint.trim().is_empty() || !prof.webpki {
         ui.kv("Hub Pin", &ui.c(&short_fp(&prof.hub_fingerprint), "37"));
     }
-    let panel_text = match prof.admin_panel_url() {
-        None => ui.c("disabled (toggle in menu 3)", "90"),
-        Some(url) if !prof.ssh_tunnel.enabled => ui.c(&url, "1;92"),
-        Some(url) if is_local_port_open(prof.ssh_tunnel.admin_local_port) => {
-            ui.c(&format!("UP ({url})"), "1;92")
-        }
-        Some(url) => ui.c(&format!("enabled ({url} on start)"), "37"),
-    };
-    ui.kv("Admin Panel", &panel_text);
     ui.kv("Plugins", &plugins_text);
+}
+
+fn prompt_add_relay(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) -> bool {
+    println!();
+    let Ok(Some(relay_raw)) = ui.ask_with_default("Relay URL or Domain", "") else {
+        return false;
+    };
+    if relay_raw.trim().is_empty() {
+        ui.warn("Relay URL cannot be empty.");
+        return false;
+    }
+    let (hub_address, webpki, transport) = normalize_relay_input(&relay_raw);
+    let name = profile_name_from_relay(&hub_address);
+    let default_dev = cfg
+        .active()
+        .map(|p| p.device_id.clone())
+        .unwrap_or_else(default_device_id);
+    let device_id = ui
+        .ask_with_default("Device Name", &default_dev)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_dev);
+    let profile = ServerProfile {
+        name,
+        hub_address,
+        device_id,
+        hub_fingerprint: String::new(),
+        transport,
+        webpki,
+        ssh_tunnel: SshTunnelConfig::default(),
+    };
+    cfg.add_or_replace_profile(profile);
+    save_with_feedback(paths, cfg, ui);
+    true
 }
 
 fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
@@ -454,6 +517,8 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
         println!();
         if st.client_running {
             ui.opt("1", "Stop Client", "disconnect smh-client");
+        } else if cfg.active().is_none() {
+            ui.opt("1", "Add Relay & Connect", "enter relay URL + device name and pair");
         } else {
             ui.opt("1", "Start Client", "connect to relay now");
         }
@@ -461,7 +526,6 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
         ui.opt("3", "Connection Settings", "edit relay URL, device name, or advanced tunnel");
         ui.opt("4", "Plugins & Scope", "toggle plugins, terminal root, detach mode");
         ui.opt("5", "Logs & Control", "logs, restart, foreground start, paths");
-        ui.opt("p", "Open Admin Panel", "open web admin panel in browser");
         println!();
         ui.opt("6", "Stop All & Exit", "disconnect and quit");
         ui.opt("0", "Exit", "leave running client active");
@@ -474,6 +538,10 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
                 if st.client_running {
                     let out = stop_session(paths);
                     ui.ok(&out.message);
+                } else if cfg.active().is_none() {
+                    if prompt_add_relay(paths, &mut cfg, ui) {
+                        let _ = cli_start(paths, &cfg, ui, !cfg.detach_by_default, true);
+                    }
                 } else {
                     let _ = cli_start(paths, &cfg, ui, !cfg.detach_by_default, true);
                 }
@@ -483,27 +551,6 @@ fn run_interactive(paths: &SmhPaths, ui: &Ui) -> ExitCode {
             Ok(Some('3')) => menu_connection(paths, &mut cfg, ui),
             Ok(Some('4')) => menu_plugins(paths, &mut cfg, ui),
             Ok(Some('5')) => menu_logs_and_control(paths, &cfg, ui),
-            Ok(Some('p')) | Ok(Some('P')) => {
-                println!();
-                let prof = cfg.active();
-                match prof.admin_panel_url() {
-                    None => ui.warn("Admin panel is disabled for the active profile."),
-                    Some(_url)
-                        if prof.ssh_tunnel.enabled
-                            && !is_local_port_open(prof.ssh_tunnel.admin_local_port) =>
-                    {
-                        ui.warn(&format!(
-                            "Port {} is not listening yet — enable Admin Panel (menu 3) and Start Client first.",
-                            prof.ssh_tunnel.admin_local_port
-                        ));
-                    }
-                    Some(url) => match open_browser_url(&url) {
-                        Ok(()) => ui.ok(&format!("Opened {url}")),
-                        Err(e) => ui.err(&e),
-                    },
-                }
-                ui.pause();
-            }
             Ok(Some('6')) => {
                 let out = stop_session(paths);
                 if out.client_stopped || out.tunnel_stopped {
@@ -549,35 +596,7 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                 }
             }
             Ok(Some('a')) | Ok(Some('A')) => {
-                println!();
-                let Ok(Some(relay_raw)) =
-                    ui.ask_with_default("Relay URL or Domain", "smh.palang-soorati.ir")
-                else {
-                    continue;
-                };
-                if relay_raw.trim().is_empty() {
-                    continue;
-                }
-                let (hub_address, webpki, transport) = normalize_relay_input(&relay_raw);
-                let name = profile_name_from_relay(&hub_address);
-                let cur = cfg.active().clone();
-                let device_id = ui
-                    .ask_with_default("Device Name", &cur.device_id)
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(cur.device_id);
-                let profile = ServerProfile {
-                    name,
-                    hub_address,
-                    device_id,
-                    hub_fingerprint: String::new(),
-                    transport,
-                    webpki,
-                    ssh_tunnel: SshTunnelConfig::default(),
-                };
-                cfg.add_or_replace_profile(profile);
-                save_with_feedback(paths, cfg, ui);
+                let _ = prompt_add_relay(paths, cfg, ui);
             }
             Ok(Some('d')) | Ok(Some('D')) => {
                 println!();
@@ -602,27 +621,30 @@ fn menu_profiles(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
 
 fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
     loop {
-        let p = cfg.active().clone();
+        let Some(p) = cfg.active().cloned() else {
+            ui.clear();
+            ui.section("Connection Settings");
+            ui.warn("No relay configured yet.");
+            if prompt_add_relay(paths, cfg, ui) {
+                continue;
+            }
+            ui.pause();
+            return;
+        };
         ui.clear();
-        ui.section(&format!("Connection & SSH Tunnel [{}]", p.name));
+        ui.section(&format!("Connection Settings [{}]", p.name));
         let ssh_badge = if p.ssh_tunnel.enabled { ui.c("ENABLED", "1;92") } else { ui.c("DISABLED", "90") };
         let ssh_summary = if p.ssh_tunnel.host.is_empty() {
             "(not configured)".to_string()
         } else {
             format!("{}@{}:{} (127.0.0.1:{} -> {})", p.ssh_tunnel.user, p.ssh_tunnel.host, p.ssh_tunnel.port, p.ssh_tunnel.local_port, p.ssh_tunnel.remote_port)
         };
-        ui.opt("1", "Device ID", &p.device_id);
+        ui.opt("1", "Device Name", &p.device_id);
         ui.opt("2", "Hub SHA-256 Pin", &short_fp(&p.hub_fingerprint));
-        ui.opt("3", "Direct Hub Address", &p.hub_address);
+        ui.opt("3", "Relay Address", &p.relay_display_url());
         ui.opt("4", "Toggle SSH Tunnel", &ssh_badge);
         ui.opt("5", "Configure SSH Tunnel", &ssh_summary);
         ui.opt("6", "SSH Identity Key", p.ssh_tunnel.identity_file.as_deref().unwrap_or("(default / password)"));
-        let panel_badge = if p.ssh_tunnel.forward_admin_panel {
-            ui.c(&format!("ENABLED (127.0.0.1:{} -> {})", p.ssh_tunnel.admin_local_port, p.ssh_tunnel.admin_remote_port), "1;92")
-        } else {
-            ui.c("DISABLED", "90")
-        };
-        ui.opt("7", "Admin Panel Forward", &panel_badge);
         println!();
         ui.opt("0", "Back", "return to main menu");
         println!();
@@ -630,44 +652,57 @@ fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
 
         match ui.read_key("Edit") {
             Ok(Some('1')) => {
-                if let Ok(Some(v)) = ui.ask_with_default("Device ID", &p.device_id) {
-                    if !v.trim().is_empty() { cfg.active_mut().device_id = v.trim().to_string(); save_with_feedback(paths, cfg, ui); }
+                if let Ok(Some(v)) = ui.ask_with_default("Device Name", &p.device_id) {
+                    if !v.trim().is_empty() {
+                        if let Some(active) = cfg.active_mut() {
+                            active.device_id = v.trim().to_string();
+                        }
+                        save_with_feedback(paths, cfg, ui);
+                    }
                 }
             }
             Ok(Some('2')) => {
                 if let Ok(Some(v)) = ui.ask_with_default("Hub SHA-256 Fingerprint", &p.hub_fingerprint) {
-                    cfg.active_mut().hub_fingerprint = v.trim().to_string(); save_with_feedback(paths, cfg, ui);
+                    if let Some(active) = cfg.active_mut() {
+                        active.hub_fingerprint = v.trim().to_string();
+                    }
+                    save_with_feedback(paths, cfg, ui);
                 }
             }
             Ok(Some('3')) => {
                 if let Ok(Some(v)) = ui.ask_with_default("Relay URL or Address", &p.relay_display_url()) {
                     if !v.trim().is_empty() {
                         let (addr, webpki, transport) = normalize_relay_input(&v);
-                        let active = cfg.active_mut();
-                        active.hub_address = addr;
-                        active.webpki = webpki;
-                        active.transport = transport;
-                        if webpki {
-                            active.hub_fingerprint.clear();
-                            active.ssh_tunnel.enabled = false;
+                        if let Some(active) = cfg.active_mut() {
+                            active.hub_address = addr;
+                            active.webpki = webpki;
+                            active.transport = transport;
+                            if webpki {
+                                active.hub_fingerprint.clear();
+                                active.ssh_tunnel.enabled = false;
+                            }
                         }
                         save_with_feedback(paths, cfg, ui);
                     }
                 }
             }
             Ok(Some('4')) => {
-                cfg.active_mut().ssh_tunnel.enabled = !p.ssh_tunnel.enabled;
+                if let Some(active) = cfg.active_mut() {
+                    active.ssh_tunnel.enabled = !p.ssh_tunnel.enabled;
+                }
                 save_with_feedback(paths, cfg, ui);
             }
             Ok(Some('5')) => {
                 println!();
-                let t = &mut cfg.active_mut().ssh_tunnel;
-                if let Ok(Some(v)) = ui.ask_with_default("SSH Host", &t.host) { t.host = v.trim().to_string(); }
-                if let Ok(Some(v)) = ui.ask_with_default("SSH User", &t.user) { t.user = v.trim().to_string(); }
-                if let Ok(Some(v)) = ui.ask_with_default("SSH Port", &t.port.to_string()) { if let Ok(n) = v.parse() { t.port = n; } }
-                if let Ok(Some(v)) = ui.ask_with_default("Local Port", &t.local_port.to_string()) { if let Ok(n) = v.parse() { t.local_port = n; } }
-                if let Ok(Some(v)) = ui.ask_with_default("Remote Port", &t.remote_port.to_string()) { if let Ok(n) = v.parse() { t.remote_port = n; } }
-                t.enabled = !t.host.is_empty();
+                if let Some(active) = cfg.active_mut() {
+                    let t = &mut active.ssh_tunnel;
+                    if let Ok(Some(v)) = ui.ask_with_default("SSH Host", &t.host) { t.host = v.trim().to_string(); }
+                    if let Ok(Some(v)) = ui.ask_with_default("SSH User", &t.user) { t.user = v.trim().to_string(); }
+                    if let Ok(Some(v)) = ui.ask_with_default("SSH Port", &t.port.to_string()) { if let Ok(n) = v.parse() { t.port = n; } }
+                    if let Ok(Some(v)) = ui.ask_with_default("Local Port", &t.local_port.to_string()) { if let Ok(n) = v.parse() { t.local_port = n; } }
+                    if let Ok(Some(v)) = ui.ask_with_default("Remote Port", &t.remote_port.to_string()) { if let Ok(n) = v.parse() { t.remote_port = n; } }
+                    t.enabled = !t.host.is_empty();
+                }
                 save_with_feedback(paths, cfg, ui);
             }
             Ok(Some('6')) => {
@@ -675,13 +710,11 @@ fn menu_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                 ui.info("Enter key path, Enter to keep, or '-' to clear.");
                 let cur = p.ssh_tunnel.identity_file.as_deref().unwrap_or("");
                 if let Ok(Some(v)) = ui.ask_with_default("SSH Identity File", cur) {
-                    cfg.active_mut().ssh_tunnel.identity_file = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
+                    if let Some(active) = cfg.active_mut() {
+                        active.ssh_tunnel.identity_file = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
+                    }
                     save_with_feedback(paths, cfg, ui);
                 }
-            }
-            Ok(Some('7')) => {
-                cfg.active_mut().ssh_tunnel.forward_admin_panel = !p.ssh_tunnel.forward_admin_panel;
-                save_with_feedback(paths, cfg, ui);
             }
             Ok(Some('0')) | Ok(Some('\r')) | Ok(Some('\n')) | Ok(None) => return,
             _ => {}

@@ -165,7 +165,9 @@ pub fn build_ssh_args(tunnel: &SshTunnelConfig, detached: bool) -> Vec<String> {
 }
 
 pub fn build_client_args(cfg: &ManagerConfig, plugin_dir: Option<&Path>) -> Vec<String> {
-    let prof = cfg.active();
+    let Some(prof) = cfg.active() else {
+        return Vec::new();
+    };
     let mut args = vec![
         prof.effective_hub_address(),
         prof.device_id.trim().to_string(),
@@ -224,12 +226,10 @@ fn save_state(paths: &SmhPaths, state: &RuntimeState) -> io::Result<()> {
 }
 
 pub fn get_status(paths: &SmhPaths, cfg: &ManagerConfig) -> StatusSnapshot {
-    let prof = cfg.active();
-    let tunnel_port_open = if prof.ssh_tunnel.enabled {
-        is_local_port_open(prof.ssh_tunnel.local_port)
-    } else {
-        false
-    };
+    let tunnel_port_open = cfg
+        .active()
+        .filter(|p| p.ssh_tunnel.enabled)
+        .is_some_and(|p| is_local_port_open(p.ssh_tunnel.local_port));
 
     let Some(state) = load_state(paths) else {
         return StatusSnapshot {
@@ -268,7 +268,9 @@ pub fn start_session(
     cfg: &ManagerConfig,
     foreground: bool,
 ) -> Result<StartOutcome, String> {
-    let prof = cfg.active();
+    let prof = cfg
+        .active()
+        .ok_or_else(|| "No relay configured yet. Run 'smh --relay <url> --name <device>' or add a relay in the menu.".to_string())?;
     prof.validate_for_start()?;
     paths
         .ensure_dirs()
@@ -833,11 +835,15 @@ mod tests {
     #[test]
     fn client_args_include_fingerprint_and_plugins() {
         let mut cfg = ManagerConfig::default();
-        cfg.active_mut().hub_address = "127.0.0.1:17878".to_string();
-        cfg.active_mut().transport = "tls".to_string();
-        cfg.active_mut().webpki = false;
-        cfg.active_mut().device_id = "windows-laptop-stage".to_string();
-        cfg.active_mut().hub_fingerprint = "deadbeef".to_string();
+        cfg.add_or_replace_profile(crate::config::ServerProfile {
+            name: "stage".to_string(),
+            hub_address: "127.0.0.1:17878".to_string(),
+            device_id: "windows-laptop-stage".to_string(),
+            hub_fingerprint: "deadbeef".to_string(),
+            transport: "tls".to_string(),
+            webpki: false,
+            ssh_tunnel: SshTunnelConfig::default(),
+        });
 
         cfg.plugins.enabled = vec!["terminal".to_string(), "windows_gui_input".to_string()];
         let args = build_client_args(&cfg, Some(Path::new("C:\\smh\\plugins")));
