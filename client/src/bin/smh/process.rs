@@ -140,14 +140,11 @@ pub fn build_ssh_args(tunnel: &SshTunnelConfig, detached: bool) -> Vec<String> {
         "127.0.0.1:{}:127.0.0.1:{}",
         tunnel.local_port, tunnel.remote_port
     ));
-    if tunnel.forward_admin_panel && tunnel.admin_local_port > 0 && tunnel.admin_remote_port > 0 {
-        args.push("-L".to_string());
-        args.push(format!(
-            "127.0.0.1:{}:127.0.0.1:{}",
-            tunnel.admin_local_port, tunnel.admin_remote_port
-        ));
-    }
-    if tunnel.forward_admin_panel && tunnel.admin_local_port > 0 && tunnel.admin_remote_port > 0 {
+    if tunnel.forward_admin_panel
+        && tunnel.admin_local_port > 0
+        && tunnel.admin_remote_port > 0
+        && tunnel.admin_local_port != tunnel.local_port
+    {
         args.push("-L".to_string());
         args.push(format!(
             "127.0.0.1:{}:127.0.0.1:{}",
@@ -344,9 +341,16 @@ pub fn start_session(
                     };
                     return Err(detail);
                 }
-                if is_local_port_open(local_port) {
-                    ready = true;
-                    break;
+                let hub_ready = is_local_port_open(local_port);
+                let admin_ready = !prof.ssh_tunnel.forward_admin_panel
+                    || prof.ssh_tunnel.admin_local_port == 0
+                    || is_local_port_open(prof.ssh_tunnel.admin_local_port);
+                if hub_ready && admin_ready {
+                    thread::sleep(Duration::from_millis(200));
+                    if child.try_wait().ok().flatten().is_none() {
+                        ready = true;
+                        break;
+                    }
                 }
                 thread::sleep(Duration::from_millis(150));
             }
@@ -807,6 +811,13 @@ mod tests {
         let detached = build_ssh_args(&tunnel, true);
         assert!(detached.contains(&"BatchMode=yes".to_string()));
         assert!(detached.contains(&"127.0.0.1:17878:127.0.0.1:17878".to_string()));
+        assert_eq!(
+            detached
+                .iter()
+                .filter(|a| a.as_str() == "127.0.0.1:8787:127.0.0.1:8787")
+                .count(),
+            1
+        );
         assert!(detached.contains(&"alice@server.example.com".to_string()));
 
         let fg = build_ssh_args(&tunnel, false);
