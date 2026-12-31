@@ -925,6 +925,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smh-windows-uia-patterns",
+ "windows 0.61.3",
 ]
 
 [[package]]

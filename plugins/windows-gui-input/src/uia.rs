@@ -802,13 +802,46 @@ mod win_uia {
         }
     }
 
+    // UIA normally focuses controls before invoking action patterns. Use the
+    // Windows 8+ IUIAutomation2 setting, fail closed on incompatibility, and
+    // keep the configured client alive throughout the action.
+    // Microsoft: IUIAutomation2::put_AutoSetFocus/get_AutoSetFocus.
+    fn require_auto_set_focus_disabled(
+        set_false: impl FnOnce() -> Result<(), String>,
+        read_back: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<(), String> {
+        set_false()?;
+        if read_back()? {
+            return Err("IUIAutomation2 AutoSetFocus readback was true; refusing semantic input".to_string());
+        }
+        Ok(())
+    }
+
+    fn create_semantic_uia() -> Result<ComPtr, String> {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::{CoCreateInstance as create_instance, CLSCTX_INPROC_SERVER as INPROC};
+        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
+        let uia: IUIAutomation2 = unsafe { create_instance(&CUIAutomation8, None, INPROC) }
+            .map_err(|e| format!("CoCreateInstance(CUIAutomation8/IUIAutomation2) failed: {e}; refusing semantic input"))?;
+        require_auto_set_focus_disabled(
+            || unsafe { uia.SetAutoSetFocus(false) }
+                .map_err(|e| format!("IUIAutomation2::SetAutoSetFocus(false) failed: {e}; refusing semantic input")),
+            || unsafe { uia.AutoSetFocus() }
+                .map(|v| v.as_bool())
+                .map_err(|e| format!("IUIAutomation2::AutoSetFocus readback failed: {e}; refusing semantic input")),
+        )?;
+        // IUIAutomation2 inherits IUIAutomation; the existing base-interface
+        // vtable calls remain valid. Transfer one owned COM reference.
+        ComPtr::new(uia.into_raw()).ok_or_else(|| "CUIAutomation8 returned null".to_string())
+    }
+
     fn resolve_unique_element(
         hwnd: u64,
         selector: &UiaControlSelector,
         target_pattern_id: i32,
         target_pattern_iid: &GUID,
         deadline: Instant,
-    ) -> Result<(ComGuard, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
+    ) -> Result<(ComGuard, ComPtr, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
         resolve_unique_element_with_opts(
             hwnd, selector, target_pattern_id, target_pattern_iid, deadline, false,
         )
@@ -821,7 +854,7 @@ mod win_uia {
         target_pattern_iid: &GUID,
         deadline: Instant,
         allow_offscreen: bool,
-    ) -> Result<(ComGuard, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
+    ) -> Result<(ComGuard, ComPtr, ComPtr, UiaElementInfo, UiaResolutionDiagnostics), String> {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
         let com_guard = if hr_init >= 0 {
             ComGuard(true)
@@ -831,18 +864,7 @@ mod win_uia {
             return Err(format!("CoInitializeEx failed (HRESULT 0x{:08x})", hr_init as u32));
         };
 
-        let mut uia_raw: *mut c_void = ptr::null_mut();
-        let hr_create = unsafe {
-            CoCreateInstance(
-                &CLSID_CUI_AUTOMATION, ptr::null_mut(), CLSCTX_INPROC_SERVER,
-                &IID_IUI_AUTOMATION, &mut uia_raw,
-            )
-        };
-        if hr_create < 0 {
-            return Err(format!("CoCreateInstance(CUIAutomation) failed (HRESULT 0x{:08x})", hr_create as u32));
-        }
-        let uia = ComPtr::new(uia_raw)
-            .ok_or_else(|| "CoCreateInstance(CUIAutomation) returned null".to_string())?;
+        let uia = create_semantic_uia()?;
 
         let mut root_raw: *mut c_void = ptr::null_mut();
         let hr_el = unsafe {
@@ -1098,7 +1120,7 @@ mod win_uia {
                 diag.compact_summary()
             ));
         };
-        Ok((com_guard, elem, info, diag))
+        Ok((com_guard, uia, elem, info, diag))
     }
 
     pub fn uia_set_value_native(
@@ -1110,7 +1132,7 @@ mod win_uia {
     ) -> Result<UiaSetValueOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, deadline)?;
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_VALUE_PATTERN_ID, &IID_IUI_AUTOMATION_VALUE_PATTERN, deadline)?;
 
         let mut is_pw: BOOL = 1;
         let hr_pw = unsafe {
@@ -1201,7 +1223,7 @@ mod win_uia {
     ) -> Result<UiaInvokeOutcome, String> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_INVOKE_PATTERN_ID, &IID_IUI_AUTOMATION_INVOKE_PATTERN, deadline)?;
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(hwnd, selector, UIA_INVOKE_PATTERN_ID, &IID_IUI_AUTOMATION_INVOKE_PATTERN, deadline)?;
 
         let mut is_enabled: BOOL = 0;
         let hr_en = unsafe {
@@ -1258,7 +1280,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_TOGGLE_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(
             hwnd, selector, smh_windows_uia_patterns::UIA_TOGGLE_PATTERN_ID, &iid, deadline,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -1316,7 +1338,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SELECTION_ITEM_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(
             hwnd, selector, smh_windows_uia_patterns::UIA_SELECTION_ITEM_PATTERN_ID, &iid, deadline,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -1428,7 +1450,7 @@ mod win_uia {
     ) -> UiaValueObservation {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(opts.timeout_ms);
-        let (_com, elem, info, _diag) = match resolve_unique_element(
+        let (_com, _uia, elem, info, _diag) = match resolve_unique_element(
             hwnd,
             selector,
             UIA_VALUE_PATTERN_ID,
@@ -1712,7 +1734,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_EXPAND_COLLAPSE_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(
             hwnd, selector, smh_windows_uia_patterns::UIA_EXPAND_COLLAPSE_PATTERN_ID, &iid, deadline,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -1783,7 +1805,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(
             hwnd, selector, smh_windows_uia_patterns::UIA_SCROLL_PATTERN_ID, &iid, deadline,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -1855,7 +1877,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_SCROLL_ITEM_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element_with_opts(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element_with_opts(
             hwnd, selector, smh_windows_uia_patterns::UIA_SCROLL_ITEM_PATTERN_ID, &iid, deadline, true,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -1952,7 +1974,7 @@ mod win_uia {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(timeout_ms);
         let iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_RANGE_VALUE_PATTERN);
-        let (_com, elem, info, diagnostics) = resolve_unique_element(
+        let (_com, _uia, elem, info, diagnostics) = resolve_unique_element(
             hwnd, selector, smh_windows_uia_patterns::UIA_RANGE_VALUE_PATTERN_ID, &iid, deadline,
         )?;
         if is_password_like_control(&info.role, &info.name) {
@@ -2028,7 +2050,7 @@ mod win_uia {
             return Err("uia_realize_item requires exact selector.name or selector.automation_id".to_string());
         };
         let ic_iid = to_local_guid(&smh_windows_uia_patterns::IID_IUI_AUTOMATION_ITEM_CONTAINER_PATTERN);
-        let (_com, container_elem, container_info, diagnostics) = resolve_unique_element_with_opts(
+        let (_com, _uia, container_elem, container_info, diagnostics) = resolve_unique_element_with_opts(
             hwnd, container_selector, smh_windows_uia_patterns::UIA_ITEM_CONTAINER_PATTERN_ID, &ic_iid, deadline, false,
         )?;
         let (hr_ic, ic_pat_opt) = unsafe {
@@ -2169,6 +2191,36 @@ mod win_uia {
             foreground_before_hwnd: 0, foreground_after_hwnd: 0, foreground_changed: false,
             diagnostics, elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+    #[cfg(test)]
+    mod auto_set_focus_tests {
+        use super::require_auto_set_focus_disabled;
+        use std::cell::Cell;
+
+        #[test]
+        fn disables_and_checks_readback_before_resolution() {
+            let set = Cell::new(false);
+            assert!(require_auto_set_focus_disabled(
+                || { set.set(true); Ok(()) },
+                || { assert!(set.get()); Ok(false) },
+            ).is_ok());
+        }
+
+        #[test]
+        fn fails_closed_on_set_error_and_does_not_read() {
+            assert!(require_auto_set_focus_disabled(
+                || Err("set failed".to_string()),
+                || panic!("readback attempted after failure"),
+            ).is_err());
+        }
+
+        #[test]
+        fn fails_closed_on_read_error_or_true() {
+            assert!(require_auto_set_focus_disabled(
+                || Ok(()), || Err("read failed".to_string()),
+            ).is_err());
+            assert!(require_auto_set_focus_disabled(|| Ok(()), || Ok(true)).is_err());
+        }
     }
 }
 

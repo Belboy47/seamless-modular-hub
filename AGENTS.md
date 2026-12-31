@@ -20,4 +20,10 @@ Before implementing, record the candidates examined, reuse decision and justific
 
 ## Orchestrator responsibility
 
-ChatGPT is responsible for enforcing both rules before delegating work and when reviewing results. Every assignment starts by applying these rules; every implementation report identifies the research, reuse decision and architectural compliance. Do not approve work that violates the passive-tool architecture or unnecessarily recreates suitable existing solutions. Only Sina may approve changes to these fundamental requirements.
+ChatGPT is responsible for enforcing all three rules before delegating work and when reviewing results. Every assignment starts by applying these rules; every implementation report identifies the research, reuse decision and architectural compliance. Do not approve work that violates the passive-tool architecture or unnecessarily recreates suitable existing solutions. Only Sina may approve changes to these fundamental requirements.
+
+## Rule 3 - Boundaries once, lean development
+
+Set the authorized development/test scope and acceptance criteria once. Within that scope, proceed without repeated discretionary consent, nonce-entry prompts, duplicate hash/provenance verification of already verified unchanged artifacts, or multi-stage paperwork. Prefer one explicit local launch for an isolated disposable fixture test; keep necessary target HWND/PID and process identity checks, stop on unexpected operator activity, focus/decoy changes or uncertain effects, and clean up only owned test processes. Use fresh private state paths for dependencies that require them. Verify relevant changed artifacts and dependencies, reuse evidence otherwise.
+
+This rule does not weaken runtime authentication, remote integration ACLs, mandatory provider/OS controls, access to real applications or unrelated systems, or the separation of live staging/production from dev. A fixture-only runner must not become an unscoped desktop/remote capability. No unapproved staging restart, deployment, main push or change outside established scope. Ask only when a real scope/impact change or mandatory authorization requires the owner. All deterministic guardrails remain subject to Rule 1; research/reuse remains Rule 2.
