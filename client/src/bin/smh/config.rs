@@ -266,6 +266,7 @@ pub struct ManagerConfig {
     pub profiles: Vec<ServerProfile>,
     pub plugins: PluginConfig,
     pub detach_by_default: bool,
+    pub open_browser: bool,
 }
 
 impl Default for ManagerConfig {
@@ -275,6 +276,7 @@ impl Default for ManagerConfig {
             profiles: Vec::new(),
             plugins: PluginConfig::default(),
             detach_by_default: true,
+            open_browser: true,
         }
     }
 }

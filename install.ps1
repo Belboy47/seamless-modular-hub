@@ -72,12 +72,21 @@ try {
         }
     }
 
+    $runningClient = Get-Process -Name 'smh-client' -ErrorAction SilentlyContinue
+    if ($runningClient) {
+        Write-Host "[*] Stopping running smh-client before updating..." -ForegroundColor Yellow
+        $runningClient | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     foreach ($item in @('bin', 'plugins', 'LICENSE')) {
         $src = Join-Path $sourceRoot $item
         if (Test-Path $src) {
             $dst = Join-Path $InstallDir $item
-            if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+            if (Test-Path $dst) {
+                Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
+            }
             Copy-Item -Recurse -Force $src $dst
         }
     }

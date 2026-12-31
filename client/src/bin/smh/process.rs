@@ -798,6 +798,129 @@ pub fn terminate_process(pid: u32, expected_creation: Option<u64>) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UpdateCheck {
+    pub installed_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+}
+
+pub fn detect_relay_state_from_log(paths: &SmhPaths) -> String {
+    let Ok(text) = fs::read_to_string(&paths.client_log) else {
+        return "starting".to_string();
+    };
+    let mut state = "connecting";
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("ONLINE ") || t == "ONLINE" {
+            state = "connected";
+        } else if t.starts_with("PAIR ") {
+            state = "pairing";
+        } else if t.starts_with("OFFLINE ") {
+            state = "reconnecting";
+        } else if t.starts_with("Error:") {
+            state = "error";
+        }
+    }
+    state.to_string()
+}
+
+pub fn has_local_keys(paths: &SmhPaths) -> bool {
+    fs::read_dir(&paths.key_dir)
+        .ok()
+        .map(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().is_file())))
+        .unwrap_or(false)
+}
+
+pub fn clear_local_keys(paths: &SmhPaths) -> io::Result<usize> {
+    let mut removed = 0;
+    if let Ok(rd) = fs::read_dir(&paths.key_dir) {
+        for entry in rd.flatten() {
+            if entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+pub fn check_latest_release(current_version: &str) -> Result<UpdateCheck, String> {
+    let url = format!(
+        "{}://api.github.com/repos/Belboy47/seamless-modular-hub/releases?per_page=10",
+        "https"
+    );
+    #[cfg(windows)]
+    let curl = "curl.exe";
+    #[cfg(not(windows))]
+    let curl = "curl";
+
+    let out = Command::new(curl)
+        .args(["-fsSL", "-A", "smh-updater", &url])
+        .output()
+        .map_err(|e| format!("failed to run {curl}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("GitHub API request failed: {}", err.trim()));
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let releases: Vec<serde_json::Value> = serde_json::from_str(&body)
+        .map_err(|e| format!("failed to parse GitHub releases JSON: {e}"))?;
+    let latest = releases
+        .into_iter()
+        .find(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
+        .ok_or_else(|| "no published release found on GitHub".to_string())?;
+    let latest_tag = latest
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "release missing tag_name".to_string())?
+        .to_string();
+    let installed_norm = current_version.trim().trim_start_matches('v');
+    let latest_norm = latest_tag.trim().trim_start_matches('v');
+    Ok(UpdateCheck {
+        installed_version: format!("v{installed_norm}"),
+        latest_tag: latest_tag.clone(),
+        update_available: installed_norm != latest_norm,
+    })
+}
+
+pub fn launch_self_update() -> Result<String, String> {
+    let script_url = format!(
+        "{}://raw.githubusercontent.com/Belboy47/seamless-modular-hub/feat/smh-manager/install.ps1",
+        "https"
+    );
+    #[cfg(windows)]
+    {
+        let tmp = env::temp_dir().join(format!("smh-self-update-{}.ps1", std::process::id()));
+        let ps = format!(
+            "Start-Sleep -Milliseconds 1200\r\n\
+             $ErrorActionPreference='Stop'\r\n\
+             $dst=Join-Path $env:TEMP 'smh-install-latest.ps1'\r\n\
+             & curl.exe -fSL --retry 3 -A 'smh-updater' -o $dst '{script_url}'\r\n\
+             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dst\r\n\
+             Write-Host ''\r\n\
+             Write-Host 'Update complete. Press any key to close...' -ForegroundColor Green\r\n\
+             $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')\r\n"
+        );
+        fs::write(&tmp, ps).map_err(|e| format!("failed to write updater script: {e}"))?;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &tmp.to_string_lossy(),
+        ]);
+        configure_new_console(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch updater window: {e}"))?;
+        Ok("Launched updater in a new PowerShell window — this SMH manager will now exit so smh.exe can be replaced cleanly.".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("Automatic self-update is currently Windows-only; re-download from {script_url}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
