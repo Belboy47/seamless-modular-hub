@@ -1,0 +1,99 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Install Seamless Modular Hub (SMH) client + manager from GitHub Releases.
+#>
+param(
+    [string]$Version = '',
+    [string]$Repo = 'Belboy47/seamless-modular-hub',
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'smh')
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$headers = @{ 'User-Agent' = 'smh-installer' }
+$apiUrl = if ($Version) {
+    "https://api.github.com/repos/$Repo/releases/tags/$Version"
+} else {
+    "https://api.github.com/repos/$Repo/releases?per_page=10"
+}
+
+Write-Host "[*] Checking GitHub releases ($Repo)..." -ForegroundColor Cyan
+$resp = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+$release = if ($Version) { $resp } else { $resp | Where-Object { -not $_.draft } | Select-Object -First 1 }
+if (-not $release) { throw "No published release found for $Repo." }
+
+$tag = $release.tag_name
+$asset = $release.assets | Where-Object { $_.name -match '^smh-client-.*windows-x86_64\.zip$' } | Select-Object -First 1
+if (-not $asset) { throw "Release $tag does not contain a Windows client zip asset." }
+
+$sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("smh-install-" + [System.Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+try {
+    $zipPath = Join-Path $tmpDir $asset.name
+    Write-Host "[*] Downloading $($asset.name) ($tag)..." -ForegroundColor Cyan
+    Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath -UseBasicParsing
+
+    if ($sumsAsset) {
+        $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'
+        Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers $headers -OutFile $sumsPath -UseBasicParsing
+        $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match ([regex]::Escape($asset.name) + '$') } | Select-Object -First 1
+        if ($expectedLine) {
+            $expected = ($expectedLine.Trim() -split '\s+')[0].ToUpperInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actual -ne $expected) {
+                throw "SHA-256 mismatch for $($asset.name): expected $expected, got $actual"
+            }
+            Write-Host "[OK] SHA-256 verified ($($actual.Substring(0,12))...)" -ForegroundColor Green
+        }
+    }
+
+    $extractDir = Join-Path $tmpDir 'extract'
+    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+    $sourceRoot = $extractDir
+    if (-not (Test-Path (Join-Path $sourceRoot 'bin'))) {
+        $sub = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+        if ($sub -and (Test-Path (Join-Path $sub.FullName 'bin'))) {
+            $sourceRoot = $sub.FullName
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    foreach ($item in @('bin', 'plugins', 'LICENSE')) {
+        $src = Join-Path $sourceRoot $item
+        if (Test-Path $src) {
+            $dst = Join-Path $InstallDir $item
+            if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+            Copy-Item -Recurse -Force $src $dst
+        }
+    }
+
+    $binDir = Join-Path $InstallDir 'bin'
+    $smhExe = Join-Path $binDir 'smh.exe'
+    if (-not (Test-Path $smhExe)) {
+        throw "Installed archive did not contain bin\smh.exe"
+    }
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $userPath) { $userPath = '' }
+    $parts = $userPath -split ';' | Where-Object { $_ -ne '' }
+    if ($parts -notcontains $binDir) {
+        [Environment]::SetEnvironmentVariable('Path', (($parts + $binDir) -join ';'), 'User')
+    }
+
+    $winApps = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+    if (Test-Path $winApps) {
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText((Join-Path $winApps 'smh.cmd'), "@echo off`r`n`"$smhExe`" %*`r`n", $utf8)
+    }
+
+    Write-Host "`n[OK] Installed SMH $tag to $InstallDir" -ForegroundColor Green
+    Write-Host "     Run:  smh" -ForegroundColor White
+}
+finally {
+    if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }
+}
