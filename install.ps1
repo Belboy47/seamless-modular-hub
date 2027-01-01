@@ -113,14 +113,17 @@ try {
         [Environment]::SetEnvironmentVariable('Path', (($parts + $binDir) -join ';'), 'User')
     }
 
-    $winApps = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
-    if (Test-Path $winApps) {
-        $utf8 = New-Object System.Text.UTF8Encoding $false
-        [System.IO.File]::WriteAllText((Join-Path $winApps 'smh.cmd'), "@echo off`r`n`"$smhExe`" %*`r`n", $utf8)
+    $winAppsShim = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\smh.cmd'
+    if (Test-Path $winAppsShim) {
+        Remove-Item -Force $winAppsShim -ErrorAction SilentlyContinue
+    }
+
+    if (($env:Path -split ';') -notcontains $binDir) {
+        $env:Path = "$binDir;$env:Path"
     }
 
     Write-Host "`n[OK] Installed SMH $tag to $InstallDir" -ForegroundColor Green
-    Write-Host "     Run:  smh" -ForegroundColor White
+    Write-Host "     Run:  smh  (open a new terminal if 'smh' is not yet on PATH)" -ForegroundColor White
 }
 finally {
     if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }

@@ -124,11 +124,42 @@ impl Ui {
         }
     }
 
-    pub fn read_key(&self, label: &str) -> io::Result<Option<char>> {
+    pub fn ask_optional(&self, label: &str, current: &str) -> io::Result<Option<String>> {
+        let hint = if current.is_empty() {
+            "Enter = back".to_string()
+        } else {
+            format!("{current}; Enter = back")
+        };
         print!(
             " {} {}: ",
             self.c(label, "1;97"),
-            self.c("(press key)", "90")
+            self.c(&format!("[{hint}]"), "90")
+        );
+        io::stdout().flush()?;
+        let mut buf = String::new();
+        let n = io::stdin().read_line(&mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else if trimmed == "-" {
+            Ok(Some(String::new()))
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+
+    pub fn read_key(&self, label: &str) -> io::Result<Option<char>> {
+        self.read_key_with_hint(label, "press key")
+    }
+
+    pub fn read_key_with_hint(&self, label: &str, hint: &str) -> io::Result<Option<char>> {
+        print!(
+            " {} {}: ",
+            self.c(label, "1;97"),
+            self.c(&format!("({hint})"), "90")
         );
         io::stdout().flush()?;
 

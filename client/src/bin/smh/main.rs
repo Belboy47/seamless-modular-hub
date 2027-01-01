@@ -676,10 +676,9 @@ fn menu_agent_control(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
         ui.opt("4", "Detailed Status", "Show full runtime, paths & key status");
         ui.opt("5", "View Recent Logs", "Show last 40 lines of client.log");
         ui.opt("6", "Run in Foreground", "Attach directly to console (Ctrl+C stops)");
-        ui.opt("0", "Back", "Return to main dashboard");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             return;
         };
         match ch {
@@ -751,7 +750,7 @@ fn menu_agent_control(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                 let _ = cli_start(paths, cfg, ui, true, cfg.open_browser);
                 ui.pause();
             }
-            '0' | 'b' | 'B' | 'q' | 'Q' => return,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => return,
             _ => {}
         }
     }
@@ -858,10 +857,9 @@ fn menu_connection_identity(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
         ui.opt("3", "Rename This Device", "Change the Device Name shown on the hub");
         ui.opt("4", "Forget Pairing", "Clear local keys to re-pair in browser");
         ui.opt("5", "Advanced Connection", "Custom TLS pin / SSH tunnel settings");
-        ui.opt("0", "Back", "Return to main dashboard");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             return;
         };
         match ch {
@@ -880,7 +878,7 @@ fn menu_connection_identity(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
                     continue;
                 };
                 println!();
-                if let Ok(Some(new_name)) = ui.ask_with_default("New Device Name", &active.device_id) {
+                if let Ok(Some(new_name)) = ui.ask_optional("New Device Name", &active.device_id) {
                     let trimmed = new_name.trim();
                     if !trimmed.is_empty() && trimmed != active.device_id {
                         if let Some(m) = cfg.active_mut() {
@@ -893,8 +891,8 @@ fn menu_connection_identity(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
                             offer_controlled_restart(paths, cfg, ui);
                         }
                     }
+                    ui.pause();
                 }
-                ui.pause();
             }
             '4' => {
                 println!();
@@ -919,7 +917,7 @@ fn menu_connection_identity(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
                 ui.pause();
             }
             '5' => menu_advanced_connection(paths, cfg, ui),
-            '0' | 'b' | 'B' | 'q' | 'Q' => return,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => return,
             _ => {}
         }
     }
@@ -951,14 +949,17 @@ fn menu_switch_saved_relays(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
         println!();
         ui.opt("a", "Add New Relay", "Add another relay address");
         ui.opt("d", "Delete Relay", "Remove a saved relay profile");
-        ui.opt("0", "Back", "Return to Connection & Identity");
         println!();
 
-        let Some(input) = ui.ask_line("Select number, 'a', 'd', or '0':").ok().flatten() else {
+        let Some(input) = ui
+            .ask_line("Select number, 'a', 'd' (Enter = back):")
+            .ok()
+            .flatten()
+        else {
             return;
         };
         let t = input.trim();
-        if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("b") || t.eq_ignore_ascii_case("q") {
+        if t.is_empty() || t.eq_ignore_ascii_case("b") || t.eq_ignore_ascii_case("q") {
             return;
         }
         if t.eq_ignore_ascii_case("a") {
@@ -1061,10 +1062,9 @@ fn menu_advanced_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
         ui.opt("3", "Toggle Transport", "Switch between 'ws' and 'tls'");
         ui.opt("4", "Toggle SSH Tunnel", "Forward hub port over SSH");
         ui.opt("5", "Configure SSH Tunnel", "Set SSH host, port, user & key");
-        ui.opt("0", "Back", "Return to Connection & Identity");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             return;
         };
         let mut changed = false;
@@ -1077,7 +1077,7 @@ fn menu_advanced_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
             }
             '2' => {
                 if let Ok(Some(fp)) =
-                    ui.ask_with_default("Hub SHA-256 Fingerprint ('-' to clear)", &prof.hub_fingerprint)
+                    ui.ask_optional("Hub SHA-256 Fingerprint ('-' to clear)", &prof.hub_fingerprint)
                 {
                     if let Some(m) = cfg.active_mut() {
                         m.hub_fingerprint = fp.trim().to_string();
@@ -1133,7 +1133,7 @@ fn menu_advanced_connection(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) 
                     changed = true;
                 }
             }
-            '0' | 'b' | 'B' | 'q' | 'Q' => return,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => return,
             _ => {}
         }
 
@@ -1192,10 +1192,9 @@ fn menu_features_modes(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
         ui.opt("6", "Toggle GUI Desktop Scope", "Allow GUI actions across full desktop");
         ui.opt("7", "Set Plugin Timeout", "Configure per-tool execution timeout (ms)");
         ui.opt("8", "Restore Defaults", "Reset features & plugins to defaults");
-        ui.opt("0", "Back", "Return to main dashboard");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             break;
         };
         let mut changed = false;
@@ -1226,7 +1225,7 @@ fn menu_features_modes(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
             }
             '7' => {
                 println!();
-                if let Ok(Some(val)) = ui.ask_with_default(
+                if let Ok(Some(val)) = ui.ask_optional(
                     "Plugin Timeout (ms)",
                     &cfg.plugins.plugin_timeout_ms.to_string(),
                 ) {
@@ -1256,7 +1255,7 @@ fn menu_features_modes(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui) {
                     changed = true;
                 }
             }
-            '0' | 'b' | 'B' | 'q' | 'Q' => break,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => break,
             _ => {}
         }
 
@@ -1314,10 +1313,9 @@ fn menu_permitted_directories(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui
         ui.opt("2", "Set Files Allow Dir", "Approved folder for files plugin ('-' to clear)");
         ui.opt("3", "Set Plugin Directory", "Custom external plugins folder ('-' for auto)");
         ui.opt("4", "Clear All Custom Paths", "Reset all directory overrides to defaults");
-        ui.opt("0", "Back", "Return to main dashboard");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             break;
         };
         let mut changed = false;
@@ -1326,7 +1324,7 @@ fn menu_permitted_directories(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui
                 println!();
                 let cur = cfg.plugins.terminal_root.clone().unwrap_or_default();
                 if let Ok(Some(val)) =
-                    ui.ask_with_default("Terminal Root path ('-' for default)", &cur)
+                    ui.ask_optional("Terminal Root path ('-' for default)", &cur)
                 {
                     cfg.plugins.terminal_root = if val.trim().is_empty() { None } else { Some(val) };
                     changed = true;
@@ -1336,7 +1334,7 @@ fn menu_permitted_directories(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui
                 println!();
                 let cur = cfg.plugins.allow_dir.clone().unwrap_or_default();
                 if let Ok(Some(val)) =
-                    ui.ask_with_default("Files Allow Dir path ('-' to clear)", &cur)
+                    ui.ask_optional("Files Allow Dir path ('-' to clear)", &cur)
                 {
                     cfg.plugins.allow_dir = if val.trim().is_empty() { None } else { Some(val) };
                     changed = true;
@@ -1346,7 +1344,7 @@ fn menu_permitted_directories(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui
                 println!();
                 let cur = cfg.plugins.plugin_dir.clone().unwrap_or_default();
                 if let Ok(Some(val)) =
-                    ui.ask_with_default("Plugin Directory path ('-' for auto)", &cur)
+                    ui.ask_optional("Plugin Directory path ('-' for auto)", &cur)
                 {
                     cfg.plugins.plugin_dir = if val.trim().is_empty() { None } else { Some(val) };
                     changed = true;
@@ -1361,7 +1359,7 @@ fn menu_permitted_directories(paths: &SmhPaths, cfg: &mut ManagerConfig, ui: &Ui
                     changed = true;
                 }
             }
-            '0' | 'b' | 'B' | 'q' | 'Q' => break,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => break,
             _ => {}
         }
 
@@ -1395,10 +1393,9 @@ fn menu_updates_maintenance(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) -> b
         ui.opt("2", "Force Reinstall / Update", "Run latest installer now");
         ui.opt("3", "Clear Log Files", "Truncate client.log and tunnel.log");
         ui.opt("4", "View Config JSON", "Print current manager.json");
-        ui.opt("0", "Back", "Return to main dashboard");
         println!();
 
-        let Some(ch) = ui.read_key("Select").ok().flatten() else {
+        let Some(ch) = ui.read_key_with_hint("Select", "Enter to go back").ok().flatten() else {
             return false;
         };
         match ch {
@@ -1471,7 +1468,7 @@ fn menu_updates_maintenance(paths: &SmhPaths, cfg: &ManagerConfig, ui: &Ui) -> b
                 }
                 ui.pause();
             }
-            '0' | 'b' | 'B' | 'q' | 'Q' => return false,
+            '\r' | '\n' | '\x1b' | 'b' | 'B' | 'q' | 'Q' => return false,
             _ => {}
         }
     }
